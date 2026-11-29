@@ -1356,7 +1356,10 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 	}
 
 	deposits, withdrawals := s.reconcileCapitalFlow(ctx, connMeta, startOfDay, act.trades, balance.Equity, balance.UnrealizedPnL, act.reconciliationCharges(), act.deposits, act.withdrawals)
-	if pp, ok := conn.(connector.CumulativePnLProvider); ok {
+	// A ledger that was read states the flows exactly. The published PnL is
+	// only the fallback: its newest mark dips by unpaid winnings and leaves
+	// out maker rebates, and either reads as a flow.
+	if pp, ok := conn.(connector.CumulativePnLProvider); ok && !act.flowsStated {
 		deposits, withdrawals = s.flowsFromPublishedPnL(ctx, pp, connMeta, startOfDay, balance.Equity)
 	}
 	// UX-001: the first snapshot of a connection that reported no cashflow
@@ -1512,6 +1515,9 @@ type liveActivity struct {
 	// cashflows are the flows deposits and withdrawals were summed from,
 	// kept so a non-USD account can convert each at its own day's rate.
 	cashflows []*connector.Cashflow
+	// flowsStated is true once the venue's cashflow ledger was read, even
+	// empty. A venue without one may still derive its flows another way.
+	flowsStated bool
 }
 
 // reconciliationCharges is the funding the balance reconciliation subtracts:
@@ -1589,22 +1595,24 @@ func (s *SyncService) readActivity(ctx context.Context, conn connector.Connector
 			act.fundingCharges = applyFundingFees(act.breakdown, connMeta.Exchange, fees)
 		}
 	}
-	act.deposits, act.withdrawals, act.cashflows = s.readCashflows(ctx, conn, connMeta, from, booked)
+	act.deposits, act.withdrawals, act.cashflows, act.flowsStated = s.readCashflows(ctx, conn, connMeta, from, booked)
 	return act
 }
 
 // readCashflows sums the window's deposits and withdrawals, those filed under
-// a day in booked left out. A failed read is logged and leaves the window
-// without flows.
-func (s *SyncService) readCashflows(ctx context.Context, conn connector.Connector, connMeta *repository.ExchangeConnection, from time.Time, booked rebuiltDays) (deposits, withdrawals float64, cashflows []*connector.Cashflow) {
+// a day in booked left out, and reports whether the ledger was read. A failed
+// read is logged and leaves the window without flows.
+func (s *SyncService) readCashflows(ctx context.Context, conn connector.Connector, connMeta *repository.ExchangeConnection, from time.Time, booked rebuiltDays) (deposits, withdrawals float64, cashflows []*connector.Cashflow, stated bool) {
 	cfFetcher, ok := conn.(connector.CashflowFetcher)
 	if !ok {
-		return 0, 0, nil
+		return 0, 0, nil, false
 	}
 	cashflows, err := cfFetcher.GetCashflows(ctx, from)
 	if err != nil {
-		s.warnCashflowFetchFailed(connMeta, err)
-		return 0, 0, nil
+		if !errors.Is(err, connector.ErrNoCashflowLedger) {
+			s.warnCashflowFetchFailed(connMeta, err)
+		}
+		return 0, 0, nil, false
 	}
 	cashflows = slices.DeleteFunc(cashflows, func(cf *connector.Cashflow) bool { return booked.has(cf.Timestamp) })
 	for _, cf := range cashflows {
@@ -1614,7 +1622,7 @@ func (s *SyncService) readCashflows(ctx context.Context, conn connector.Connecto
 			withdrawals -= cf.Amount
 		}
 	}
-	return deposits, withdrawals, cashflows
+	return deposits, withdrawals, cashflows, true
 }
 
 // completeBreakdown fills each market's equity from the connector when it

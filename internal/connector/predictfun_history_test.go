@@ -316,3 +316,29 @@ func TestPredictFunReconciles_OnlyTheLatestMarks(t *testing.T) {
 		t.Errorf("an account without a mark has no pnl")
 	}
 }
+
+func TestPredictFunGetCashflows_CapitalSinceAMoment(t *testing.T) {
+	since := time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Second)
+	p, _ := newPredictFunFake(t, nil)
+	if _, err := p.GetCashflows(context.Background(), since); !errors.Is(err, ErrNoCashflowLedger) {
+		t.Fatalf("without an index = %v", err)
+	}
+	// Newest first: the read stops at the first transfer older than the moment.
+	withPredictFunIndex(t, p, map[string]string{
+		"toAddress": `{"transfers":[` +
+			predictFunTransferJSON(predictFunTestExchange, predictFunTestWallet, 70, since.Add(5*time.Hour)) + `,` +
+			predictFunTransferJSON(predictFunTestFunder, predictFunTestWallet, 500, since.Add(2*time.Hour)) + `,` +
+			predictFunTransferJSON(predictFunTestFunder, predictFunTestWallet, 900, since.Add(-time.Hour)) + `],"pageKey":"older"}`,
+		"fromAddress": `{"transfers":[` +
+			predictFunTransferJSON(predictFunTestWallet, predictFunTestFunder, 120, since.Add(4*time.Hour)) + `,` +
+			predictFunTransferJSON(predictFunTestWallet, predictFunTestExchange, 40, since) + `],"pageKey":"p2"}`,
+		"fromAddress?p2": `{"transfers":[` + predictFunTransferJSON(predictFunTestWallet, predictFunTestFunder, 300, since.Add(-2*time.Hour)) + `]}`,
+	})
+	flows, err := p.GetCashflows(context.Background(), since)
+	if err != nil || len(flows) != 2 {
+		t.Fatalf("GetCashflows = %d flows, %v", len(flows), err)
+	}
+	if !approxEq(flows[0].Amount, 500) || !approxEq(flows[1].Amount, -120) || !flows[0].Timestamp.Before(flows[1].Timestamp) {
+		t.Errorf("flows = %+v, %+v", flows[0], flows[1])
+	}
+}
