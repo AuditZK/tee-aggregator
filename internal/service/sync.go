@@ -2315,7 +2315,7 @@ var ErrHistoryNotDeletable = errors.New("history reconstruction is not deletable
 // narrow contract and must not become a general gate.
 func historyReconstructedInEnclave(exchange string) bool {
 	switch strings.ToLower(exchange) {
-	case "ibkr", "ctrader", "polymarket":
+	case "ibkr", "ctrader", "polymarket", "predictfun":
 		return true
 	default:
 		return false
