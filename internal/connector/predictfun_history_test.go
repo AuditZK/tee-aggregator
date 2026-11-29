@@ -69,12 +69,12 @@ func usdtWei(amount int64) string {
 }
 
 func predictFunTransferJSON(from, to string, amount int64, at time.Time) string {
-	return fmt.Sprintf(`{"from":%q,"to":%q,"value":"0x%s","blockTimeStamp":%d}`, from, to, usdtWei(amount), at.Unix())
+	return fmt.Sprintf(`{"from":%q,"to":%q,"value":"0x%s","hash":"0x%x","blockTimeStamp":%d}`, from, to, usdtWei(amount), at.Unix(), at.Unix())
 }
 
 // predictFunHistoryFixture is an account funded with 1000, which buys for 400,
 // redeems 700 and takes 200 out. today is the midnight that opens the day.
-func predictFunHistoryFixture(t *testing.T, today time.Time, redeemer string) *PredictFun {
+func predictFunHistoryFixture(t *testing.T, today time.Time, redeemer, liveMark string) *PredictFun {
 	t.Helper()
 	day := func(back int, hour int) time.Time {
 		return today.Add(time.Duration(-24*back+hour) * time.Hour)
@@ -85,6 +85,11 @@ func predictFunHistoryFixture(t *testing.T, today time.Time, redeemer string) *P
 			{"x":` + epoch(day(2, 0)) + `,"y":300},
 			{"x":` + epoch(day(1, 0)) + `,"y":310},
 			{"x":` + epoch(day(0, 0)) + `,"y":305}
+		]}}`,
+		"/account/" + predictFunTestWallet + "/pnl?period=1d": `{"success":true,"data":{"points":[
+			{"x":` + epoch(day(0, 0)) + `,"y":310},
+			{"x":` + epoch(day(0, 1)) + `,"y":305},
+			{"x":` + epoch(day(0, 2)) + `,"y":` + liveMark + `}
 		]}}`,
 		predictFunTestPositions: `{"success":true,"cursor":null,"data":[
 			{"amount":"10000000000000000000","averageBuyPriceUsd":"0.40","pnlUsd":"1","valueUsd":"5","market":{"categorySlug":"rain-tomorrow"},"outcome":{"name":"Yes"}}
@@ -108,7 +113,7 @@ func predictFunHistoryFixture(t *testing.T, today time.Time, redeemer string) *P
 
 func TestPredictFunHistory_RowsFromTransfersAndPnL(t *testing.T) {
 	today := truncUTCDay(time.Now().UTC())
-	p := predictFunHistoryFixture(t, today, predictFunTestExchange)
+	p := predictFunHistoryFixture(t, today, predictFunTestExchange, "305")
 
 	rows, err := p.GetHistoricalSnapshots(context.Background(), time.Time{})
 	if err != nil {
@@ -154,7 +159,7 @@ func TestPredictFunHistory_RowsFromTransfersAndPnL(t *testing.T) {
 // USDT from a contract the venue does not list would be booked as a deposit
 // the PnL also counts: the account then misses its own equity.
 func TestPredictFunHistory_RefusesAnAccountItCannotReconcile(t *testing.T) {
-	p := predictFunHistoryFixture(t, truncUTCDay(time.Now().UTC()), predictFunTestUnlisted)
+	p := predictFunHistoryFixture(t, truncUTCDay(time.Now().UTC()), predictFunTestUnlisted, "305")
 	rows, err := p.GetHistoricalSnapshots(context.Background(), time.Time{})
 	if !errors.Is(err, ErrPredictFunUnreconciled) || rows != nil {
 		t.Fatalf("GetHistoricalSnapshots = %d rows, %v", len(rows), err)
@@ -226,8 +231,88 @@ func TestPredictFunStampActivity_CutFeedStatesOnlyWholeDays(t *testing.T) {
 		t.Errorf("cut feed: trades = %d, %d", rows[0].TotalTrades, rows[1].TotalTrades)
 	}
 
+	rows[1].TotalFees = 0
 	predictFunStampActivity(rows, fills, true)
 	if rows[0].TotalTrades != 1 || !approxEq(rows[0].TotalVolume, 5) {
 		t.Errorf("whole feed: first row trades, volume = %d, %v", rows[0].TotalTrades, rows[0].TotalVolume)
+	}
+}
+
+// A fee module pays a maker in two ways. With a sale, in the sale's own
+// transaction, it returns the fee withheld from the proceeds, which the PnL
+// counts. Alone, it is a rebate the PnL leaves out.
+func TestPredictFunHistory_MakerRebatesAddToTheEquity(t *testing.T) {
+	today := truncUTCDay(time.Now().UTC())
+	const module = "0xdcffeb0c30263888a48485a664ec9563a54891a1"
+	sale, rebate := today.Add(-40*time.Hour), today.Add(-30*time.Hour)
+	p, fake := newPredictFunFake(t, map[string]string{
+		"/account/" + predictFunTestWallet + "/pnl?period=all": `{"success":true,"data":{"points":[
+			{"x":` + epoch(today.Add(-72*time.Hour)) + `,"y":0},
+			{"x":` + epoch(today.Add(-48*time.Hour)) + `,"y":50},
+			{"x":` + epoch(today.Add(-24*time.Hour)) + `,"y":50},
+			{"x":` + epoch(today) + `,"y":50}
+		]}}`,
+		"/account/" + predictFunTestWallet + "/pnl?period=1d": `{"success":true,"data":{"points":[]}}`,
+		predictFunTestPositions:                               `{"success":true,"cursor":null,"data":[]}`,
+		"/orders/matches":                                     `{"success":true,"cursor":null,"data":[]}`,
+	})
+	// 500 in, 300 spent, 348 and its 2 of fee back on the sale, 3 of rebate.
+	fake.cashWei = usdtWei(553)
+	withPredictFunIndex(t, p, map[string]string{
+		"toAddress": `{"transfers":[` +
+			predictFunTransferJSON(predictFunTestFunder, predictFunTestWallet, 500, today.Add(-50*time.Hour)) + `,` +
+			predictFunTransferJSON(predictFunTestExchange, predictFunTestWallet, 348, sale) + `,` +
+			predictFunTransferJSON(module, predictFunTestWallet, 2, sale) + `,` +
+			predictFunTransferJSON(module, predictFunTestWallet, 3, rebate) + `]}`,
+		"fromAddress": `{"transfers":[` + predictFunTransferJSON(predictFunTestWallet, predictFunTestExchange, 300, today.Add(-49*time.Hour)) + `]}`,
+	})
+	rows, err := p.GetHistoricalSnapshots(context.Background(), time.Time{})
+	if err != nil {
+		t.Fatalf("GetHistoricalSnapshots: %v", err)
+	}
+	last := rows[len(rows)-1]
+	if !approxEq(last.TotalEquity, 553) || !approxEq(last.TotalFees, 0) {
+		t.Errorf("today equity, fees = %v, %v", last.TotalEquity, last.TotalFees)
+	}
+	if day := rows[len(rows)-2]; !approxEq(day.TotalEquity, 553) || !approxEq(day.TotalFees, -3) {
+		t.Errorf("rebate day equity, fees = %v, %v", day.TotalEquity, day.TotalFees)
+	}
+}
+
+func TestPredictFunFetchMoves_LeavesOutWhatCameAfterTheRead(t *testing.T) {
+	asOf := time.Now().UTC().Add(-time.Hour)
+	p, _ := newPredictFunFake(t, nil)
+	withPredictFunIndex(t, p, map[string]string{
+		"toAddress": `{"transfers":[` + predictFunTransferJSON(predictFunTestFunder, predictFunTestWallet, 100, asOf.Add(-time.Minute)) + `]}`,
+		"fromAddress": `{"transfers":[` +
+			predictFunTransferJSON(predictFunTestWallet, predictFunTestExchange, 40, asOf.Add(-time.Second)) + `,` +
+			predictFunTransferJSON(predictFunTestWallet, predictFunTestExchange, 25, asOf.Add(time.Minute)) + `]}`,
+	})
+	moves, err := p.fetchMoves(context.Background(), asOf)
+	if err != nil || len(moves) != 2 || !approxEq(moves[0].amount+moves[1].amount, 60) {
+		t.Fatalf("fetchMoves = %+v, %v", moves, err)
+	}
+}
+
+// The newest mark leaves out winnings not paid yet and is restated later: an
+// account that misses it still reconciles on the mark before.
+func TestPredictFunHistory_ReconcilesOnAnEarlierMark(t *testing.T) {
+	p := predictFunHistoryFixture(t, truncUTCDay(time.Now().UTC()), predictFunTestExchange, "120")
+	rows, err := p.GetHistoricalSnapshots(context.Background(), time.Time{})
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("GetHistoricalSnapshots = %d rows, %v", len(rows), err)
+	}
+}
+
+func TestPredictFunReconciles_OnlyTheLatestMarks(t *testing.T) {
+	marks := []predictFunPoint{{Y: 100}, {Y: 10}, {Y: 20}, {Y: 30}}
+	if predictFunReconciles(900, 1000, marks) {
+		t.Errorf("reconciled on a mark older than the latest three")
+	}
+	if !predictFunReconciles(975, 1000, marks) {
+		t.Errorf("did not reconcile on the latest marks")
+	}
+	if !predictFunReconciles(1000, 1000, nil) {
+		t.Errorf("an account without a mark has no pnl")
 	}
 }

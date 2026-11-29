@@ -23,7 +23,7 @@ const (
 	predictFunTransferPageBytes = 32 << 20
 	// A wallet that outgrows the cap gets no history instead of one built on
 	// a truncated ledger.
-	predictFunMaxTransferPages = 200
+	predictFunMaxTransferPages = 1000
 )
 
 // PredictFunTransferIndexKeyEnv names the key of the indexed BNB Chain node
@@ -79,6 +79,17 @@ var predictFunContracts = map[string]bool{
 	"0x2d4370431b5cd3d2ee4ab11f66369b8ed424093e": true,
 }
 
+// predictFunFeeModules pay a maker back the fee withheld from its sale, in the
+// sale's own transaction, which the published PnL counts as proceeds. Paid in
+// a transaction that sells nothing, the same modules hand a maker a rebate
+// that the PnL leaves out.
+var predictFunFeeModules = map[string]bool{
+	"0xdcffeb0c30263888a48485a664ec9563a54891a1": true,
+	"0xf291a67165d751a2e7b4da4f0a012449eef0a279": true,
+	"0x0989942f8e5b778e804858a0cc791b4469a5fd63": true,
+	"0xf2311c668aaa8dec48d5da577d3018eb94b3132f": true,
+}
+
 // predictFunTransferIndexURL is the keyed endpoint, empty without a key. The
 // key is part of the path, so no error may carry this URL.
 func predictFunTransferIndexURL() string {
@@ -90,17 +101,20 @@ func predictFunTransferIndexURL() string {
 }
 
 // predictFunMove is one USDT transfer of the account, signed for its cash.
-// capital is false for a move against one of the venue's contracts.
+// capital is false for a move against one of the venue's contracts. rebate
+// marks income from one of them that the published PnL leaves out.
 type predictFunMove struct {
 	at      time.Time
 	amount  float64
 	capital bool
+	rebate  bool
 }
 
 type predictFunTransfer struct {
 	From  string          `json:"from"`
 	To    string          `json:"to"`
 	Value string          `json:"value"`
+	Hash  string          `json:"hash"`
 	Time  predictFunEpoch `json:"blockTimeStamp"`
 }
 
@@ -118,11 +132,16 @@ func (e *predictFunEpoch) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// fetchMoves reads the account's whole USDT ledger from the index, oldest
-// move first.
-func (p *PredictFun) fetchMoves(ctx context.Context) ([]predictFunMove, error) {
+// fetchMoves reads the account's USDT ledger up to a moment from the index,
+// oldest move first. The two directions are read minutes apart on a busy
+// account: without the cut the later one would hold moves the first never saw.
+func (p *PredictFun) fetchMoves(ctx context.Context, asOf time.Time) ([]predictFunMove, error) {
 	wallet := strings.ToLower(p.wallet)
 	var moves []predictFunMove
+	// Transactions that paid the account for a sale or a redemption, and the
+	// fee-module payments still to be told apart, by transaction.
+	paid := map[string]bool{}
+	fromModule := map[int]string{}
 	for _, dir := range []struct {
 		param string
 		sign  float64
@@ -141,12 +160,23 @@ func (p *PredictFun) fetchMoves(ctx context.Context) ([]predictFunMove, error) {
 				if !ok || r.Time <= 0 {
 					return nil, fmt.Errorf("%w: predict.fun transfers: unreadable transfer", ErrTransient)
 				}
+				at := time.Unix(int64(r.Time), 0).UTC()
+				if at.After(asOf) {
+					continue
+				}
 				other := strings.ToLower(r.From)
 				if dir.sign < 0 {
 					other = strings.ToLower(r.To)
 				}
+				switch {
+				case dir.sign < 0:
+				case predictFunFeeModules[other]:
+					fromModule[len(moves)] = r.Hash
+				case predictFunContracts[other]:
+					paid[r.Hash] = true
+				}
 				moves = append(moves, predictFunMove{
-					at:      time.Unix(int64(r.Time), 0).UTC(),
+					at:      at,
 					amount:  dir.sign * amount,
 					capital: !predictFunContracts[other] && other != wallet,
 				})
@@ -156,6 +186,9 @@ func (p *PredictFun) fetchMoves(ctx context.Context) ([]predictFunMove, error) {
 			}
 			pageKey = next
 		}
+	}
+	for i, tx := range fromModule {
+		moves[i].rebate = !paid[tx]
 	}
 	sort.SliceStable(moves, func(i, j int) bool { return moves[i].at.Before(moves[j].at) })
 	return moves, nil
@@ -221,6 +254,28 @@ func predictFunAnchorSlack(equity float64) float64 {
 	return max(2, equity*0.01)
 }
 
+// predictFunAnchorMarks is how many of the venue's latest marks the equity is
+// held against. The newest one is computed on the fly and drops by whatever
+// the account has won but not been paid yet, then is restated once its hour
+// closes: a wallet redeeming every few minutes misses it by far more than the
+// slack, and meets the mark before it.
+const predictFunAnchorMarks = 3
+
+// predictFunReconciles reports whether capital, rebates and one of the latest
+// PnL marks add up to the equity.
+func predictFunReconciles(base, equity float64, marks []predictFunPoint) bool {
+	if len(marks) == 0 {
+		marks = []predictFunPoint{{}}
+	}
+	slack := predictFunAnchorSlack(equity)
+	for _, m := range marks[max(0, len(marks)-predictFunAnchorMarks):] {
+		if diff := base + m.Y - equity; diff <= slack && diff >= -slack {
+			return true
+		}
+	}
+	return false
+}
+
 // GetHistoricalSnapshots states each past midnight from the account's USDT
 // ledger and the venue's daily PnL series, inside the enclave: the address is
 // all it takes. A row dated D holds the equity at 00:00 UTC of D and the
@@ -234,7 +289,7 @@ func (p *PredictFun) GetHistoricalSnapshots(ctx context.Context, since time.Time
 		return nil, ErrPredictFunNoTransferIndex
 	}
 	now := time.Now().UTC()
-	moves, err := p.fetchMoves(ctx)
+	moves, err := p.fetchMoves(ctx, now)
 	if err != nil {
 		return nil, err
 	}
@@ -246,16 +301,17 @@ func (p *PredictFun) GetHistoricalSnapshots(ctx context.Context, since time.Time
 	if err != nil {
 		return nil, err
 	}
-	stated := 0.0
+	base := 0.0
 	for _, m := range moves {
-		if m.capital {
-			stated += m.amount
+		if m.capital || m.rebate {
+			base += m.amount
 		}
 	}
-	if len(points) > 0 {
-		stated += points[len(points)-1].Y
+	marks, err := p.pnlSeries(ctx, "1d")
+	if err != nil || len(marks) == 0 {
+		marks = points
 	}
-	if diff := stated - bal.Equity; diff > predictFunAnchorSlack(bal.Equity) || diff < -predictFunAnchorSlack(bal.Equity) {
+	if !predictFunReconciles(base, bal.Equity, marks) {
 		return nil, ErrPredictFunUnreconciled
 	}
 
@@ -274,7 +330,8 @@ func (p *PredictFun) GetHistoricalSnapshots(ctx context.Context, since time.Time
 // predictFunDailyRows builds one row per UTC midnight from the first one after
 // the account's first transfer to today's. The venue dates a daily point at
 // the midnight that opens the day it closes: the PnL at 00:00 of D is the
-// point dated the day before.
+// point dated the day before. Maker rebates, which that PnL leaves out, add to
+// the equity and come off the day's fees.
 func predictFunDailyRows(moves []predictFunMove, points []predictFunPoint, since, now time.Time) ([]*HistoricalSnapshot, error) {
 	if len(moves) == 0 {
 		return nil, nil
@@ -286,12 +343,15 @@ func predictFunDailyRows(moves []predictFunMove, points []predictFunPoint, since
 	}
 
 	var out []*HistoricalSnapshot
-	var net, pnl float64
+	var net, pnl, rebates float64
 	mi, pi := 0, 0
 	for day := truncUTCDay(moves[0].at.Add(24*time.Hour - time.Second)); !day.After(truncUTCDay(now)); day = day.Add(24 * time.Hour) {
-		var deposits, withdrawals float64
+		var deposits, withdrawals, rebated float64
 		for ; mi < len(moves) && !moves[mi].at.After(day); mi++ {
 			m := moves[mi]
+			if m.rebate {
+				rebated += m.amount
+			}
 			if !m.capital {
 				continue
 			}
@@ -305,10 +365,11 @@ func predictFunDailyRows(moves []predictFunMove, points []predictFunPoint, since
 		for ; pi < len(points) && points[pi].X <= day.Add(-24*time.Hour).Unix(); pi++ {
 			pnl = points[pi].Y
 		}
+		rebates += rebated
 		if day.Before(from) {
 			continue
 		}
-		equity := net + pnl
+		equity := net + pnl + rebates
 		if equity < -polymarketEquityDust {
 			return nil, ErrPredictFunUnreconciled
 		}
@@ -319,6 +380,7 @@ func predictFunDailyRows(moves []predictFunMove, points []predictFunPoint, since
 			RealizedBalance: equity,
 			Deposits:        deposits,
 			Withdrawals:     withdrawals,
+			TotalFees:       -rebated,
 		})
 	}
 	cash.stampFree(out)
@@ -352,6 +414,6 @@ func predictFunStampActivity(rows []*HistoricalSnapshot, fills []*Trade, complet
 			continue
 		}
 		days[row.Date.Unix()].stamp(row)
-		row.TotalFees = fees[row.Date.Unix()]
+		row.TotalFees += fees[row.Date.Unix()]
 	}
 }
