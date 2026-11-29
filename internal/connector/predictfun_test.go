@@ -111,7 +111,7 @@ func TestPredictFunGetBalance_ChainCashPlusPositions(t *testing.T) {
 }
 
 func TestPredictFunCumulativePnL(t *testing.T) {
-	day := time.Now().UTC().Truncate(24 * time.Hour).Add(-72 * time.Hour)
+	day := time.Now().UTC().Truncate(24 * time.Hour).Add(-120 * time.Hour)
 	hour := time.Now().UTC().Truncate(time.Hour).Add(-3 * time.Hour)
 	all := `{"success":true,"data":{"period":"all","points":[
 		{"x":` + epoch(day) + `,"y":0},
@@ -135,7 +135,9 @@ func TestPredictFunCumulativePnL(t *testing.T) {
 		err  error
 	}{
 		{"now is the series' last point", time.Time{}, 65.5, nil},
-		{"a day back reads the midnight that opens it", day.Add(24*time.Hour + 7*time.Hour), 40, nil},
+		// A daily point is dated a day before its mark.
+		{"a day back reads the midnight that opens it", day.Add(48*time.Hour + 7*time.Hour), 40, nil},
+		{"the first day is not marked before it closes", day.Add(7 * time.Hour), 0, nil},
 		{"before the first point the account had no pnl", day.Add(-time.Hour), 0, nil},
 		{"within the last day reads the hourly series", hour.Add(time.Hour + 20*time.Minute), 81, nil},
 		{"before the hourly series is not covered", hour.Add(-time.Hour), 0, ErrPnLNotCovered},

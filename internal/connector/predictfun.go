@@ -46,6 +46,8 @@ type PredictFun struct {
 	client  *http.Client
 	baseURL string
 	rpcURL  string
+	// transfersURL is the indexed node's keyed endpoint, empty without a key.
+	transfersURL string
 }
 
 func NewPredictFun(creds *Credentials) *PredictFun {
@@ -59,6 +61,8 @@ func NewPredictFun(creds *Credentials) *PredictFun {
 		client:  &http.Client{Timeout: 30 * time.Second},
 		baseURL: predictFunAPI,
 		rpcURL:  predictFunRPC,
+
+		transfersURL: predictFunTransferIndexURL(),
 	}
 }
 
@@ -152,36 +156,46 @@ func (p *PredictFun) GetTrades(ctx context.Context, start, end time.Time) ([]*Tr
 	if err := p.ready(); err != nil {
 		return nil, err
 	}
-	q := url.Values{
-		"signerAddress": {p.wallet},
-		"first":         {"150"},
-		"executedAfter": {strconv.FormatInt(start.UnixMilli()-1, 10)},
-	}
+	q := url.Values{"executedAfter": {strconv.FormatInt(start.UnixMilli()-1, 10)}}
 	if !end.IsZero() {
 		q.Set("executedBefore", strconv.FormatInt(end.UnixMilli()+1, 10))
 	}
+	trades, _, err := p.fetchMatches(ctx, q)
+	return trades, err
+}
+
+// fetchMatches walks the wallet's matches under a filter and reports whether
+// the feed ended before the page cap.
+func (p *PredictFun) fetchMatches(ctx context.Context, filter url.Values) ([]*Trade, bool, error) {
+	q := url.Values{}
+	for k, v := range filter {
+		q[k] = v
+	}
+	q.Set("signerAddress", p.wallet)
+	q.Set("first", "150")
 	var trades []*Trade
 	for page := 0; page < predictFunMaxMatchPages; page++ {
 		var rows []predictFunMatch
 		next, err := p.get(ctx, "/orders/matches", q, &rows)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		for _, m := range rows {
 			trades = append(trades, m.tradesOf(p.wallet)...)
 		}
 		if next == "" {
-			break
+			return trades, true, nil
 		}
 		q.Set("after", next)
 	}
-	return trades, nil
+	return trades, false, nil
 }
 
 // CumulativePnL returns the venue's cumulative PnL in USD at a moment: the last
 // point of its series at or before it, or the current value for a zero time.
 // The series is hourly over the last day and daily before that, so an older
-// moment is read at the midnight that opens its day.
+// moment is read at the midnight that opens its day. The venue dates a daily
+// point at the midnight that opens the day it closes, a day before its mark.
 func (p *PredictFun) CumulativePnL(ctx context.Context, at time.Time) (float64, error) {
 	if err := p.ready(); err != nil {
 		return 0, err
@@ -200,14 +214,18 @@ func (p *PredictFun) CumulativePnL(ctx context.Context, at time.Time) (float64, 
 	if at.IsZero() {
 		return pts[len(pts)-1].Y, nil
 	}
-	if at.Unix() < pts[0].X {
+	mark := at.Unix()
+	if period == "all" {
+		mark -= 24 * 60 * 60
+	}
+	if mark < pts[0].X {
 		if period == "all" {
 			// Before the account's first point it had no PnL at all.
 			return 0, nil
 		}
 		return 0, ErrPnLNotCovered
 	}
-	i := sort.Search(len(pts), func(i int) bool { return pts[i].X > at.Unix() })
+	i := sort.Search(len(pts), func(i int) bool { return pts[i].X > mark })
 	return pts[i-1].Y, nil
 }
 

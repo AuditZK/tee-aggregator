@@ -83,6 +83,9 @@ services:
     #   PREDICTFUN_API_KEY — the predict.fun application key. Not fatal when
     #     missing; the boot logs an Error and every predict.fun connect is
     #     refused as "not configured on the enclave".
+    #   NODEREAL_API_KEY — the indexed BNB Chain node that lists a predict.fun
+    #     account's USDT transfers. Not fatal when missing; the boot logs a
+    #     Warn and predict.fun accounts connect without a history.
     #   HISTORY_SYNC_NOTIFY_URL / HISTORY_SYNC_NOTIFY_TOKEN — the ping to
     #     analytics (<url>/<userUid>) after a rebuild, a deferred retry or any
     #     other write its 00:15 UTC copy misses. The token is sent as

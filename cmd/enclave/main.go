@@ -435,6 +435,10 @@ func main() {
 		logger.Error("predict.fun is not configured; every predict.fun connect and sync will be refused",
 			zap.String("hint", "set PREDICTFUN_API_KEY in the enclave environment, or ignore this if predict.fun is not offered"),
 		)
+	} else if cfg.PredictFunTransferIndexKey == "" {
+		logger.Warn("predict.fun has no transfer index; its accounts connect without a history",
+			zap.String("hint", "set NODEREAL_API_KEY in the enclave environment to rebuild predict.fun histories"),
+		)
 	}
 
 	// 11c. Wire HTTP proxy for geo-restricted exchanges (e.g. Binance from EU).
