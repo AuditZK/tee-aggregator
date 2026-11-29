@@ -151,7 +151,7 @@ func (p *PredictFun) fetchMoves(ctx context.Context, asOf time.Time) ([]predictF
 			if page == predictFunMaxTransferPages {
 				return nil, fmt.Errorf("predict.fun: more than %d pages of transfers", predictFunMaxTransferPages)
 			}
-			rows, next, err := p.transferPage(ctx, dir.param, pageKey)
+			rows, next, err := p.transferPage(ctx, dir.param, "asc", pageKey)
 			if err != nil {
 				return nil, err
 			}
@@ -194,12 +194,66 @@ func (p *PredictFun) fetchMoves(ctx context.Context, asOf time.Time) ([]predictF
 	return moves, nil
 }
 
-func (p *PredictFun) transferPage(ctx context.Context, direction, pageKey string) ([]predictFunTransfer, string, error) {
+// GetCashflows returns the capital that entered or left the account since a
+// moment, read from its USDT ledger newest first. Without the index there is
+// no ledger, and the sync derives the flows from the published PnL instead.
+func (p *PredictFun) GetCashflows(ctx context.Context, since time.Time) ([]*Cashflow, error) {
+	if err := p.ready(); err != nil {
+		return nil, err
+	}
+	if p.transfersURL == "" {
+		return nil, ErrNoCashflowLedger
+	}
+	wallet := strings.ToLower(p.wallet)
+	var flows []*Cashflow
+	for _, dir := range []struct {
+		param string
+		sign  float64
+	}{{"toAddress", 1}, {"fromAddress", -1}} {
+		pageKey := ""
+		for page, reached := 0, false; !reached; page++ {
+			if page == predictFunMaxTransferPages {
+				return nil, fmt.Errorf("predict.fun: more than %d pages of transfers", predictFunMaxTransferPages)
+			}
+			rows, next, err := p.transferPage(ctx, dir.param, "desc", pageKey)
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range rows {
+				amount, ok := predictFunHexAmount(r.Value)
+				if !ok || r.Time <= 0 {
+					return nil, fmt.Errorf("%w: predict.fun transfers: unreadable transfer", ErrTransient)
+				}
+				at := time.Unix(int64(r.Time), 0).UTC()
+				if at.Before(since) {
+					reached = true
+					continue
+				}
+				other := strings.ToLower(r.From)
+				if dir.sign < 0 {
+					other = strings.ToLower(r.To)
+				}
+				if predictFunContracts[other] || other == wallet {
+					continue
+				}
+				flows = append(flows, &Cashflow{Amount: dir.sign * amount, Currency: "USDT", Timestamp: at})
+			}
+			if next == "" || len(rows) == 0 {
+				break
+			}
+			pageKey = next
+		}
+	}
+	sort.SliceStable(flows, func(i, j int) bool { return flows[i].Timestamp.Before(flows[j].Timestamp) })
+	return flows, nil
+}
+
+func (p *PredictFun) transferPage(ctx context.Context, direction, order, pageKey string) ([]predictFunTransfer, string, error) {
 	filter := map[string]any{
 		"category":          []string{"20"},
 		direction:           strings.ToLower(p.wallet),
 		"contractAddresses": []string{strings.ToLower(predictFunUSDT)},
-		"order":             "asc",
+		"order":             order,
 		"maxCount":          "0x" + strconv.FormatInt(predictFunTransferPage, 16),
 	}
 	if pageKey != "" {

@@ -57,6 +57,11 @@ type Cashflow struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
+// ErrNoCashflowLedger is what a CashflowFetcher answers when it has no ledger
+// to read here, as opposed to a read that failed: the flows are then derived
+// another way, and nobody needs telling.
+var ErrNoCashflowLedger = errors.New("no cashflow ledger to read")
+
 // CashflowFetcher optionally provides deposit/withdrawal history.
 // Connectors that support capital flow tracking implement this interface.
 type CashflowFetcher interface {

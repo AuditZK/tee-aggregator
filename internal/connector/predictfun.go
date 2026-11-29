@@ -37,9 +37,10 @@ const PredictFunAPIKeyEnv = "PREDICTFUN_API_KEY"
 // keyed by its public address (the Predict account, stored as the API key).
 //
 // The venue's API states positions and a cumulative PnL series but no cash
-// and no deposits or withdrawals. Cash is read from the chain; the capital
-// flows of a sync are what moved the equity without moving that PnL, which
-// the sync derives through CumulativePnLProvider.
+// and no deposits or withdrawals. Cash is read from the chain, and so are the
+// capital flows when the enclave has a transfer index. Without one, the flows
+// of a sync are what moved the equity without moving that PnL, which the sync
+// derives through CumulativePnLProvider.
 type PredictFun struct {
 	wallet  string
 	apiKey  string

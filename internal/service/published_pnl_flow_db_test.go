@@ -12,12 +12,20 @@ import (
 )
 
 // pnlConnector reports no cashflows, only a cumulative PnL, the way predict.fun
-// does.
+// does without a transfer index. With ledger set it also reads its cashflows.
 type pnlConnector struct {
 	scriptedConnector
 	pnlAt  func(time.Time) (float64, error)
 	asked  []time.Time
 	pnlNow float64
+	ledger bool
+}
+
+func (c *pnlConnector) GetCashflows(ctx context.Context, since time.Time) ([]*connector.Cashflow, error) {
+	if !c.ledger {
+		return nil, connector.ErrNoCashflowLedger
+	}
+	return c.scriptedConnector.GetCashflows(ctx, since)
 }
 
 func (c *pnlConnector) CumulativePnL(_ context.Context, at time.Time) (float64, error) {
@@ -222,5 +230,56 @@ func TestDBFlowsFromPublishedPnL_SameDayRewriteAfterRecalibrationKeepsTheMidnigh
 	}
 	if snap := h.snapshotToday(t, "hyperliquid", "main"); snap.Deposits != 0 || snap.Withdrawals != 0 {
 		t.Errorf("row D = +%v/-%v, want none: the PnL since X 00:00 explains the move from the rebuilt row", snap.Deposits, snap.Withdrawals)
+	}
+}
+
+// The published PnL would book 820 here, the gap between the equity and its
+// own figure. The ledger states the 920 that came in, and is believed; when
+// its read fails the PnL is the fallback again.
+func TestDBFlowsFromTheLedgerWhenItIsRead(t *testing.T) {
+	today := startOfTodayUTC()
+	yesterday := today.Add(-24 * time.Hour)
+	for _, tc := range []struct {
+		name     string
+		readErr  error
+		deposits float64
+		asked    int
+	}{
+		{name: "the ledger is read", deposits: 920},
+		{name: "the ledger read fails", readErr: errors.New("index unreachable"), deposits: 820, asked: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDBHarness(t)
+			h.seedConnection(t, "predictfun", "main", dbKey, dbSecret)
+			if err := h.snaps.Upsert(h.ctx, &repository.Snapshot{
+				UserUID: dbUser, Exchange: "predictfun", Label: "main", Timestamp: yesterday,
+				TotalEquity: 1000, RealizedBalance: 1000,
+			}); err != nil {
+				t.Fatalf("seed yesterday: %v", err)
+			}
+			c := &pnlConnector{
+				scriptedConnector: scriptedConnector{
+					exchange:    "predictfun",
+					balances:    []connector.Balance{{Equity: 1900, Available: 1900}},
+					cashflows:   []*connector.Cashflow{{Amount: 920, Currency: "USDT", Timestamp: yesterday.Add(3 * time.Hour)}},
+					cashflowErr: tc.readErr,
+				},
+				ledger: true,
+				pnlNow: 380,
+				pnlAt:  func(time.Time) (float64, error) { return 300, nil },
+			}
+			h.plant(dbKey, dbSecret, c)
+
+			if res := h.sync.SyncConnectionScheduledByLabel(h.ctx, dbUser, "predictfun", "main"); !res.Success {
+				t.Fatalf("sync failed: %+v", res)
+			}
+			snap := h.snapshotToday(t, "predictfun", "main")
+			if math.Abs(snap.Deposits-tc.deposits) > 1e-6 || snap.Withdrawals != 0 {
+				t.Errorf("deposits, withdrawals = %v, %v, want %v, 0", snap.Deposits, snap.Withdrawals, tc.deposits)
+			}
+			if len(c.asked) != tc.asked {
+				t.Errorf("pnl asked %d times, want %d", len(c.asked), tc.asked)
+			}
+		})
 	}
 }
