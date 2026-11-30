@@ -17,6 +17,7 @@ import (
 
 	"github.com/trackrecord/enclave/internal/snpguest"
 	"go.uber.org/zap"
+	"golang.org/x/sync/singleflight"
 )
 
 // Platform values embedded in both the REST attestation response and the
@@ -116,6 +117,11 @@ type Service struct {
 	attestCachedAt time.Time
 	attestTTL      time.Duration
 
+	// refresh makes the callers that find the cache expired share one run of
+	// snpguest: the route is public, and a burst forked one per request.
+	refresh  singleflight.Group
+	generate func(ctx context.Context, nonce []byte) (*AttestationReport, error)
+
 	mu sync.RWMutex
 }
 
@@ -137,7 +143,7 @@ type Options struct {
 // without resolution the service would silently fall back to dev mode
 // on the TEE.
 func NewService(opts Options) *Service {
-	return &Service{
+	s := &Service{
 		tlsFingerprint: opts.TLSFingerprint,
 		e2ePublicKey:   opts.E2EPublicKey,
 		signingPubKey:  opts.SigningPubKey,
@@ -148,6 +154,8 @@ func NewService(opts Options) *Service {
 		vcekTTL:        7 * 24 * time.Hour,
 		attestTTL:      5 * time.Second,
 	}
+	s.generate = s.generateAttestation
+	return s
 }
 
 // GetAttestation returns the current attestation report (cached for 5s).
@@ -155,25 +163,38 @@ func NewService(opts Options) *Service {
 // verification. For freshness guarantees across sessions / callers, use
 // GetAttestationWithNonce (SEC-101).
 func (s *Service) GetAttestation(ctx context.Context) (*AttestationReport, error) {
-	s.mu.RLock()
-	if s.attestCache != nil && time.Since(s.attestCachedAt) < s.attestTTL {
-		cached := s.attestCache
-		s.mu.RUnlock()
+	if cached := s.cachedAttestation(); cached != nil {
 		return cached, nil
 	}
-	s.mu.RUnlock()
-
-	report, err := s.generateAttestation(ctx, nil)
+	// Detached from the caller: one client hanging up must not fail the
+	// others waiting on the same run.
+	v, err, _ := s.refresh.Do("attestation", func() (any, error) {
+		if cached := s.cachedAttestation(); cached != nil {
+			return cached, nil
+		}
+		report, err := s.generate(context.WithoutCancel(ctx), nil)
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		s.attestCache = report
+		s.attestCachedAt = time.Now()
+		s.mu.Unlock()
+		return report, nil
+	})
 	if err != nil {
 		return nil, err
 	}
+	return v.(*AttestationReport), nil
+}
 
-	s.mu.Lock()
-	s.attestCache = report
-	s.attestCachedAt = time.Now()
-	s.mu.Unlock()
-
-	return report, nil
+func (s *Service) cachedAttestation() *AttestationReport {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.attestCache != nil && time.Since(s.attestCachedAt) < s.attestTTL {
+		return s.attestCache
+	}
+	return nil
 }
 
 // GetAttestationWithNonce returns a fresh attestation report whose report_data
@@ -189,7 +210,7 @@ func (s *Service) GetAttestationWithNonce(ctx context.Context, nonce []byte) (*A
 	if len(nonce) == 0 {
 		return nil, fmt.Errorf("nonce is required")
 	}
-	return s.generateAttestation(ctx, nonce)
+	return s.generate(ctx, nonce)
 }
 
 func (s *Service) generateAttestation(ctx context.Context, nonce []byte) (*AttestationReport, error) {

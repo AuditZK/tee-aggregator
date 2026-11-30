@@ -207,7 +207,7 @@ func (h *Hyperliquid) GetTrades(ctx context.Context, start, end time.Time) ([]*T
 		Coin      string `json:"coin"`
 		Px        string `json:"px"`
 		Sz        string `json:"sz"`
-		Side      string `json:"side"` // "A" (buy) or "B" (sell)
+		Side      string `json:"side"` // "B" bid (buy) or "A" ask (sell)
 		Time      int64  `json:"time"`
 		Fee       string `json:"fee"`
 		Tid       int64  `json:"tid"`
@@ -230,7 +230,7 @@ func (h *Hyperliquid) GetTrades(ctx context.Context, start, end time.Time) ([]*T
 		pnl, _ := strconv.ParseFloat(f.ClosedPnl, 64)
 
 		side := "buy"
-		if f.Side == "B" {
+		if f.Side == "A" {
 			side = "sell"
 		}
 

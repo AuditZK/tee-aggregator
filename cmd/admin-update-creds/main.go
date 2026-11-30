@@ -3,12 +3,12 @@
 // Usage (inside the enclave container, which has DATABASE_URL + ENCRYPTION_KEY):
 //
 //	# Preferred: pass secrets via env vars so they do not appear in `ps -ef`.
-//	ADMIN_API_KEY="ro:713194:single:1777217715:ea4843..." \
+//	ADMIN_API_KEY="ro:<account-index>:single:<expiry>:<signature>" \
 //	ADMIN_API_SECRET="" \
 //	docker exec -it enclave_go_test /app/admin-update-creds \
-//	    -user-uid="1efeef34-5f45-523d-851e-e0b4b643a3d0" \
+//	    -user-uid="00000000-0000-5000-8000-000000000001" \
 //	    -exchange="lighter" \
-//	    -label="lighter account"
+//	    -label="example"
 //
 //	# Legacy (SEC-011): -api-key / -api-secret still accepted but require the
 //	# explicit -allow-insecure-flags switch. Avoid on shared hosts.
