@@ -175,6 +175,9 @@ func TestKrakenGetBalance_ValuesNonStableSpot(t *testing.T) {
 		"/0/private/Balance": func(w http.ResponseWriter) {
 			_, _ = w.Write([]byte(`{"error":[],"result":{"XXBT":"1.0","ZUSD":"250.0"}}`))
 		},
+		"/0/private/TradeBalance": func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(`{"error":[],"result":{"n":"0","m":"0"}}`))
+		},
 		"/0/public/Ticker": func(w http.ResponseWriter) {
 			// Legacy pair naming, price in c[0]. The :BTNL variant must be
 			// skipped rather than overwrite the plain pair.

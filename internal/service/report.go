@@ -532,8 +532,34 @@ func (s *ReportService) checkReportCache(ctx context.Context, req *GenerateRepor
 	if reportCurrency(report.BaseCurrency) != "USD" {
 		return nil
 	}
+	// The signing key is regenerated at every boot: a report signed before
+	// the last restart carries a key the attestation no longer vouches for.
+	// The row is also read back from a database the host controls, so its
+	// hash and signatures are checked again before it is served.
+	if !s.servesCachedReport(&report, req.UserUID) {
+		if s.logger != nil {
+			s.logger.Info("signed report cache bypassed: not signed by the running enclave for this user",
+				zap.String("user_uid", req.UserUID))
+		}
+		return nil
+	}
 
 	return &report
+}
+
+func (s *ReportService) servesCachedReport(report *signing.SignedReport, userUID string) bool {
+	if s.signer == nil || report.UserUID != userUID {
+		return false
+	}
+	if ok, err := signing.VerifyReportStrict(report, s.signer.PublicKey(), false); err != nil || !ok {
+		return false
+	}
+	if report.PercentReportHash != "" {
+		if ok, err := signing.VerifyPercentReport(report); err != nil || !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // cacheReport stores a signed report for deduplication.
