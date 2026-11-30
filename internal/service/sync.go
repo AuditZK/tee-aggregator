@@ -2628,8 +2628,7 @@ func (s *SyncService) syncFromHistoricalProvider(ctx context.Context, connMeta *
 		return err
 	}
 
-	s.persistHistoricalSnapshots(ctx, connMeta, historicalSnapshots, firstSync, sourceInEnclave, opts)
-	return nil
+	return s.persistHistoricalSnapshots(ctx, connMeta, historicalSnapshots, firstSync, sourceInEnclave, opts)
 }
 
 // checkAgainstStoredDays holds a reconstruction to the days already stored for

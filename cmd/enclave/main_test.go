@@ -137,3 +137,15 @@ func TestEnforceProductionAttestation_RefusesToBindADowngrade(t *testing.T) {
 		})
 	}
 }
+
+// Production is ENV=production in any case, as everywhere else in the config.
+// A capitalised value used to keep every other production gate and skip this
+// one, so the host could boot a production enclave without an attestation.
+func TestEnforceProductionAttestation_ProductionInAnyCase(t *testing.T) {
+	downgrade := &attestation.AttestationReport{Platform: attestation.PlatformSevSnp}
+	for _, env := range []string{"production", "Production", "PRODUCTION"} {
+		if enforceProductionAttestation(&config.Config{Env: env}, downgrade, zap.NewNop(), false) {
+			t.Errorf("ENV=%s bound a report without an attestation", env)
+		}
+	}
+}

@@ -365,18 +365,15 @@ func (s *Store) PoisonForTest(id string, ev SanitizedEvent) {
 	}
 }
 
+// broadcast sends under subMu, which cancel holds to close a channel: a send
+// on a closed channel panics the process.
 func (s *Store) broadcast(ev StreamEvent) {
 	s.subMu.Lock()
-	subs := make([]chan StreamEvent, 0, len(s.subscribers))
+	defer s.subMu.Unlock()
 	for ch := range s.subscribers {
-		subs = append(subs, ch)
-	}
-	s.subMu.Unlock()
-	for _, ch := range subs {
 		select {
 		case ch <- ev:
 		default:
-			// slow subscriber, drop
 		}
 	}
 }
