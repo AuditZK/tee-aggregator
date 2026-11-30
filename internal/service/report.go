@@ -582,7 +582,7 @@ func (s *ReportService) cacheReport(ctx context.Context, req *GenerateReportRequ
 
 // dropLeadingDustDays removes the run of days that precede the first
 // material equity. A history rebuilder that carries today's balances
-// backwards projects a stablecoin-dust residue ($0.0000969) over every day
+// backwards projects a stablecoin-dust residue, a fraction of a cent, over every day
 // before the account was funded; those days hold no capital, no trades and
 // no flows, and nothing can be measured on them. Keeping them anchors the
 // equity curve, the period start and the data-point count on a flat zero
@@ -590,7 +590,7 @@ func (s *ReportService) cacheReport(ctx context.Context, req *GenerateReportRequ
 // whose equity across connections reaches minTWRBaseUSD, or that carries a
 // cash flow of at least that much (the account's real inception). The flow
 // must be material: a rebuilt history books its first row's equity as an
-// inception deposit, so a dust first day carries a $0.0000969 "deposit"
+// inception deposit, so a dust first day carries a dust-sized "deposit"
 // that would otherwise pin the series on it. Interior runs are kept: an
 // account that blew up to dust and was refunded has a history, and the TWR
 // guards score those days. Snapshots must be sorted by timestamp.
