@@ -29,21 +29,21 @@ func near(a, b, tol float64) bool { return math.Abs(a-b) <= tol }
 // and the following ordinary day is scored on the funded base.
 func TestTWR_DustBaseThenFundingIsNotScored(t *testing.T) {
 	snaps := []*repository.Snapshot{
-		twrDay("2026-06-18", 0.00009689678233215773, 0, 0),
-		twrDay("2026-06-19", 0.00009689679133216486, 0, 0),
-		twrDay("2026-06-20", 11115.83587806676, 11000, 0), // +115.83 of PnL on the funding day
-		twrDay("2026-06-21", 11122.17920103673, 0, 0),
+		twrDay("2031-03-11", 0.00004213, 0, 0),
+		twrDay("2031-03-12", 0.00004214, 0, 0),
+		twrDay("2031-03-13", 5042.5, 5000, 0), // +42.50 of PnL on the funding day
+		twrDay("2031-03-14", 5051.25, 0, 0),
 	}
 	r := twrByDate(t, snaps)
-	if r["2026-06-20"].netReturn != 0 {
-		t.Fatalf("funding day on a dust base must score 0, got %v", r["2026-06-20"].netReturn)
+	if r["2031-03-13"].netReturn != 0 {
+		t.Fatalf("funding day on a dust base must score 0, got %v", r["2031-03-13"].netReturn)
 	}
-	want := (11122.17920103673 - 11115.83587806676) / 11115.83587806676
-	if !near(r["2026-06-21"].netReturn, want, 1e-12) {
-		t.Fatalf("day after funding: got %v want %v", r["2026-06-21"].netReturn, want)
+	want := (5051.25 - 5042.5) / 5042.5
+	if !near(r["2031-03-14"].netReturn, want, 1e-12) {
+		t.Fatalf("day after funding: got %v want %v", r["2031-03-14"].netReturn, want)
 	}
-	if !near(r["2026-06-21"].cumulativeReturn, want, 1e-12) {
-		t.Fatalf("cumulative must not carry the funding day: got %v want %v", r["2026-06-21"].cumulativeReturn, want)
+	if !near(r["2031-03-14"].cumulativeReturn, want, 1e-12) {
+		t.Fatalf("cumulative must not carry the funding day: got %v want %v", r["2031-03-14"].cumulativeReturn, want)
 	}
 }
 
