@@ -14,11 +14,10 @@ import (
 // their stats, and POST <historyNotifyURL>/<userUID> (notifyHistoryRebuilt)
 // does the same for one user on demand. A row written after the nightly copy
 // reaches neither unless its writer pings: the equity curve, read live, moves
-// on while the stats in user_metrics stay a day behind. On 2026-11-25 an IBKR
-// sync deferred at midnight by Flex rate limiting succeeded at 06:05, rewrote
-// one day and added two, and the customer's shared report showed the curve at
-// +8.89% against headline stats at -1.56% until the per-user sync was run by
-// hand.
+// on while the stats in user_metrics stay a day behind. A sync deferred at
+// midnight that succeeds in the morning rewrites days the nightly copy already
+// took, and a shared report then shows a curve that disagrees with its
+// headline stats until the per-user sync is run by hand.
 
 // analyticsNightlyRead is how long after 00:00 UTC the nightly copy starts. A
 // row committed before it is in that copy; one committed after may not be. A

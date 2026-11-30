@@ -44,7 +44,7 @@ func main() {
 	cfg := config.Load()
 
 	// SECURITY: In production, enforce secrets from GCP metadata (no .env files)
-	if cfg.Env == "production" {
+	if !cfg.IsDevelopment() {
 		enforceNoEnvFile()
 	}
 
@@ -58,7 +58,7 @@ func main() {
 
 	// 2. Init base logger with configurable log level
 	var baseLogger *zap.Logger
-	if cfg.Env == "production" {
+	if !cfg.IsDevelopment() {
 		prodCfg := zap.NewProductionConfig()
 		if level, err := zapcore.ParseLevel(cfg.LogLevel); err == nil {
 			prodCfg.Level = zap.NewAtomicLevelAt(level)
@@ -569,7 +569,7 @@ func main() {
 		// certainly forgot to inject the env var, and serving
 		// GenerateSignedReport unauthenticated is strictly worse than
 		// failing loudly on boot.
-		if cfg.Env == "production" {
+		if !cfg.IsDevelopment() {
 			logger.Fatal("ENCLAVE_JWT_SECRET must be set in production — refusing to start with JWT auth disabled")
 		}
 		logger.Warn("ENCLAVE_JWT_SECRET not set — gRPC JWT auth disabled (dev mode)")
@@ -877,7 +877,7 @@ func refreshSignerAttestation(
 		// is fatal. We must not boot prod with no attestation backing the
 		// signer. Periodic re-attestation failures keep the previous binding
 		// (transient hardware/network blips happen).
-		if initial && cfg.Env == "production" {
+		if initial && !cfg.IsDevelopment() {
 			logger.Fatal("production refuses to start without a fetched SEV-SNP attestation",
 				zap.Error(attestErr),
 			)
@@ -1015,7 +1015,7 @@ func checkBenchmarkConfig(url, token string, isDev bool) error {
 // only became true when the process restarted, which is exactly when the
 // startup Fatal would have caught it.
 func enforceProductionAttestation(cfg *config.Config, report *attestation.AttestationReport, logger *zap.Logger, initial bool) bool {
-	if cfg.Env != "production" {
+	if cfg.IsDevelopment() {
 		return true
 	}
 
@@ -1059,7 +1059,7 @@ func enforceProductionAttestation(cfg *config.Config, report *attestation.Attest
 // is a no-op — that is an explicit opt-out, documented in SECURITY.md.
 //
 // Behaviour when a mismatch is detected:
-//   - Production (cfg.Env == "production"): logger.Fatal — we must not sign
+//   - Production (!cfg.IsDevelopment()): logger.Fatal — we must not sign
 //     reports with an enclave build that was not audited.
 //   - Development: logger.Warn so a freshly rebuilt binary can run locally
 //     before its hash is published.
@@ -1093,7 +1093,7 @@ func enforceMeasurementAllowlist(cfg *config.Config, report *attestation.Attesta
 		}
 	}
 
-	if cfg.Env == "production" {
+	if !cfg.IsDevelopment() {
 		logger.Fatal("SEV-SNP measurement not in allowlist — refusing to start",
 			zap.String("measured", measured),
 			zap.Int("allowlist_size", len(cfg.MeasurementAllowlist)),

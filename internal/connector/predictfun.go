@@ -210,6 +210,11 @@ func (p *PredictFun) CumulativePnL(ctx context.Context, at time.Time) (float64, 
 		return 0, err
 	}
 	if len(pts) == 0 {
+		if period == "1d" {
+			// The hourly series always holds the last day of an account that
+			// has one: empty, it is a failed read, not a zero PnL.
+			return 0, ErrPnLNotCovered
+		}
 		return 0, nil
 	}
 	if at.IsZero() {
