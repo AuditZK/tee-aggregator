@@ -883,11 +883,20 @@ func aggregateToMonthlyReturns(daily []dailyReturn, snapshots []*repository.Snap
 		endCumulative := lastDay.cumulativeReturn
 
 		// Monthly return from cumulative ratios
+		// After a -100% day the cumulative ratio is 0/0, and a non-finite
+		// figure makes the report impossible to sign: the month is its own days.
 		var monthlyRet float64
-		if prevCumulative == 0 && endCumulative == 0 {
+		switch {
+		case prevCumulative == 0 && endCumulative == 0:
 			monthlyRet = 0
-		} else {
+		case 1+prevCumulative > 0:
 			monthlyRet = (1+endCumulative)/(1+prevCumulative) - 1
+		default:
+			growth := 1.0
+			for _, dr := range mg.returns {
+				growth *= 1 + dr.netReturn
+			}
+			monthlyRet = growth - 1
 		}
 
 		prevCumulative = endCumulative
