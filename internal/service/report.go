@@ -723,15 +723,6 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 			totalPrevEquity += lastEq
 		}
 
-		if totalPrevEquity == 0 {
-			// Update known exchanges
-			for ex, snap := range dg.exchanges {
-				knownExchanges[ex] = snap.TotalEquity
-				lastSeen[ex] = dateStr
-			}
-			continue
-		}
-
 		// Calculate current total, handling new exchanges as virtual deposits
 		totalCurrentEquity := 0.0
 		closeEquity := 0.0
@@ -739,6 +730,9 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 		dayWithdrawals := 0.0
 		openWithdrawals := 0.0
 		virtualDeposits := 0.0
+		// Deposits read off a venue's own ledger, with the balance reconciled
+		// against it (isBalanceReconciled): their money is in the equity.
+		ledgerDeposits := 0.0
 
 		for ex, lastEq := range knownExchanges {
 			if snap, exists := dg.exchanges[ex]; exists {
@@ -748,6 +742,9 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 				closeEquity += snap.TotalEquity
 				dayDeposits += math.Abs(snap.Deposits)
 				dayWithdrawals += math.Abs(snap.Withdrawals)
+				if isBalanceReconciled(snap.Exchange) {
+					ledgerDeposits += math.Abs(snap.Deposits)
+				}
 				if withdrawalsAtOpen[snap.Exchange] {
 					openWithdrawals += math.Abs(snap.Withdrawals)
 				}
@@ -800,12 +797,20 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 		// A deposit as large as the close that left the equity where it was
 		// never reached the equity read here (booked twice, or paid into a
 		// balance outside it): read as a loss it would cost the whole deposit.
+		// Not on a ledger-reconciled venue, where such a deposit is in the
+		// equity by construction and the day was a real loss.
+		//
+		// Money at risk of which nothing is left and nothing was withdrawn is
+		// a total loss, whatever the size of the refill or of the base before.
 		base := adjustedPrev + dayDeposits - openWithdrawals
+		unledgered := dayDeposits - ledgerDeposits
 		var dayReturn float64
 		switch {
-		case dayWithdrawals == 0 && dayDeposits >= closeEquity && dayDeposits > 0 &&
-			math.Abs(closeEquity-adjustedPrev) < unmovedEquityShare*dayDeposits:
+		case dayWithdrawals == 0 && unledgered > 0 && unledgered >= closeEquity &&
+			math.Abs(closeEquity-adjustedPrev) < unmovedEquityShare*unledgered:
 			dayReturn = 0
+		case base >= minTWRBaseUSD && closeEquity+dayWithdrawals < minTWRBaseUSD:
+			dayReturn = max((totalCurrentEquity+virtualDeposits-adjustedPrev)/base, -1)
 		case adjustedPrev >= minTWRBaseUSD && base >= minTWRBaseUSD && dayDeposits+dayWithdrawals <= flowDominanceRatio*adjustedPrev:
 			dayReturn = max((totalCurrentEquity+virtualDeposits-adjustedPrev)/base, -1)
 		default:

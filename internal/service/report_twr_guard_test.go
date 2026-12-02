@@ -107,8 +107,8 @@ func TestTWR_InflowCoveringTheCloseIsAReset(t *testing.T) {
 		twrDay("2026-01-04", 5100, 0, 0),
 	}
 	r := twrByDate(t, snaps)
-	if r["2026-01-03"].netReturn != 0 {
-		t.Fatalf("refund day must be a reset, got %v", r["2026-01-03"].netReturn)
+	if day, ok := r["2026-01-03"]; !ok || day.netReturn != 0 {
+		t.Fatalf("refund day must be a 0%% row, got %+v (present %v)", day, ok)
 	}
 	if !near(r["2026-01-04"].netReturn, 0.02, 1e-12) {
 		t.Fatalf("day after refund: got %v want 0.02", r["2026-01-04"].netReturn)
@@ -230,5 +230,47 @@ func TestTWR_UnmovedEquityRuleLeavesRefilledLossesScored(t *testing.T) {
 	})
 	if want := (1000.0 - 2500 - 1000) / 3800; !near(paidOut["2031-04-02"].netReturn, want, 1e-12) {
 		t.Fatalf("withdrawal the same day: got %v want %v", paidOut["2031-04-02"].netReturn, want)
+	}
+}
+
+func igTWRDay(d string, equity, deposits, withdrawals float64) *repository.Snapshot {
+	s := twrDay(d, equity, deposits, withdrawals)
+	s.Exchange = "ig"
+	return s
+}
+
+// On a venue whose flows are read off its ledger and reconciled with the
+// balance, a deposit that leaves the equity where it was went into a loss: the
+// refilled day is scored.
+func TestTWR_LedgerVenueRefillToThePreviousLevelIsALoss(t *testing.T) {
+	r := twrByDate(t, []*repository.Snapshot{
+		igTWRDay("2031-05-01", 1000, 0, 0),
+		igTWRDay("2031-05-02", 1000, 1000, 0),
+	})
+	if want := (1000.0 - 1000 - 1000) / 2000; !near(r["2031-05-02"].netReturn, want, 1e-12) {
+		t.Fatalf("refilled day on a ledger venue: got %v want %v", r["2031-05-02"].netReturn, want)
+	}
+}
+
+// Nothing left and nothing withdrawn is a total loss, even when the refill
+// dwarfs the base before or the base before was dust.
+func TestTWR_TotalLossIsMinusOneWhateverTheRefill(t *testing.T) {
+	big := twrByDate(t, []*repository.Snapshot{
+		igTWRDay("2031-05-01", 100, 0, 0),
+		igTWRDay("2031-05-02", 0, 2000, 0),
+	})
+	if got := big["2031-05-02"].netReturn; got != -1 {
+		t.Fatalf("refill twenty times the base, all lost: got %v want -1", got)
+	}
+	dust := twrByDate(t, []*repository.Snapshot{
+		igTWRDay("2031-05-01", 1000, 0, 0),
+		igTWRDay("2031-05-02", 1e-15, 0, 1000),
+		igTWRDay("2031-05-03", 0, 500, 0),
+	})
+	if got := dust["2031-05-02"].netReturn; !near(got, 0, 1e-12) {
+		t.Fatalf("everything withdrawn is not a loss: got %v", got)
+	}
+	if got := dust["2031-05-03"].netReturn; got != -1 {
+		t.Fatalf("deposit onto an emptied account, all lost: got %v want -1", got)
 	}
 }
