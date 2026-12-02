@@ -118,6 +118,7 @@ type igOpenPosition struct {
 	size         float64
 	level        float64
 	contractSize float64
+	currency     string
 	mark         float64
 	opened       time.Time
 }
@@ -219,10 +220,17 @@ func igClosedSlices(lines []igLedgerLine) ([]igHeld, map[string]float64, error) 
 // igOpenSlices values the positions still open. Where no closed deal of the
 // instrument gives a point value, one shared ratio over contract size makes
 // the open positions add up to the unrealised P&L the account reports.
+//
+// That ratio is the rate from the instruments' currency to the account's, and
+// the account reports one figure: it can be read for positions quoted in one
+// currency, off a move that is not nil. Short of that the positions keep no
+// point value, and a history holding one of them over a midnight is refused
+// until its deal closes and prices it.
 func igOpenSlices(open []igOpenPosition, points map[string]float64, profitLoss float64) []igHeld {
 	held := make([]igHeld, 0, len(open))
 	known, raw := 0.0, 0.0
 	var unknown []int
+	readable := true
 	for _, p := range open {
 		size := p.size
 		if !p.long {
@@ -233,17 +241,20 @@ func igOpenSlices(open []igOpenPosition, points map[string]float64, profitLoss f
 			h.point = math.Abs(pt)
 			known += h.point * (p.mark - p.level) * size
 		} else {
+			if p.mark <= 0 || (len(unknown) > 0 && p.currency != open[unknown[0]].currency) {
+				readable = false
+			}
 			unknown = append(unknown, len(held))
 			raw += (p.mark - p.level) * size * igContractSize(p.contractSize)
 		}
 		held = append(held, h)
 	}
-	ratio := 1.0
-	if math.Abs(raw) > igMinPointMove {
-		ratio = (profitLoss - known) / raw
+	if !readable || math.Abs(raw) <= igMinPointMove {
+		return held
 	}
+	ratio := (profitLoss - known) / raw
 	if ratio <= 0 {
-		ratio = 1
+		return held
 	}
 	for _, k := range unknown {
 		held[k].point = ratio * igContractSize(open[k].contractSize)
@@ -412,10 +423,6 @@ func (i *IG) GetHistoricalSnapshots(ctx context.Context, since time.Time) ([]*Hi
 	}
 	start = truncUTCDay(start)
 
-	acct, err := i.fetchSelectedAccount(ctx)
-	if err != nil {
-		return nil, err
-	}
 	txs, err := i.fetchTransactions(ctx, start, now)
 	if err != nil {
 		return nil, err
@@ -435,6 +442,14 @@ func (i *IG) GetHistoricalSnapshots(ctx context.Context, since time.Time) ([]*Hi
 	}
 
 	closed, points, err := igClosedSlices(lines)
+	if err != nil {
+		return nil, err
+	}
+	// Read after the ledger and beside the positions: the cash is walked back
+	// from this balance through that ledger, and the unrealised P&L is set
+	// against these positions' marks. A ledger of many pages takes minutes,
+	// in which a deal closes and the market moves.
+	acct, err := i.fetchSelectedAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -597,6 +612,7 @@ func (i *IG) fetchOpenPositions(ctx context.Context) ([]igOpenPosition, error) {
 				Size           float64 `json:"size"`
 				Level          float64 `json:"level"`
 				ContractSize   float64 `json:"contractSize"`
+				Currency       string  `json:"currency"`
 				CreatedDateUTC string  `json:"createdDateUTC"`
 			} `json:"position"`
 		} `json:"positions"`
@@ -625,6 +641,7 @@ func (i *IG) fetchOpenPositions(ctx context.Context) ([]igOpenPosition, error) {
 			size:         p.Position.Size,
 			level:        p.Position.Level,
 			contractSize: p.Position.ContractSize,
+			currency:     strings.ToUpper(strings.TrimSpace(p.Position.Currency)),
 			mark:         mark,
 			opened:       opened,
 		})
