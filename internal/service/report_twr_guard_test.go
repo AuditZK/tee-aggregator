@@ -196,3 +196,39 @@ func TestTWR_WipeOutOnARefilledDay(t *testing.T) {
 		t.Fatalf("with a withdrawal: got %v", r["2031-03-11"].netReturn)
 	}
 }
+
+// A deposit worth the close that leaves the equity where it was never reached
+// the equity read here. The day is not scored, and the days around it are.
+func TestTWR_DepositThatLeavesTheEquityUnmovedIsNotScored(t *testing.T) {
+	snaps := []*repository.Snapshot{
+		twrDay("2031-04-01", 1000, 0, 0),
+		twrDay("2031-04-02", 1010, 2800, 0),
+		twrDay("2031-04-03", 1111, 0, 0),
+	}
+	r := twrByDate(t, snaps)
+	if r["2031-04-02"].netReturn != 0 {
+		t.Fatalf("unmoved equity under a deposit: got %v want 0", r["2031-04-02"].netReturn)
+	}
+	if !near(r["2031-04-03"].netReturn, 0.1, 1e-12) {
+		t.Fatalf("day after: got %v want 0.1", r["2031-04-03"].netReturn)
+	}
+}
+
+// The equity moved, or money also left: the day is a refilled loss and stays
+// scored.
+func TestTWR_UnmovedEquityRuleLeavesRefilledLossesScored(t *testing.T) {
+	moved := twrByDate(t, []*repository.Snapshot{
+		twrDay("2031-04-01", 1000, 0, 0),
+		twrDay("2031-04-02", 700, 2800, 0),
+	})
+	if want := (700.0 - 2800 - 1000) / 3800; !near(moved["2031-04-02"].netReturn, want, 1e-12) {
+		t.Fatalf("equity moved: got %v want %v", moved["2031-04-02"].netReturn, want)
+	}
+	paidOut := twrByDate(t, []*repository.Snapshot{
+		twrDay("2031-04-01", 1000, 0, 0),
+		twrDay("2031-04-02", 1000, 2800, 300),
+	})
+	if want := (1000.0 - 2500 - 1000) / 3800; !near(paidOut["2031-04-02"].netReturn, want, 1e-12) {
+		t.Fatalf("withdrawal the same day: got %v want %v", paidOut["2031-04-02"].netReturn, want)
+	}
+}
