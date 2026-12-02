@@ -510,11 +510,6 @@ func (s *Server) GetPerformanceMetrics(ctx context.Context, req *pb.PerformanceM
 	if err := validation.ValidateOptionalTimestampMillis(req.EndDate, "end_date"); err != nil {
 		return &pb.PerformanceMetricsResponse{Success: false, Error: err.Error()}, nil
 	}
-	if req.StartDate != 0 && req.EndDate != 0 {
-		if err := validation.ValidateTimestampRange(time.UnixMilli(req.StartDate), time.UnixMilli(req.EndDate)); err != nil {
-			return &pb.PerformanceMetricsResponse{Success: false, Error: err.Error()}, nil
-		}
-	}
 	exchange := strings.ToLower(rawExchange)
 
 	start := time.UnixMilli(req.StartDate)
@@ -524,6 +519,14 @@ func (s *Server) GetPerformanceMetrics(ctx context.Context, req *pb.PerformanceM
 	}
 	if req.EndDate == 0 {
 		end = time.Now()
+	}
+	// The defaults are resolved first: checked only when both bounds were
+	// given, one bound alone escaped the range cap.
+	if !start.Before(end) {
+		return &pb.PerformanceMetricsResponse{Success: false, Error: "start_date must be before end_date"}, nil
+	}
+	if err := validation.ValidateTimestampRange(start, end); err != nil {
+		return &pb.PerformanceMetricsResponse{Success: false, Error: err.Error()}, nil
 	}
 
 	excludedConnectionKeys := map[string]struct{}{}

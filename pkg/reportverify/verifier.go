@@ -171,7 +171,7 @@ func (v *Verifier) Verify(report *SignedReport) error {
 		v.ExpectedSigningPublicKey,
 		v.Nonce,
 	)
-	if !constantTimeHexEqual(att.ReportData, expected) {
+	if !reportDataMatches(att.ReportData, expected) {
 		return ErrReportDataMismatch
 	}
 
@@ -217,6 +217,22 @@ func expectedReportData(tlsFingerprint, e2ePublicKey, signingPublicKey string, n
 	writeLenPrefixed(h, []byte(signingPublicKey))
 	writeLenPrefixed(h, nonce)
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// reportDataMatches compares the attested report_data with the expected
+// digest. SEV-SNP's report_data field is 64 bytes and the enclave fills it
+// with the 32-byte digest followed by zeros, so the attested value is twice
+// the digest's length; anything after the digest must be zero.
+func reportDataMatches(attested, expected string) bool {
+	if len(attested) == 2*len(expected) {
+		for i := len(expected); i < len(attested); i++ {
+			if attested[i] != '0' {
+				return false
+			}
+		}
+		attested = attested[:len(expected)]
+	}
+	return constantTimeHexEqual(attested, expected)
 }
 
 func writeLenPrefixed(h hash.Hash, b []byte) {

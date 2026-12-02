@@ -390,7 +390,16 @@ func (l *Lighter) downloadCSV(ctx context.Context, csvURL string) ([]lighterExpo
 		return nil, err
 	}
 
-	resp, err := l.client.Do(req)
+	// Only the first URL was checked: a redirect could lead the enclave to
+	// an internal address.
+	client := *l.client
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		return l.assertExportURL(next.Context(), next.URL.String())
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

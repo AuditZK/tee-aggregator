@@ -780,13 +780,17 @@ func (i *IBKR) GetBalance(ctx context.Context) (*Balance, error) {
 	return i.parseBalanceFromReport(report)
 }
 
+// ErrFlexNoNAVSection marks a Flex query that does not include the Net Asset
+// Value (NAV) in Base section, which every equity figure is read from.
+var ErrFlexNoNAVSection = errors.New("ibkr flex query has no Net Asset Value (NAV) in Base section; add it to the query")
+
 func (i *IBKR) parseBalanceFromReport(report []byte) (*Balance, error) {
 	var flex struct {
 		XMLName        xml.Name `xml:"FlexQueryResponse"`
 		FlexStatements struct {
 			FlexStatement struct {
 				AccountID           string `xml:"accountId,attr"`
-				EquitySummaryInBase struct {
+				EquitySummaryInBase *struct {
 					EquitySummaryByReportDateInBase []struct {
 						ReportDate           string `xml:"reportDate,attr"`
 						Currency             string `xml:"currency,attr"`
@@ -814,7 +818,12 @@ func (i *IBKR) parseBalanceFromReport(report []byte) (*Balance, error) {
 		return nil, fmt.Errorf("parse flex report: %w", err)
 	}
 
-	summaries := flex.FlexStatements.FlexStatement.EquitySummaryInBase.EquitySummaryByReportDateInBase
+	nav := flex.FlexStatements.FlexStatement.EquitySummaryInBase
+	if nav == nil {
+		// Without the section the account reads as worth zero.
+		return nil, ErrFlexNoNAVSection
+	}
+	summaries := nav.EquitySummaryByReportDateInBase
 	i.cachedBalanceAsOf = time.Time{}
 	if len(summaries) == 0 {
 		return &Balance{Currency: "USD"}, nil
