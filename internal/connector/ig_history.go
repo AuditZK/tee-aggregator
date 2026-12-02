@@ -638,22 +638,19 @@ const igAllowanceWaits = 4
 
 var igAllowanceWait = 20 * time.Second
 
-// doAuthedPaced is doAuthed for the history reconstruction, which makes more
-// requests in a row than IG allows a key or an account in a minute: a request
-// refused on either allowance is made again once it resets.
+// doAuthedPaced is doAuthed for the reads that make more requests in a row
+// than IG allows a key or an account in a minute, the history reconstruction
+// and the walk of the ledger's pages: a request refused on either allowance
+// is made again once it resets.
 func (i *IG) doAuthedPaced(ctx context.Context, version, path string, query url.Values, accountID string) ([]byte, error) {
 	body, err := i.doAuthed(ctx, version, path, query, accountID)
-	for wait := 0; err != nil && wait < igAllowanceWaits && igMinuteAllowance(err); wait++ {
+	for wait := 0; err != nil && wait < igAllowanceWaits && igMinuteAllowanceBody(body); wait++ {
 		if serr := sleepCtx(ctx, igAllowanceWait); serr != nil {
 			return body, serr
 		}
 		body, err = i.doAuthed(ctx, version, path, query, accountID)
 	}
 	return body, err
-}
-
-func igMinuteAllowance(err error) bool {
-	return strings.Contains(err.Error(), "exceeded-api-key-allowance") || strings.Contains(err.Error(), "exceeded-account-allowance")
 }
 
 // igZonedDate matches a date followed by a zone offset, its sign possibly
