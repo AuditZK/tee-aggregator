@@ -651,6 +651,90 @@ func ParseIGDecimal(s string) (float64, error) {
 	return strconv.ParseFloat(sign.String()+body, 64)
 }
 
+// igDecimalMark reads the account locale's decimal mark off its ledger. A lone
+// separator with three digits behind it is ambiguous: "1,234" is a grouped
+// amount, but "157.125" is a USD/JPY level. Any other number of digits behind
+// a lone separator, or the rightmost of two, can only be the decimal mark.
+// 0 when the ledger never settles it, or settles it both ways.
+func igDecimalMark(txs []IGRawTransaction) rune {
+	seen := map[rune]bool{}
+	for _, t := range txs {
+		for _, s := range []string{t.ProfitAndLoss, t.OpenLevel, t.CloseLevel} {
+			if m := igUnambiguousMark(s); m != 0 {
+				seen[m] = true
+			}
+		}
+	}
+	switch {
+	case seen['.'] && !seen[',']:
+		return '.'
+	case seen[','] && !seen['.']:
+		return ','
+	}
+	return 0
+}
+
+func igUnambiguousMark(s string) rune {
+	var digits strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' || r == '.' || r == ',' {
+			digits.WriteRune(r)
+		}
+	}
+	body := digits.String()
+	lastDot, lastComma := strings.LastIndexByte(body, '.'), strings.LastIndexByte(body, ',')
+	if lastDot >= 0 && lastComma >= 0 {
+		if lastDot > lastComma {
+			return '.'
+		}
+		return ','
+	}
+	for _, sep := range []byte{'.', ','} {
+		at := strings.LastIndexByte(body, sep)
+		if at < 0 || strings.Count(body, string(sep)) > 1 {
+			continue
+		}
+		if n := len(body) - at - 1; n > 0 && n != 3 {
+			return rune(sep)
+		}
+	}
+	return 0
+}
+
+// ParseIGLevel reads a deal level with the decimal mark of the ledger it came
+// from. Read as an amount, a level of three decimals (USD/JPY, spot silver)
+// lost its point and came out a thousand times too large, and so did the
+// position value and the point value derived from it. Without a known mark,
+// or with the mark repeated, it reads as an amount.
+func ParseIGLevel(s string, mark rune) (float64, error) {
+	if mark == 0 {
+		return ParseIGDecimal(s)
+	}
+	var sign, digits strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9', r == '.', r == ',':
+			digits.WriteRune(r)
+		case (r == '-' || r == '+') && sign.Len() == 0 && digits.Len() == 0:
+			sign.WriteRune(r)
+		}
+	}
+	body := digits.String()
+	if strings.Count(body, string(mark)) > 1 {
+		return ParseIGDecimal(s)
+	}
+	group := "."
+	if mark == '.' {
+		group = ","
+	}
+	body = strings.ReplaceAll(body, group, "")
+	body = strings.Replace(body, string(mark), ".", 1)
+	if strings.Trim(body, ".") == "" {
+		return 0, fmt.Errorf("parse ig level %q", s)
+	}
+	return strconv.ParseFloat(sign.String()+body, 64)
+}
+
 func parseIGTime(s string) (time.Time, error) {
 	if ts, err := time.Parse(igTimeFormat, s); err == nil {
 		return ts.UTC(), nil
@@ -970,7 +1054,7 @@ func (i *IG) fetchTransactions(ctx context.Context, from, to time.Time) ([]IGRaw
 // igTradeFrom converts one ledger line to a Trade, reporting false when the
 // line is not a dealt trade inside [start, end] or carries a field that will
 // not parse.
-func igTradeFrom(t IGRawTransaction, start, end time.Time) (*Trade, bool) {
+func igTradeFrom(t IGRawTransaction, start, end time.Time, mark rune) (*Trade, bool) {
 	if t.CashTransaction {
 		return nil, false
 	}
@@ -999,7 +1083,7 @@ func igTradeFrom(t IGRawTransaction, start, end time.Time) (*Trade, bool) {
 	if err != nil {
 		return nil, false
 	}
-	price, err := ParseIGDecimal(t.CloseLevel)
+	price, err := ParseIGLevel(t.CloseLevel, mark)
 	if err != nil {
 		price = 0
 	}
@@ -1034,8 +1118,9 @@ func (i *IG) GetTrades(ctx context.Context, start, end time.Time) ([]*Trade, err
 	}
 
 	trades := make([]*Trade, 0, len(txs))
+	mark := igDecimalMark(txs)
 	for _, t := range txs {
-		if trade, ok := igTradeFrom(t, start, end); ok {
+		if trade, ok := igTradeFrom(t, start, end, mark); ok {
 			trades = append(trades, trade)
 		}
 	}
@@ -1061,6 +1146,7 @@ func igInstrumentKey(name string) string {
 // keeps a deal whose open level IG wrote on another scale from setting it.
 func igPointValues(txs []IGRawTransaction) map[string]float64 {
 	samples := map[string][]float64{}
+	mark := igDecimalMark(txs)
 	for _, t := range txs {
 		if !isIGTradeLine(t) {
 			continue
@@ -1069,8 +1155,8 @@ func igPointValues(txs []IGRawTransaction) map[string]float64 {
 		if err != nil {
 			continue
 		}
-		open, oerr := ParseIGDecimal(t.OpenLevel)
-		closeLevel, cerr := ParseIGDecimal(t.CloseLevel)
+		open, oerr := ParseIGLevel(t.OpenLevel, mark)
+		closeLevel, cerr := ParseIGLevel(t.CloseLevel, mark)
 		pnl, perr := ParseIGDecimal(t.ProfitAndLoss)
 		if oerr != nil || cerr != nil || perr != nil {
 			continue
