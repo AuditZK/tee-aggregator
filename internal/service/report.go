@@ -23,6 +23,8 @@ import (
 const (
 	minTWRBaseUSD      = 1.0
 	flowDominanceRatio = 10.0
+	// A deposit moved the equity when the close shifted by this share of it.
+	unmovedEquityShare = 0.10
 )
 
 // withdrawalsAtOpen lists the venues whose daily close already excludes the
@@ -794,9 +796,16 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 		// A day is not reset because its net inflow covers the close: with
 		// capital at risk the day before, that is an account refilled while it
 		// lost, and scoring it 0% left only the rebounds in the return.
+		//
+		// A deposit as large as the close that left the equity where it was
+		// never reached the equity read here (booked twice, or paid into a
+		// balance outside it): read as a loss it would cost the whole deposit.
 		base := adjustedPrev + dayDeposits - openWithdrawals
 		var dayReturn float64
 		switch {
+		case dayWithdrawals == 0 && dayDeposits >= closeEquity && dayDeposits > 0 &&
+			math.Abs(closeEquity-adjustedPrev) < unmovedEquityShare*dayDeposits:
+			dayReturn = 0
 		case adjustedPrev >= minTWRBaseUSD && base >= minTWRBaseUSD && dayDeposits+dayWithdrawals <= flowDominanceRatio*adjustedPrev:
 			dayReturn = max((totalCurrentEquity+virtualDeposits-adjustedPrev)/base, -1)
 		default:
