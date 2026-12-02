@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -622,6 +623,9 @@ func (i *IG) fetchOpenPositions(ctx context.Context) ([]igOpenPosition, error) {
 	return out, nil
 }
 
+// igSpacedOffset matches a date whose zone offset lost its "+" to a space.
+var igSpacedOffset = regexp.MustCompile(`^\S+T\d{2}:\d{2}:\d{2}(\.\d+)? \d{2}:\d{2}$`)
+
 // fetchActivityEpics maps market names to the epics the activity history
 // pairs them with over [from, to].
 func (i *IG) fetchActivityEpics(ctx context.Context, from, to time.Time) (map[string]map[string]bool, error) {
@@ -674,12 +678,17 @@ func (i *IG) fetchActivityEpics(ctx context.Context, from, to time.Time) (map[st
 		if at := strings.Index(path, "/history/"); at >= 0 {
 			path = path[at:]
 		}
-		// IG writes the zone offset of its dates with a bare "+", which a
-		// query decoder reads as a space: the next request then carried a
-		// date IG could not parse.
+		// IG writes the zone offset of its dates with a "+" it does not
+		// escape, bare or already turned into a space: either way the next
+		// request carried a date IG could not parse.
 		q, err = url.ParseQuery(strings.ReplaceAll(next.RawQuery, "+", "%2B"))
 		if err != nil {
 			return nil, fmt.Errorf("parse ig activity paging: %w", err)
+		}
+		for _, bound := range []string{"from", "to"} {
+			if v := q.Get(bound); igSpacedOffset.MatchString(v) {
+				q.Set(bound, strings.Replace(v, " ", "+", 1))
+			}
 		}
 		q.Del("version")
 	}

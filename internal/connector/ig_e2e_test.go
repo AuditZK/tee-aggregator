@@ -39,9 +39,11 @@ type igFakeServer struct {
 	activities    []map[string]any
 	// activityPaged serves the activities one per page, each page linking to
 	// the next the way IG does: a date with a zone offset, its "+" unescaped.
-	activityPaged bool
-	bars          map[string][]map[string]any
-	priceHits     atomic.Int32
+	// activityLinkOffset is how the link writes that "+".
+	activityPaged      bool
+	activityLinkOffset string
+	bars               map[string][]map[string]any
+	priceHits          atomic.Int32
 
 	logins     atomic.Int32
 	authedReqs atomic.Int32
@@ -139,7 +141,8 @@ func (f *igFakeServer) writeActivityPage(w http.ResponseWriter, r *http.Request)
 	}
 	next := ""
 	if page+1 < len(f.activities) {
-		next = fmt.Sprintf("/history/activity?version=3&from=2031-07-16T00:00:00+01:00&to=2031-07-20T00:00:00+01:00&detailed=true&pageSize=1&page=%d", page+1)
+		o := f.activityLinkOffset
+		next = fmt.Sprintf("/history/activity?version=3&from=2031-07-16T00:00:00%s01:00&to=2031-07-20T00:00:00%s01:00&detailed=true&pageSize=1&page=%d", o, o, page+1)
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"activities": f.activities[page : page+1],
@@ -652,18 +655,22 @@ func TestIGActivityPagingKeepsTheZoneOffset(t *testing.T) {
 	activity := func(name, epic string) map[string]any {
 		return map[string]any{"epic": epic, "details": map[string]any{"marketName": name}}
 	}
-	fake := &igFakeServer{activityPaged: true, activities: []map[string]any{
-		activity("Market A", "EPIC.A"), activity("Market B", "EPIC.B"), activity("Market C", "EPIC.C"),
-	}}
-	ig := newIGFake(t, fake)
-	from := time.Date(2031, 7, 16, 0, 0, 0, 0, time.UTC)
-	epics, err := ig.fetchActivityEpics(context.Background(), from, from.AddDate(0, 0, 4))
-	if err != nil {
-		t.Fatalf("fetchActivityEpics: %v", err)
-	}
-	for _, name := range []string{"Market A", "Market B", "Market C"} {
-		if len(epics[name]) != 1 {
-			t.Errorf("%s: epics = %v, want the one of its page", name, epics[name])
-		}
+	for name, offset := range map[string]string{"bare plus": "+", "space": " ", "escaped space": "%20", "escaped plus": "%2B"} {
+		t.Run(name, func(t *testing.T) {
+			fake := &igFakeServer{activityPaged: true, activityLinkOffset: offset, activities: []map[string]any{
+				activity("Market A", "EPIC.A"), activity("Market B", "EPIC.B"), activity("Market C", "EPIC.C"),
+			}}
+			ig := newIGFake(t, fake)
+			from := time.Date(2031, 7, 16, 0, 0, 0, 0, time.UTC)
+			epics, err := ig.fetchActivityEpics(context.Background(), from, from.AddDate(0, 0, 4))
+			if err != nil {
+				t.Fatalf("fetchActivityEpics: %v", err)
+			}
+			for _, market := range []string{"Market A", "Market B", "Market C"} {
+				if len(epics[market]) != 1 {
+					t.Errorf("%s: epics = %v, want the one of its page", market, epics[market])
+				}
+			}
+		})
 	}
 }
