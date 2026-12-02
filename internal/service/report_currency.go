@@ -33,15 +33,30 @@ func (s *ReportService) loadReportRates(ctx context.Context, ccy string, snapsho
 	if s.benchmarkSvc == nil {
 		return nil, fmt.Errorf("report in %s: fx service not available", ccy)
 	}
-	from := storedMeasuredOn(snapshots[0].Exchange, snapshots[0].Timestamp)
-	to := truncDay(snapshots[len(snapshots)-1].Timestamp)
+	from, to := reportRateWindow(snapshots, start, end)
+	return loadFXRates(ctx, s.benchmarkSvc, map[string]bool{ccy: true}, from, to)
+}
+
+// reportRateWindow is the span of days whose rate a report needs. Rows of one
+// date are measured on two days, the date itself for IBKR and the day before
+// for the others, so the earliest measured day is not always the first row's:
+// taken from it alone, a report whose first date opened on an IBKR row lacked
+// the rate of the other rows of that date and was refused.
+func reportRateWindow(snapshots []*repository.Snapshot, start, end time.Time) (from, to time.Time) {
+	from = storedMeasuredOn(snapshots[0].Exchange, snapshots[0].Timestamp)
+	for _, snap := range snapshots[1:] {
+		if d := storedMeasuredOn(snap.Exchange, snap.Timestamp); d.Before(from) {
+			from = d
+		}
+	}
+	to = truncDay(snapshots[len(snapshots)-1].Timestamp)
 	if !start.IsZero() && truncDay(start).Before(from) {
 		from = truncDay(start)
 	}
 	if !end.IsZero() && truncDay(end).After(to) {
 		to = truncDay(end)
 	}
-	return loadFXRates(ctx, s.benchmarkSvc, map[string]bool{ccy: true}, from, to)
+	return from, to
 }
 
 // snapshotsInCurrency values the report's USD snapshots in ccy, each at the
