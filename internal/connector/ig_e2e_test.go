@@ -45,8 +45,10 @@ type igFakeServer struct {
 	// activityThrottle refuses that many activity requests on the key's
 	// per-minute allowance before serving again.
 	activityThrottle atomic.Int32
-	bars             map[string][]map[string]any
-	priceHits        atomic.Int32
+	// activityThrottleAccount refuses on the account's allowance instead.
+	activityThrottleAccount bool
+	bars                    map[string][]map[string]any
+	priceHits               atomic.Int32
 
 	logins     atomic.Int32
 	authedReqs atomic.Int32
@@ -136,7 +138,7 @@ func (f *igFakeServer) handler() http.HandlerFunc {
 func (f *igFakeServer) writeActivityPage(w http.ResponseWriter, r *http.Request) {
 	if f.activityThrottle.Add(-1) >= 0 {
 		w.WriteHeader(http.StatusForbidden)
-		fmt.Fprint(w, `{"errorCode":"error.public-api.exceeded-api-key-allowance"}`)
+		fmt.Fprintf(w, `{"errorCode":"error.public-api.exceeded-%s-allowance"}`, map[bool]string{true: "account", false: "api-key"}[f.activityThrottleAccount])
 		return
 	}
 	// IG refuses a bound that carries an offset, whatever the escaping.
@@ -698,6 +700,12 @@ func TestIGActivityPagingWaitsForTheKeyAllowance(t *testing.T) {
 	epics, err := newIGFake(t, fake).fetchActivityEpics(context.Background(), from, from.AddDate(0, 0, 4))
 	if err != nil || len(epics["Market A"]) != 1 {
 		t.Fatalf("after two refusals: %v, %v", epics, err)
+	}
+
+	account := &igFakeServer{activityPaged: true, activityLinkOffset: "+", activityThrottleAccount: true, activities: []map[string]any{activity}}
+	account.activityThrottle.Store(1)
+	if epics, err := newIGFake(t, account).fetchActivityEpics(context.Background(), from, from.AddDate(0, 0, 4)); err != nil || len(epics["Market A"]) != 1 {
+		t.Fatalf("after a refusal on the account allowance: %v, %v", epics, err)
 	}
 
 	stuck := &igFakeServer{activityPaged: true, activityLinkOffset: "+", activities: []map[string]any{activity}}
