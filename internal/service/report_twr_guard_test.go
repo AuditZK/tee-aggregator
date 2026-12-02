@@ -102,7 +102,7 @@ func TestTWR_FlowDominatedDayIsNotScored(t *testing.T) {
 func TestTWR_InflowCoveringTheCloseIsAReset(t *testing.T) {
 	snaps := []*repository.Snapshot{
 		twrDay("2026-01-01", 100, 0, 0),
-		twrDay("2026-01-02", 100, 0, 100), // withdraw everything
+		twrDay("2026-01-02", 0, 0, 100), // withdraw everything
 		twrDay("2026-01-03", 5000, 5000, 0), // refund: whole close is the deposit
 		twrDay("2026-01-04", 5100, 0, 0),
 	}
@@ -157,5 +157,42 @@ func TestTWR_IBKRFullWithdrawalIsNotScored(t *testing.T) {
 	r := twrByDate(t, []*repository.Snapshot{day("2026-01-01", 3000, 0), day("2026-01-02", 0.4, 3000)})
 	if r["2026-01-02"].netReturn != 0 {
 		t.Fatalf("full withdrawal must score 0, got %v", r["2026-01-02"].netReturn)
+	}
+}
+
+// An account refilled while it loses: the day's net inflow covers what is left
+// at the close, yet capital was at risk the day before. Scored 0%, the loss
+// vanished and only the rebounds on what remained were compounded.
+func TestTWR_LossOnARefilledDayIsScored(t *testing.T) {
+	snaps := []*repository.Snapshot{
+		twrDay("2031-03-10", 1000, 0, 0),
+		twrDay("2031-03-11", 450, 500, 0), // 1000 + 500 in, 450 left
+		twrDay("2031-03-12", 495, 0, 0),
+	}
+	r := twrByDate(t, snaps)
+	if want := (450.0 - 500 - 1000) / 1500; !near(r["2031-03-11"].netReturn, want, 1e-12) {
+		t.Fatalf("refilled losing day: got %v want %v", r["2031-03-11"].netReturn, want)
+	}
+	if !near(r["2031-03-12"].cumulativeReturn, (1-0.7)*1.1-1, 1e-12) {
+		t.Fatalf("cumulative: got %v, want the loss carried into the rebound", r["2031-03-12"].cumulativeReturn)
+	}
+}
+
+// Everything lost, deposit included, and a withdrawal the same day: the day is
+// the loss over what was at risk, never below -100%.
+func TestTWR_WipeOutOnARefilledDay(t *testing.T) {
+	snaps := []*repository.Snapshot{
+		twrDay("2031-03-10", 1000, 0, 0),
+		twrDay("2031-03-11", 0, 300, 0),
+	}
+	if r := twrByDate(t, snaps); !near(r["2031-03-11"].netReturn, -1, 1e-12) {
+		t.Fatalf("wipe-out: got %v want -1", r["2031-03-11"].netReturn)
+	}
+	withWithdrawal := []*repository.Snapshot{
+		twrDay("2031-03-10", 1000, 0, 0),
+		twrDay("2031-03-11", 10, 300, 40),
+	}
+	if r := twrByDate(t, withWithdrawal); !near(r["2031-03-11"].netReturn, (10.0+40-300-1000)/1300, 1e-12) {
+		t.Fatalf("with a withdrawal: got %v", r["2031-03-11"].netReturn)
 	}
 }

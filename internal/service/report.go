@@ -776,29 +776,29 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 
 		// TWR: adjust denominator for virtual deposits
 		adjustedPrev := totalPrevEquity + virtualDeposits
-		netFlow := dayDeposits - dayWithdrawals
 
 		// Same scoring rules as the analytics daily aggregation, so a signed
 		// report and the dashboard agree on every day:
-		//   - a net inflow that accounts for the whole close is an account
-		//     (re)start, not a return — baseline reset, 0%;
 		//   - a base below minTWRBaseUSD, or gross flows dwarfing the base,
 		//     cannot attribute performance at daily granularity — 0%. A
 		//     stablecoin-dust base ($0.0001) followed by the first funding
-		//     otherwise scores the funding day at +10^8 %;
+		//     otherwise scores the funding day at +10^8 %. An account
+		//     (re)started from nothing by a deposit falls here;
 		//   - otherwise Modified Dietz: money deposited during the day was at
 		//     risk that day, so it belongs in the base. The open-only base
 		//     turns "deposit 67 onto 201 and blow the lot" into -133%, which
 		//     pins the compounded series at -100% forever. A withdrawal from
 		//     a withdrawalsAtOpen venue leaves the base the same way;
 		//   - a base left below minTWRBaseUSD by those withdrawals — 0%.
+		//
+		// A day is not reset because its net inflow covers the close: with
+		// capital at risk the day before, that is an account refilled while it
+		// lost, and scoring it 0% left only the rebounds in the return.
 		base := adjustedPrev + dayDeposits - openWithdrawals
 		var dayReturn float64
 		switch {
-		case netFlow > 0 && netFlow >= closeEquity:
-			dayReturn = 0
 		case adjustedPrev >= minTWRBaseUSD && base >= minTWRBaseUSD && dayDeposits+dayWithdrawals <= flowDominanceRatio*adjustedPrev:
-			dayReturn = (totalCurrentEquity + virtualDeposits - adjustedPrev) / base
+			dayReturn = max((totalCurrentEquity+virtualDeposits-adjustedPrev)/base, -1)
 		default:
 			dayReturn = 0
 		}
