@@ -250,3 +250,38 @@ func TestIGGetHistoricalSnapshotsEndToEnd(t *testing.T) {
 		t.Error("coverage carries an instrument name")
 	}
 }
+
+// The ledger names a deal on a foreign-currency instrument with the rate its
+// P&L was converted at. Matched whole against the activity history, a position
+// of such an instrument held overnight found no instrument code and the whole
+// history was refused.
+func TestIGHistoryPricesAConvertedInstrumentHeldOvernight(t *testing.T) {
+	now := time.Now().UTC()
+	day := func(back int, hour int) time.Time {
+		return truncUTCDay(now).Add(time.Duration(-back)*24*time.Hour + time.Duration(hour)*time.Hour)
+	}
+	ts := func(t time.Time) string { return t.Format(igTimeFormat) }
+	bar := func(t time.Time, bid, ask float64) map[string]any {
+		return map[string]any{"snapshotTime": t.Format(igPriceTimeFormat), "snapshotTimeUTC": ts(t), "closePrice": map[string]any{"bid": bid, "ask": ask}}
+	}
+	f := &igFakeServer{
+		ledger: []map[string]any{
+			{"transactionType": "DEAL", "instrumentName": "Synthetic Index converted at 0.0063", "size": "+1", "openLevel": "100", "closeLevel": "110",
+				"profitAndLoss": "E100", "currency": "E", "dateUtc": ts(day(2, 10)), "openDateUtc": ts(day(4, 10))},
+			{"transactionType": "DEPO", "instrumentName": "Virement bancaire", "size": "-", "openLevel": "-", "closeLevel": "0",
+				"profitAndLoss": "E10000", "currency": "E", "dateUtc": ts(day(5, 9))},
+		},
+		balance: map[string]any{"accountId": "ACC1", "accountType": "CFD", "currency": "EUR",
+			"balance": map[string]any{"balance": 10100.0, "profitLoss": 0.0, "available": 9000.0}},
+		positionsJSON: `{"positions":[]}`,
+		activities:    []map[string]any{{"epic": "IX.SYNTH", "details": map[string]any{"marketName": "Synthetic Index"}}},
+		bars:          map[string][]map[string]any{"IX.SYNTH": {bar(day(4, 0), 104, 105), bar(day(3, 0), 107, 108)}},
+	}
+	got, err := newIGFake(t, f).GetHistoricalSnapshots(context.Background(), time.Time{})
+	if err != nil {
+		t.Fatalf("GetHistoricalSnapshots: %v", err)
+	}
+	if len(got) < 3 || !approxEq(got[1].TotalEquity, 10000+10*(104-100)) || !approxEq(got[2].TotalEquity, 10000+10*(107-100)) {
+		t.Fatalf("rows = %d, want the position marked at each close it was held over", len(got))
+	}
+}
