@@ -623,6 +623,11 @@ func (i *IG) fetchOpenPositions(ctx context.Context) ([]igOpenPosition, error) {
 	return out, nil
 }
 
+// The per-minute allowance of a key resets within the minute.
+const igAllowanceWaits = 4
+
+var igAllowanceWait = 20 * time.Second
+
 // igZonedDate matches a date followed by a zone offset, its sign possibly
 // lost to a space, and captures the date.
 var igZonedDate = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)(?:[ +-]\d{2}:?\d{2}|Z)$`)
@@ -644,6 +649,14 @@ func (i *IG) fetchActivityEpics(ctx context.Context, from, to time.Time) (map[st
 	out := map[string]map[string]bool{}
 	for page := 0; page < igMaxActivityPages; page++ {
 		body, err := i.doAuthed(ctx, "3", path, q, accountID)
+		// IG allows a key a number of requests a minute: a long activity
+		// history runs past it, and the page is asked again once it resets.
+		for wait := 0; err != nil && wait < igAllowanceWaits && strings.Contains(err.Error(), "exceeded-api-key-allowance"); wait++ {
+			if serr := sleepCtx(ctx, igAllowanceWait); serr != nil {
+				return nil, serr
+			}
+			body, err = i.doAuthed(ctx, "3", path, q, accountID)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("fetch ig activity page %d: %w", page+1, err)
 		}
