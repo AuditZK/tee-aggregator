@@ -135,7 +135,7 @@ func igLedgerLines(txs []IGRawTransaction) ([]igLedgerLine, error) {
 		}
 		l := igLedgerLine{at: at, raw: t}
 		switch {
-		case igDepositCodes[strings.ToUpper(strings.TrimSpace(t.TransactionType))]:
+		case isIGDeposit(t):
 			l.amount = math.Abs(amount)
 			l.deposit = l.amount
 		case isIGWithdrawal(t):
