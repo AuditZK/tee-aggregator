@@ -91,9 +91,8 @@ func TestKrakenGetBalance_TradeBalanceUnavailableKeepsSpotFigures(t *testing.T) 
 	}
 }
 
-// Kraken lists CHF only as USDCHF. The XBTCHF trader who was the first real
-// Kraken account (2026-08-28) holds CHF whenever out of BTC; that balance was
-// unpriceable and valued at zero.
+// Kraken lists CHF only as USDCHF. A trader who holds CHF whenever out of BTC
+// had that balance unpriceable and valued at zero.
 func TestKrakenGetBalance_PricesUSDBaseFiatByInversion(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
