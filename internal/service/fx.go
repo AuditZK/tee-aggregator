@@ -20,8 +20,8 @@ import (
 // Conversion of accounts a broker reports in another currency than USD.
 //
 // IBKR, cTrader, IG and MetaTrader read an account in its own base currency,
-// and for a long time nothing converted it (IG and MetaTrader still are not,
-// see fxConvertedExchanges): a EUR account's equity travelled
+// and for a long time nothing converted it (MetaTrader still is not, see
+// fxConvertedExchanges): a EUR account's equity travelled
 // to the dashboard, the signed report and the "all" aggregate as EUR under a
 // "$". Every balance is now multiplied by the USD rate of the day it was
 // measured on, and every deposit or withdrawal by the rate of its own day,
@@ -52,13 +52,11 @@ var fxConvertible = map[string]bool{
 
 // fxConvertedExchanges are the brokers whose non-USD accounts are converted.
 //
-// IG and MetaTrader report an account currency too, but they emit no marker
-// saying which accounts are not in USD, so nobody can tell which stored
-// histories would need converting along with them. Turning them on before
-// that inventory would put a ~10% step between each such account's stored
-// EUR days and its first USD day, read by analytics as a return. They join
-// this list once their accounts are known and backfilled.
-var fxConvertedExchanges = map[string]bool{"ibkr": true, "ctrader": true}
+// MetaTrader reports an account currency too, but emits no marker saying
+// which accounts are not in USD. Its stored days are converted by the first
+// converted sync (ensureStoredConverted), so it joins once its accounts are
+// known. IG joined once every IG account was inventoried.
+var fxConvertedExchanges = map[string]bool{"ibkr": true, "ctrader": true, "ig": true}
 
 func convertsExchange(exchange string) bool {
 	return fxConvertedExchanges[strings.ToLower(strings.TrimSpace(exchange))]
