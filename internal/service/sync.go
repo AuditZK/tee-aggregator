@@ -172,14 +172,16 @@ var instantLedgerExchanges = map[string]bool{
 
 // lastLiveRead is when the sync that wrote the connection's latest snapshot
 // began, or nil when that is not known. sync_status keeps one stamp per
-// connection and only a completed sync sets it alongside a written row, so
-// anything else reads as unknown.
+// connection and on an instant ledger only a sync that wrote its row moves it
+// (recordSyncStatus), so it survives the attempts that failed or were skipped
+// since. A stamp left by an attempt that wrote nothing carries no window start
+// and reads as unknown.
 func (s *SyncService) lastLiveRead(ctx context.Context, connMeta *repository.ExchangeConnection) *time.Time {
 	if s.syncStatus == nil || connMeta == nil || !instantLedgerExchanges[normalizeExchange(connMeta.Exchange)] {
 		return nil
 	}
 	st, err := s.syncStatus.GetByUserExchangeLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label)
-	if err != nil || st.Status != "completed" || st.LastSyncTime == nil {
+	if err != nil || st.LastSyncTime == nil || (st.Status != "completed" && st.LastWindowStart == nil) {
 		return nil
 	}
 	read := st.LastSyncTime.UTC()
@@ -675,6 +677,9 @@ type SyncResult struct {
 	// windowStart is where this pass's activity window began, recorded with
 	// the status of a pass that wrote its row (sameDayWindowStart).
 	windowStart time.Time
+	// readAt is taken just before this connection's balance is read. The
+	// next window of an instant ledger resumes there (lastLiveRead).
+	readAt time.Time
 }
 
 // SyncUser synchronizes all exchanges for a user (manual sync).
@@ -1320,6 +1325,7 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 		s.deferStatement(ctx, conn, connMeta, result, statementNotPublishedReason())
 		return result
 	}
+	result.readAt = time.Now().UTC()
 	balance, ok := s.liveBalance(ctx, conn, connMeta, result, start)
 	if !ok {
 		return result
@@ -1357,7 +1363,11 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 	}
 	native.fx = fx
 
-	deposits, withdrawals := s.reconcileCapitalFlow(ctx, connMeta, startOfDay, act.trades, balance.Equity, balance.UnrealizedPnL, act.reconciliationCharges(), act.deposits, act.withdrawals, native)
+	deposits, withdrawals, ok := s.reconcileCapitalFlow(ctx, connMeta, startOfDay, act.trades, balance.Equity, balance.UnrealizedPnL, act.reconciliationCharges(), act.deposits, act.withdrawals, native, !act.unread)
+	if !ok {
+		s.deferUnreadLedger(connMeta, result)
+		return result
+	}
 	// A ledger that was read states the flows exactly. The published PnL is
 	// only the fallback: its newest mark dips by unpaid winnings and leaves
 	// out maker rebates, and either reads as a flow.
@@ -1520,6 +1530,10 @@ type liveActivity struct {
 	// flowsStated is true once the venue's cashflow ledger was read, even
 	// empty. A venue without one may still derive its flows another way.
 	flowsStated bool
+	// unread is true when the read of the trades, the funding or the flows
+	// failed: what is missing would pass for a capital flow in the balance
+	// reconciliation.
+	unread bool
 }
 
 // reconciliationCharges is the funding the balance reconciliation subtracts:
@@ -1560,6 +1574,7 @@ func (s *SyncService) readActivity(ctx context.Context, conn connector.Connector
 			zap.Int("trades_read", len(trades)),
 			zap.Error(terr),
 		)
+		act.unread = true
 	}
 	act.trades = trades
 	act.trades = slices.DeleteFunc(act.trades, func(t *connector.Trade) bool { return booked.has(t.Timestamp) })
@@ -1584,7 +1599,15 @@ func (s *SyncService) readActivity(ctx context.Context, conn connector.Connector
 
 	if ffFetcher, ok := conn.(connector.FundingFeesFetcher); ok {
 		fFrom, fTo := fundingWindow(from, now)
-		if fees, err := ffFetcher.GetFundingFees(ctx, swapSymbols, fFrom); err == nil {
+		if fees, err := ffFetcher.GetFundingFees(ctx, swapSymbols, fFrom); err != nil {
+			act.unread = true
+			s.logger.Debug("funding fee read failed; the window's funding is missing",
+				zap.String("user_uid", connMeta.UserUID),
+				zap.String("exchange", connMeta.Exchange),
+				zap.String("label", connMeta.Label),
+				zap.Error(err),
+			)
+		} else {
 			for _, f := range fees {
 				if !f.Timestamp.UTC().Before(from) {
 					act.reconCharges += f.Amount
@@ -1597,34 +1620,50 @@ func (s *SyncService) readActivity(ctx context.Context, conn connector.Connector
 			act.fundingCharges = applyFundingFees(act.breakdown, connMeta.Exchange, fees)
 		}
 	}
-	act.deposits, act.withdrawals, act.cashflows, act.flowsStated = s.readCashflows(ctx, conn, connMeta, from, booked)
+	s.readCashflows(ctx, conn, connMeta, from, booked, &act)
 	return act
 }
 
-// readCashflows sums the window's deposits and withdrawals, those filed under
-// a day in booked left out, and reports whether the ledger was read. A failed
+// readCashflows sums the window's deposits and withdrawals into act, those
+// filed under a day in booked left out, and marks the ledger as read. A failed
 // read is logged and leaves the window without flows.
-func (s *SyncService) readCashflows(ctx context.Context, conn connector.Connector, connMeta *repository.ExchangeConnection, from time.Time, booked rebuiltDays) (deposits, withdrawals float64, cashflows []*connector.Cashflow, stated bool) {
+func (s *SyncService) readCashflows(ctx context.Context, conn connector.Connector, connMeta *repository.ExchangeConnection, from time.Time, booked rebuiltDays, act *liveActivity) {
 	cfFetcher, ok := conn.(connector.CashflowFetcher)
 	if !ok {
-		return 0, 0, nil, false
+		return
 	}
 	cashflows, err := cfFetcher.GetCashflows(ctx, from)
 	if err != nil {
 		if !errors.Is(err, connector.ErrNoCashflowLedger) {
 			s.warnCashflowFetchFailed(connMeta, err)
+			act.unread = true
 		}
-		return 0, 0, nil, false
+		return
 	}
-	cashflows = slices.DeleteFunc(cashflows, func(cf *connector.Cashflow) bool { return booked.has(cf.Timestamp) })
-	for _, cf := range cashflows {
+	act.cashflows = slices.DeleteFunc(cashflows, func(cf *connector.Cashflow) bool { return booked.has(cf.Timestamp) })
+	for _, cf := range act.cashflows {
 		if cf.Amount > 0 {
-			deposits += cf.Amount
+			act.deposits += cf.Amount
 		} else {
-			withdrawals -= cf.Amount
+			act.withdrawals -= cf.Amount
 		}
 	}
-	return deposits, withdrawals, cashflows, true
+	act.flowsStated = true
+}
+
+// deferUnreadLedger writes no row for a balance-reconciled connection whose
+// trades, funding or flows could not be read, and arms the retry. A row built
+// on a partial ledger is marked complete with the missing P&L or charges
+// booked as a deposit or a withdrawal, and the next row starts after it.
+func (s *SyncService) deferUnreadLedger(connMeta *repository.ExchangeConnection, result *SyncResult) {
+	result.Skipped = true
+	result.SkipReason = "ledger not read"
+	s.logger.Warn("skipping live snapshot: the ledger was not read and the balance reconciliation needs it whole",
+		zap.String("user_uid", connMeta.UserUID),
+		zap.String("exchange", connMeta.Exchange),
+		zap.String("label", connMeta.Label),
+	)
+	s.scheduleDeferredRetry(connMeta, rateLimitRetryDelay)
 }
 
 // completeBreakdown fills each market's equity from the connector when it
@@ -1814,11 +1853,25 @@ func (s *SyncService) recordSyncStatus(ctx context.Context, conn *repository.Exc
 		}
 	}
 
+	stamp := syncStatusStamp(status, lastAttempt)
+	// On an instant ledger the stamp is where the next read resumes: only a
+	// pass that wrote its row moves it, to the instant that row was read. A
+	// skipped or deferred attempt stamped here sent the retry back to the
+	// previous row's midnight, over hours that row had already booked.
+	if instantLedgerExchanges[normalizeExchange(conn.Exchange)] {
+		switch {
+		case status != "completed":
+			stamp = nil
+		case !result.readAt.IsZero():
+			stamp = &result.readAt
+		}
+	}
+
 	record := &repository.SyncStatus{
 		UserUID:      conn.UserUID,
 		Exchange:     conn.Exchange,
 		Label:        conn.Label,
-		LastSyncTime: syncStatusStamp(status, lastAttempt),
+		LastSyncTime: stamp,
 		Status:       status,
 		TotalTrades:  result.TradeCount,
 		ErrorMessage: errMsg,
@@ -1852,6 +1905,10 @@ func (s *SyncService) recordSyncStatus(ctx context.Context, conn *repository.Exc
 // The reconciliation runs in the account's own currency: the trades and the
 // charges are in it, and two days' balances converted at two days' rates
 // differ by the rate's move, which would read as a flow every day.
+//
+// It explains the balance's move since the previous row with the ledger read
+// since that row, so it needs that ledger whole. ok is false when ledgerRead
+// says a read failed: the caller writes no row.
 func (s *SyncService) reconcileCapitalFlow(
 	ctx context.Context,
 	connMeta *repository.ExchangeConnection,
@@ -1859,13 +1916,17 @@ func (s *SyncService) reconcileCapitalFlow(
 	trades []*connector.Trade,
 	equity, unrealizedPnL, fundingCharges, reportedDeposits, reportedWithdrawals float64,
 	native liveNative,
-) (deposits, withdrawals float64) {
+	ledgerRead bool,
+) (deposits, withdrawals float64, ok bool) {
 	if !isBalanceReconciled(connMeta.Exchange) {
-		return reportedDeposits, reportedWithdrawals
+		return reportedDeposits, reportedWithdrawals, true
 	}
 	prev, err := s.snapshotRepo.GetLatestByUserExchangeLabelBefore(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label, before)
 	if err != nil || prev == nil {
-		return reportedDeposits, reportedWithdrawals
+		return reportedDeposits, reportedWithdrawals, true
+	}
+	if !ledgerRead {
+		return 0, 0, false
 	}
 
 	var realizedPnL float64
@@ -1893,7 +1954,7 @@ func (s *SyncService) reconcileCapitalFlow(
 			zap.Float64("reconciled_withdrawals", wd),
 		)
 	}
-	return dep * rate, wd * rate
+	return dep * rate, wd * rate, true
 }
 
 // liveNative is what a live reading's flows were in the account's own
