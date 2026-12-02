@@ -1348,14 +1348,16 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 	s.logBalanceCrossCheck(conn, connMeta)
 	s.logBalanceDegradations(conn, connMeta)
 	s.completeBreakdown(ctx, conn, connMeta, act.breakdown, balance)
+	native := liveNative{deposits: act.deposits, withdrawals: act.withdrawals}
 	// Everything below compares with stored rows, which are in USD: convert
 	// first.
 	fx, ok := s.convertLive(ctx, conn, connMeta, balance, &act, startOfDay, result)
 	if !ok {
 		return result
 	}
+	native.fx = fx
 
-	deposits, withdrawals := s.reconcileCapitalFlow(ctx, connMeta, startOfDay, act.trades, balance.Equity, balance.UnrealizedPnL, act.reconciliationCharges(), act.deposits, act.withdrawals)
+	deposits, withdrawals := s.reconcileCapitalFlow(ctx, connMeta, startOfDay, act.trades, balance.Equity, balance.UnrealizedPnL, act.reconciliationCharges(), act.deposits, act.withdrawals, native)
 	// A ledger that was read states the flows exactly. The published PnL is
 	// only the fallback: its newest mark dips by unpaid winnings and leaves
 	// out maker rebates, and either reads as a flow.
@@ -1846,12 +1848,17 @@ func (s *SyncService) recordSyncStatus(ctx context.Context, conn *repository.Exc
 // otherwise cause. See doc/plan-balance-reconciled-cashflow.md. Falls back to
 // the reported figures when the exchange is not eligible, no prior snapshot
 // exists (first sync — inception-deposit handles that), or the lookup fails.
+//
+// The reconciliation runs in the account's own currency: the trades and the
+// charges are in it, and two days' balances converted at two days' rates
+// differ by the rate's move, which would read as a flow every day.
 func (s *SyncService) reconcileCapitalFlow(
 	ctx context.Context,
 	connMeta *repository.ExchangeConnection,
 	before time.Time,
 	trades []*connector.Trade,
 	equity, unrealizedPnL, fundingCharges, reportedDeposits, reportedWithdrawals float64,
+	native liveNative,
 ) (deposits, withdrawals float64) {
 	if !isBalanceReconciled(connMeta.Exchange) {
 		return reportedDeposits, reportedWithdrawals
@@ -1865,27 +1872,63 @@ func (s *SyncService) reconcileCapitalFlow(
 	for _, tr := range trades {
 		realizedPnL += tr.RealizedPnL
 	}
+	rate := native.rate()
 	dep, wd := InferCapitalFlow(
-		ReconInputs{SettledBalance: prev.RealizedBalance},
+		ReconInputs{SettledBalance: nativeSettledBalance(prev, native.fx.currency, rate)},
 		ReconInputs{
-			SettledBalance: equity - unrealizedPnL,
+			SettledBalance: (equity - unrealizedPnL) / rate,
 			RealizedPnL:    realizedPnL,
 			Charges:        fundingCharges,
-			ReportedFlow:   reportedDeposits - reportedWithdrawals,
+			ReportedFlow:   native.deposits - native.withdrawals,
 		},
-		reconThreshold(equity),
+		reconThreshold(equity/rate),
 	)
-	if dep != reportedDeposits || wd != reportedWithdrawals {
+	if dep != native.deposits || wd != native.withdrawals {
 		s.logger.Info("capital flow reconciled from balance",
 			zap.String("exchange", connMeta.Exchange),
 			zap.String("label", connMeta.Label),
-			zap.Float64("reported_deposits", reportedDeposits),
-			zap.Float64("reported_withdrawals", reportedWithdrawals),
+			zap.Float64("reported_deposits", native.deposits),
+			zap.Float64("reported_withdrawals", native.withdrawals),
 			zap.Float64("reconciled_deposits", dep),
 			zap.Float64("reconciled_withdrawals", wd),
 		)
 	}
-	return dep, wd
+	return dep * rate, wd * rate
+}
+
+// liveNative is what a live reading's flows were in the account's own
+// currency, before convertLive, and how the reading was converted.
+type liveNative struct {
+	deposits, withdrawals float64
+	fx                    liveFX
+}
+
+// rate is the USD value of one unit of the account currency, 1 when the
+// reading was not converted.
+func (n liveNative) rate() float64 {
+	if n.fx.rate > 0 {
+		return n.fx.rate
+	}
+	return 1
+}
+
+// nativeSettledBalance is a stored row's settled balance in the account's
+// currency. A row with no conversion stamp was written before the conversion
+// existed, in that currency already; a stamped one is divided by its own
+// day's rate.
+func nativeSettledBalance(prev *repository.Snapshot, currency string, rate float64) float64 {
+	var g *repository.MarketMetrics
+	if prev.Breakdown != nil {
+		g = prev.Breakdown.Global
+	}
+	switch {
+	case g == nil || g.NativeCurrency == "":
+		return prev.RealizedBalance
+	case g.NativeCurrency == currency && g.FXRateToUSD > 0:
+		return prev.RealizedBalance / g.FXRateToUSD
+	default:
+		return prev.RealizedBalance / rate
+	}
 }
 
 // publishedPnLNoise is the share of equity below which a derived flow is read
