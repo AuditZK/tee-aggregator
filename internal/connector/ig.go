@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,8 +45,9 @@ const (
 	igMaxTransactionPages = 50
 )
 
-// igDepositCodes are IG's unambiguous cash-IN transaction codes. IG keeps these
-// codes in English (only deals are localised). WITH is deliberately absent: IG
+// igDepositCodes are IG's cash-IN transaction codes. IG keeps these codes in
+// English (only deals are localised). It also credits under them what is not
+// capital (see isIGNonCapital). WITH is deliberately absent: IG
 // overloads it for BOTH real withdrawals AND charges (funding/interest/
 // commission), and the one field that might split them — cashTransaction — is
 // false on every IG line, a real DEPO "Virement bancaire" included, so it
@@ -1101,11 +1103,42 @@ func igSetPointValues(trades []*Trade, points map[string]float64) {
 	}
 }
 
+// igIncomeHints mark a line credited under a deposit code that is income, not
+// capital: a volume rebate, the correction of a closed trade, a cash reward.
+// Booked as a deposit, it would leave the return it belongs to.
+var igIncomeHints = []string{"concession", "correction", "reward", "rebate"}
+
+// igCurrencyTransfer matches the two legs of a conversion between the
+// account's own currency ledgers ("Transfer from SGD to USD at ..."): a debit
+// under WITH and a credit under DEPO, which move no capital in or out.
+var igCurrencyTransfer = regexp.MustCompile(`^transfer from [a-z]{3} to [a-z]{3}( |$)`)
+
+// isIGNonCapital reports whether a line booked under a capital code moves no
+// capital: income, or a leg of a conversion between the account's currencies.
+// It is then read as a charge or a credit, like any other cost line.
+func isIGNonCapital(t IGRawTransaction) bool {
+	d := strings.ToLower(strings.TrimSpace(t.InstrumentName))
+	if igCurrencyTransfer.MatchString(d) {
+		return true
+	}
+	for _, hint := range igIncomeHints {
+		if strings.Contains(d, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+// isIGDeposit reports whether a line is capital coming in.
+func isIGDeposit(t IGRawTransaction) bool {
+	return igDepositCodes[strings.ToUpper(strings.TrimSpace(t.TransactionType))] && !isIGNonCapital(t)
+}
+
 // isIGWithdrawal reports whether a WITH line is a real capital transfer out
 // rather than a charge. cashTransaction cannot tell them apart (it is false for
 // both), so the description is the only signal — see igTransferHints.
 func isIGWithdrawal(t IGRawTransaction) bool {
-	if !strings.EqualFold(strings.TrimSpace(t.TransactionType), "WITH") {
+	if !strings.EqualFold(strings.TrimSpace(t.TransactionType), "WITH") || isIGNonCapital(t) {
 		return false
 	}
 	d := strings.ToLower(t.InstrumentName)
@@ -1120,10 +1153,7 @@ func isIGWithdrawal(t IGRawTransaction) bool {
 // isIGCapitalMovement reports whether a ledger line moves client capital: a
 // DEPO/CASHIN deposit, or a WITH the description marks as a transfer out.
 func isIGCapitalMovement(t IGRawTransaction) bool {
-	if igDepositCodes[strings.ToUpper(strings.TrimSpace(t.TransactionType))] {
-		return true
-	}
-	return isIGWithdrawal(t)
+	return isIGDeposit(t) || isIGWithdrawal(t)
 }
 
 // isIGTradeLine reports whether a ledger line is a dealt trade, whose P&L is
@@ -1211,7 +1241,7 @@ func (i *IG) GetCashflows(ctx context.Context, since time.Time) ([]*Cashflow, er
 			continue
 		}
 		sign := 1.0
-		if !igDepositCodes[strings.ToUpper(strings.TrimSpace(t.TransactionType))] {
+		if !isIGDeposit(t) {
 			sign = -1 // a WITH the description marks as a transfer out
 		}
 
