@@ -124,6 +124,7 @@ type igOpenPosition struct {
 
 func igLedgerLines(txs []IGRawTransaction) ([]igLedgerLine, error) {
 	lines := make([]igLedgerLine, 0, len(txs))
+	mark := igDecimalMark(txs)
 	for _, t := range txs {
 		at, err := parseIGTime(t.DateUTC)
 		if err != nil {
@@ -144,7 +145,7 @@ func igLedgerLines(txs []IGRawTransaction) ([]igLedgerLine, error) {
 		case isIGTradeLine(t):
 			l.amount = amount
 			l.deal = true
-			if tr, ok := igTradeFrom(t, at, at); ok {
+			if tr, ok := igTradeFrom(t, at, at, mark); ok {
 				l.trade = tr
 			}
 		default:
@@ -170,6 +171,11 @@ func igLedgerLines(txs []IGRawTransaction) ([]igLedgerLine, error) {
 func igClosedSlices(lines []igLedgerLine) ([]igHeld, map[string]float64, error) {
 	var held []igHeld
 	perName := map[string][]float64{}
+	raws := make([]IGRawTransaction, 0, len(lines))
+	for _, l := range lines {
+		raws = append(raws, l.raw)
+	}
+	mark := igDecimalMark(raws)
 	for _, l := range lines {
 		if !l.deal {
 			continue
@@ -182,7 +188,7 @@ func igClosedSlices(lines []igLedgerLine) ([]igHeld, map[string]float64, error) 
 		if err != nil {
 			return nil, nil, fmt.Errorf("ig deal line has an unreadable size: %w", err)
 		}
-		open, err := ParseIGDecimal(l.raw.OpenLevel)
+		open, err := ParseIGLevel(l.raw.OpenLevel, mark)
 		if err != nil {
 			return nil, nil, fmt.Errorf("ig deal line has an unreadable open level: %w", err)
 		}
@@ -190,7 +196,7 @@ func igClosedSlices(lines []igLedgerLine) ([]igHeld, map[string]float64, error) 
 		// the instrument name; the activity history and the open positions
 		// name the instrument alone.
 		h := igHeld{name: igInstrumentKey(l.raw.InstrumentName), opened: opened, closed: l.at, size: size, openLevel: open}
-		if closeLevel, cerr := ParseIGDecimal(l.raw.CloseLevel); cerr == nil {
+		if closeLevel, cerr := ParseIGLevel(l.raw.CloseLevel, mark); cerr == nil {
 			if move := (closeLevel - open) * size; math.Abs(move) > igMinPointMove {
 				h.point = l.amount / move
 				perName[h.name] = append(perName[h.name], h.point)
