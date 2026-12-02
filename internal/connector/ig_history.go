@@ -626,10 +626,29 @@ func (i *IG) fetchOpenPositions(ctx context.Context) ([]igOpenPosition, error) {
 	return out, nil
 }
 
-// The per-minute allowance of a key resets within the minute.
+// The per-minute allowances of a key and of an account reset within the
+// minute.
 const igAllowanceWaits = 4
 
 var igAllowanceWait = 20 * time.Second
+
+// doAuthedPaced is doAuthed for the history reconstruction, which makes more
+// requests in a row than IG allows a key or an account in a minute: a request
+// refused on either allowance is made again once it resets.
+func (i *IG) doAuthedPaced(ctx context.Context, version, path string, query url.Values, accountID string) ([]byte, error) {
+	body, err := i.doAuthed(ctx, version, path, query, accountID)
+	for wait := 0; err != nil && wait < igAllowanceWaits && igMinuteAllowance(err); wait++ {
+		if serr := sleepCtx(ctx, igAllowanceWait); serr != nil {
+			return body, serr
+		}
+		body, err = i.doAuthed(ctx, version, path, query, accountID)
+	}
+	return body, err
+}
+
+func igMinuteAllowance(err error) bool {
+	return strings.Contains(err.Error(), "exceeded-api-key-allowance") || strings.Contains(err.Error(), "exceeded-account-allowance")
+}
 
 // igZonedDate matches a date followed by a zone offset, its sign possibly
 // lost to a space, and captures the date.
@@ -651,15 +670,7 @@ func (i *IG) fetchActivityEpics(ctx context.Context, from, to time.Time) (map[st
 
 	out := map[string]map[string]bool{}
 	for page := 0; page < igMaxActivityPages; page++ {
-		body, err := i.doAuthed(ctx, "3", path, q, accountID)
-		// IG allows a key a number of requests a minute: a long activity
-		// history runs past it, and the page is asked again once it resets.
-		for wait := 0; err != nil && wait < igAllowanceWaits && strings.Contains(err.Error(), "exceeded-api-key-allowance"); wait++ {
-			if serr := sleepCtx(ctx, igAllowanceWait); serr != nil {
-				return nil, serr
-			}
-			body, err = i.doAuthed(ctx, "3", path, q, accountID)
-		}
+		body, err := i.doAuthedPaced(ctx, "3", path, q, accountID)
 		if err != nil {
 			return nil, fmt.Errorf("fetch ig activity page %d: %w", page+1, err)
 		}
@@ -725,7 +736,7 @@ func (i *IG) fetchDailyBars(ctx context.Context, epic string, from, to time.Time
 	q.Set("to", truncUTCDay(to).Add(24*time.Hour-time.Second).Format(igTimeFormat))
 	q.Set("pageSize", "0")
 
-	body, err := i.doAuthed(ctx, "3", "/prices/"+url.PathEscape(epic), q, accountID)
+	body, err := i.doAuthedPaced(ctx, "3", "/prices/"+url.PathEscape(epic), q, accountID)
 	if err != nil {
 		switch {
 		case strings.Contains(string(body), "exceeded-account-historical-data-allowance"):
