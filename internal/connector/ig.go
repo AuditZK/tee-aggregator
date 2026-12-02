@@ -13,7 +13,6 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1108,19 +1107,16 @@ func igSetPointValues(trades []*Trade, points map[string]float64) {
 // Booked as a deposit, it would leave the return it belongs to.
 var igIncomeHints = []string{"concession", "correction", "reward", "rebate"}
 
-// igCurrencyTransfer matches the two legs of a conversion between the
-// account's own currency ledgers ("Transfer from SGD to USD at ..."): a debit
-// under WITH and a credit under DEPO, which move no capital in or out.
-var igCurrencyTransfer = regexp.MustCompile(`^transfer from [a-z]{3} to [a-z]{3}( |$)`)
-
-// isIGNonCapital reports whether a line booked under a capital code moves no
-// capital: income, or a leg of a conversion between the account's currencies.
-// It is then read as a charge or a credit, like any other cost line.
+// isIGNonCapital reports whether a line booked under a deposit code is income
+// rather than capital. It is then read as a credit, like any other cost line.
+//
+// The legs of a conversion between the account's currencies ("Transfer from
+// SGD to USD at ...") stay capital lines on purpose. Money withdrawn in a
+// foreign currency is booked as a debit in the account's currency, a credit in
+// the foreign one, then the bank withdrawal of that credit: the last two
+// cancel and the first is the withdrawal, so the three together net right.
 func isIGNonCapital(t IGRawTransaction) bool {
 	d := strings.ToLower(strings.TrimSpace(t.InstrumentName))
-	if igCurrencyTransfer.MatchString(d) {
-		return true
-	}
 	for _, hint := range igIncomeHints {
 		if strings.Contains(d, hint) {
 			return true
