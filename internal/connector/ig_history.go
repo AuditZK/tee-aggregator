@@ -186,7 +186,10 @@ func igClosedSlices(lines []igLedgerLine) ([]igHeld, map[string]float64, error) 
 		if err != nil {
 			return nil, nil, fmt.Errorf("ig deal line has an unreadable open level: %w", err)
 		}
-		h := igHeld{name: l.raw.InstrumentName, opened: opened, closed: l.at, size: size, openLevel: open}
+		// The ledger appends the conversion rate of a foreign-currency P&L to
+		// the instrument name; the activity history and the open positions
+		// name the instrument alone.
+		h := igHeld{name: igInstrumentKey(l.raw.InstrumentName), opened: opened, closed: l.at, size: size, openLevel: open}
 		if closeLevel, cerr := ParseIGDecimal(l.raw.CloseLevel); cerr == nil {
 			if move := (closeLevel - open) * size; math.Abs(move) > igMinPointMove {
 				h.point = l.amount / move
@@ -551,7 +554,7 @@ func (i *IG) resolveEpics(ctx context.Context, held []igHeld, idx []int) error {
 		}
 	}
 	if missing > 0 || ambiguous > 0 {
-		return fmt.Errorf("ig history cannot price %d positions held overnight (%d with no instrument code, %d with several): refusing an unvalued history", missing+ambiguous, missing, ambiguous)
+		return fmt.Errorf("ig history cannot price %d positions held overnight (%d with no instrument code, %d with several, %d markets named by the activity): refusing an unvalued history", missing+ambiguous, missing, ambiguous, len(byName))
 	}
 	return nil
 }
