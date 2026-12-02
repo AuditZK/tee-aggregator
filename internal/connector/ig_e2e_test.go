@@ -131,14 +131,15 @@ func (f *igFakeServer) handler() http.HandlerFunc {
 }
 
 func (f *igFakeServer) writeActivityPage(w http.ResponseWriter, r *http.Request) {
-	page := 0
-	if from := r.URL.Query().Get("from"); strings.Contains(from, " ") {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, `{"errorCode":"Unable to parse datetime=%s"}`, from)
-		return
-	} else if strings.HasSuffix(from, "+01:00") {
-		page, _ = strconv.Atoi(r.URL.Query().Get("page"))
+	// IG refuses a bound that carries an offset, whatever the escaping.
+	for _, bound := range []string{"from", "to"} {
+		if v := r.URL.Query().Get(bound); len(v) != len("2006-01-02T15:04:05") {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprintf(w, `{"errorCode":"Unable to parse datetime=%s"}`, strings.ReplaceAll(v, "+", " "))
+			return
+		}
 	}
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 	next := ""
 	if page+1 < len(f.activities) {
 		o := f.activityLinkOffset
@@ -648,9 +649,9 @@ func TestIGEndToEndConcurrentColdStart(t *testing.T) {
 	}
 }
 
-// IG links an activity page to the next with dates that carry a zone offset,
-// its "+" left unescaped. Read as a space, the date came back to IG broken and
-// the whole history of an account with more than one page failed.
+// IG links an activity page to the next with bounds that carry a zone offset,
+// which its own endpoint refuses however the "+" is escaped. The history of an
+// account with more than one page of activity failed on the second page.
 func TestIGActivityPagingKeepsTheZoneOffset(t *testing.T) {
 	activity := func(name, epic string) map[string]any {
 		return map[string]any{"epic": epic, "details": map[string]any{"marketName": name}}

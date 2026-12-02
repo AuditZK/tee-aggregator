@@ -623,8 +623,9 @@ func (i *IG) fetchOpenPositions(ctx context.Context) ([]igOpenPosition, error) {
 	return out, nil
 }
 
-// igSpacedOffset matches a date whose zone offset lost its "+" to a space.
-var igSpacedOffset = regexp.MustCompile(`^\S+T\d{2}:\d{2}:\d{2}(\.\d+)? \d{2}:\d{2}$`)
+// igZonedDate matches a date followed by a zone offset, its sign possibly
+// lost to a space, and captures the date.
+var igZonedDate = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)(?:[ +-]\d{2}:?\d{2}|Z)$`)
 
 // fetchActivityEpics maps market names to the epics the activity history
 // pairs them with over [from, to].
@@ -644,7 +645,7 @@ func (i *IG) fetchActivityEpics(ctx context.Context, from, to time.Time) (map[st
 	for page := 0; page < igMaxActivityPages; page++ {
 		body, err := i.doAuthed(ctx, "3", path, q, accountID)
 		if err != nil {
-			return nil, fmt.Errorf("fetch ig activity: %w", err)
+			return nil, fmt.Errorf("fetch ig activity page %d: %w", page+1, err)
 		}
 		var resp struct {
 			Activities []struct {
@@ -678,16 +679,16 @@ func (i *IG) fetchActivityEpics(ctx context.Context, from, to time.Time) (map[st
 		if at := strings.Index(path, "/history/"); at >= 0 {
 			path = path[at:]
 		}
-		// IG writes the zone offset of its dates with a "+" it does not
-		// escape, bare or already turned into a space: either way the next
-		// request carried a date IG could not parse.
+		// IG's link dates its bounds with a zone offset that its own endpoint
+		// refuses, however the "+" is escaped. A date without one is read in
+		// the same zone, so the offset is dropped.
 		q, err = url.ParseQuery(strings.ReplaceAll(next.RawQuery, "+", "%2B"))
 		if err != nil {
 			return nil, fmt.Errorf("parse ig activity paging: %w", err)
 		}
 		for _, bound := range []string{"from", "to"} {
-			if v := q.Get(bound); igSpacedOffset.MatchString(v) {
-				q.Set(bound, strings.Replace(v, " ", "+", 1))
+			if m := igZonedDate.FindStringSubmatch(q.Get(bound)); m != nil {
+				q.Set(bound, m[1])
 			}
 		}
 		q.Del("version")
