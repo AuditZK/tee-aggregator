@@ -42,8 +42,11 @@ type igFakeServer struct {
 	// activityLinkOffset is how the link writes that "+".
 	activityPaged      bool
 	activityLinkOffset string
-	bars               map[string][]map[string]any
-	priceHits          atomic.Int32
+	// activityThrottle refuses that many activity requests on the key's
+	// per-minute allowance before serving again.
+	activityThrottle atomic.Int32
+	bars             map[string][]map[string]any
+	priceHits        atomic.Int32
 
 	logins     atomic.Int32
 	authedReqs atomic.Int32
@@ -131,6 +134,11 @@ func (f *igFakeServer) handler() http.HandlerFunc {
 }
 
 func (f *igFakeServer) writeActivityPage(w http.ResponseWriter, r *http.Request) {
+	if f.activityThrottle.Add(-1) >= 0 {
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"errorCode":"error.public-api.exceeded-api-key-allowance"}`)
+		return
+	}
 	// IG refuses a bound that carries an offset, whatever the escaping.
 	for _, bound := range []string{"from", "to"} {
 		if v := r.URL.Query().Get(bound); len(v) != len("2006-01-02T15:04:05") {
@@ -673,5 +681,28 @@ func TestIGActivityPagingKeepsTheZoneOffset(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A long activity history runs past the key's per-minute allowance: the page
+// IG refuses is asked again once the allowance resets, and a key that stays
+// refused fails the read.
+func TestIGActivityPagingWaitsForTheKeyAllowance(t *testing.T) {
+	defer func(d time.Duration) { igAllowanceWait = d }(igAllowanceWait)
+	igAllowanceWait = time.Millisecond
+	activity := map[string]any{"epic": "EPIC.A", "details": map[string]any{"marketName": "Market A"}}
+	from := time.Date(2031, 7, 16, 0, 0, 0, 0, time.UTC)
+
+	fake := &igFakeServer{activityPaged: true, activityLinkOffset: "+", activities: []map[string]any{activity}}
+	fake.activityThrottle.Store(2)
+	epics, err := newIGFake(t, fake).fetchActivityEpics(context.Background(), from, from.AddDate(0, 0, 4))
+	if err != nil || len(epics["Market A"]) != 1 {
+		t.Fatalf("after two refusals: %v, %v", epics, err)
+	}
+
+	stuck := &igFakeServer{activityPaged: true, activityLinkOffset: "+", activities: []map[string]any{activity}}
+	stuck.activityThrottle.Store(100)
+	if _, err := newIGFake(t, stuck).fetchActivityEpics(context.Background(), from, from.AddDate(0, 0, 4)); err == nil || !strings.Contains(err.Error(), "exceeded-api-key-allowance") {
+		t.Fatalf("a key that stays refused = %v", err)
 	}
 }
