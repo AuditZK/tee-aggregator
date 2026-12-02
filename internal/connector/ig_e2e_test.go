@@ -37,6 +37,9 @@ type igFakeServer struct {
 	// reconstruction reads; positionsJSON replaces the default open position.
 	positionsJSON string
 	activities    []map[string]any
+	// activityPaged serves the activities one per page, each page linking to
+	// the next the way IG does: a date with a zone offset, its "+" unescaped.
+	activityPaged bool
 	bars          map[string][]map[string]any
 	priceHits     atomic.Int32
 
@@ -104,6 +107,10 @@ func (f *igFakeServer) handler() http.HandlerFunc {
 			f.writeTransactionPage(w, r)
 
 		case "/history/activity":
+			if f.activityPaged {
+				f.writeActivityPage(w, r)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"activities": f.activities, "metadata": map[string]any{"paging": map[string]any{"size": len(f.activities)}}})
 
 		default:
@@ -119,6 +126,25 @@ func (f *igFakeServer) handler() http.HandlerFunc {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}
+}
+
+func (f *igFakeServer) writeActivityPage(w http.ResponseWriter, r *http.Request) {
+	page := 0
+	if from := r.URL.Query().Get("from"); strings.Contains(from, " ") {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprintf(w, `{"errorCode":"Unable to parse datetime=%s"}`, from)
+		return
+	} else if strings.HasSuffix(from, "+01:00") {
+		page, _ = strconv.Atoi(r.URL.Query().Get("page"))
+	}
+	next := ""
+	if page+1 < len(f.activities) {
+		next = fmt.Sprintf("/history/activity?version=3&from=2031-07-16T00:00:00+01:00&to=2031-07-20T00:00:00+01:00&detailed=true&pageSize=1&page=%d", page+1)
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"activities": f.activities[page : page+1],
+		"metadata":   map[string]any{"paging": map[string]any{"size": 1, "next": next}},
+	})
 }
 
 func (f *igFakeServer) writeTransactionPage(w http.ResponseWriter, r *http.Request) {
@@ -616,5 +642,28 @@ func TestIGEndToEndConcurrentColdStart(t *testing.T) {
 
 	if got := fake.logins.Load(); got != 1 {
 		t.Fatalf("logins = %d, want 1 — concurrent cold start must not stampede IG's login allowance", got)
+	}
+}
+
+// IG links an activity page to the next with dates that carry a zone offset,
+// its "+" left unescaped. Read as a space, the date came back to IG broken and
+// the whole history of an account with more than one page failed.
+func TestIGActivityPagingKeepsTheZoneOffset(t *testing.T) {
+	activity := func(name, epic string) map[string]any {
+		return map[string]any{"epic": epic, "details": map[string]any{"marketName": name}}
+	}
+	fake := &igFakeServer{activityPaged: true, activities: []map[string]any{
+		activity("Market A", "EPIC.A"), activity("Market B", "EPIC.B"), activity("Market C", "EPIC.C"),
+	}}
+	ig := newIGFake(t, fake)
+	from := time.Date(2031, 7, 16, 0, 0, 0, 0, time.UTC)
+	epics, err := ig.fetchActivityEpics(context.Background(), from, from.AddDate(0, 0, 4))
+	if err != nil {
+		t.Fatalf("fetchActivityEpics: %v", err)
+	}
+	for _, name := range []string{"Market A", "Market B", "Market C"} {
+		if len(epics[name]) != 1 {
+			t.Errorf("%s: epics = %v, want the one of its page", name, epics[name])
+		}
 	}
 }
