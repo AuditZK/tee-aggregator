@@ -674,7 +674,13 @@ func (i *IG) fetchActivityEpics(ctx context.Context, from, to time.Time) (map[st
 		if at := strings.Index(path, "/history/"); at >= 0 {
 			path = path[at:]
 		}
-		q = next.Query()
+		// IG writes the zone offset of its dates with a bare "+", which a
+		// query decoder reads as a space: the next request then carried a
+		// date IG could not parse.
+		q, err = url.ParseQuery(strings.ReplaceAll(next.RawQuery, "+", "%2B"))
+		if err != nil {
+			return nil, fmt.Errorf("parse ig activity paging: %w", err)
+		}
 		q.Del("version")
 	}
 	return nil, fmt.Errorf("ig activity exceeds %d pages of %d: refusing a truncated instrument map", igMaxActivityPages, igActivityPageSize)
