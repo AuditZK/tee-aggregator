@@ -71,6 +71,7 @@ type MetaTrader struct {
 type mtAccountInfo struct {
 	Balance       float64 `json:"balance"`
 	Equity        float64 `json:"equity"`
+	Credit        float64 `json:"credit"`
 	UnrealizedPnL float64 `json:"unrealized_pnl"`
 	Currency      string  `json:"currency"`
 	MarginFree    float64 `json:"margin_free"`
@@ -213,12 +214,12 @@ func (m *MetaTrader) GetBalance(ctx context.Context) (*Balance, error) {
 
 	unreal := info.UnrealizedPnL
 
-	// Parity with TS connector: when unrealized PnL is available (from position-level data),
-	// always derive equity as balance + unrealized. This avoids relying on accProfit from
-	// the binary account-info frame, which reads the wrong offset on some brokers (e.g. Exness).
+	// Equity is rebuilt from the positions' floating P&L: the frame's own profit
+	// field reads the wrong offset on some brokers. Credit stays in, as it does
+	// in the equity of a flat account.
 	var equity float64
 	if unreal != 0 {
-		equity = info.Balance + unreal
+		equity = info.Balance + info.Credit + unreal
 	} else {
 		equity = info.Equity
 	}
