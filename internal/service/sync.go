@@ -295,9 +295,10 @@ type reconstructOpts struct {
 	// written receives the days a real run upserted, without the connect-time
 	// row it superseded.
 	written func([]*repository.Snapshot)
-	// keepLiveDays stops an external rebuild at the connection's first live
-	// day: every rebuilt day dated on or after it is dropped before the witness
-	// gate and the upsert (dropDaysFromFirstLive). Set only by the admin
+	// keepLiveDays stops an external rebuild, or a marked in-enclave one
+	// (markedReconstruction), at the connection's first live day: every
+	// rebuilt day dated on or after it is dropped before the witness gate and
+	// the upsert (dropDaysFromFirstLive, keepLiveDaysOfMarked). Set only by the admin
 	// reconstruct entrypoints. The connect-time backfill and the midnight
 	// recalibration leave it false on purpose: there the rebuilt rows upsert
 	// over the connect-day live row to retire its inception deposit.
@@ -305,6 +306,9 @@ type reconstructOpts struct {
 	// cut receives how keepLiveDays cut the series, when a live day is stored.
 	// For the dry-run answer, which otherwise shows only the kept days.
 	cut func(LiveDayCut)
+	// diagnostics receives what an in-enclave provider reports about its own
+	// run (connector.HistoryDiagnosticsReporter), failed or not.
+	diagnostics func(any)
 }
 
 // rebuiltDays are the dates, UTC midnight, a reconstruction wrote in this pass.
@@ -2081,8 +2085,17 @@ func (s *SyncService) ReconstructHistoryRange(ctx context.Context, userUID, exch
 // no live day is stored: with it the caller can tell an empty answer cut whole
 // from a rebuild that returned nothing.
 func (s *SyncService) DryRunReconstructRange(ctx context.Context, userUID, exchange, label string, from, to, since time.Time) ([]*repository.Snapshot, *LiveDayCut) {
+	out, cut, _ := s.DryRunReconstruct(ctx, userUID, exchange, label, from, to, since)
+	return out, cut
+}
+
+// DryRunReconstruct is DryRunReconstructRange with what the provider reports
+// about its own run. A zero from and to previews the full reconstruction,
+// inception rule included, which a window leaves out.
+func (s *SyncService) DryRunReconstruct(ctx context.Context, userUID, exchange, label string, from, to, since time.Time) ([]*repository.Snapshot, *LiveDayCut, any) {
 	var out []*repository.Snapshot
 	var cut *LiveDayCut
+	var diagnostics any
 	s.reconstructHistoryFor(ctx, userUID, exchange, label, reconstructOpts{
 		window: dayWindow{
 			from: time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC),
@@ -2093,8 +2106,9 @@ func (s *SyncService) DryRunReconstructRange(ctx context.Context, userUID, excha
 		keepLiveDays: true,
 		since:        since,
 		cut:          func(c LiveDayCut) { cut = &c },
+		diagnostics:  func(d any) { diagnostics = d },
 	})
-	return out, cut
+	return out, cut, diagnostics
 }
 
 // reconstructHistoryFor pings analytics once when it ends, whatever it wrote,
@@ -2270,9 +2284,11 @@ func (s *SyncService) reconstructHistory(ctx context.Context, connMeta *reposito
 // (a) committed + deployed in the rebuilder registry and (b) confirmed to
 // honour EndEquityOverride with an MTM-walk offset that depends on endEquity.
 //
-// Exchanges NOT in this list (IBKR, MT5, …) use in-enclave history providers
-// whose daily-equity summaries come straight from the broker statement — no
-// MTM walk, no calibration drift, nothing to recalibrate.
+// Exchanges NOT in this list rebuild in-enclave or not at all. IBKR reads its
+// daily equity straight off the broker statement. MT5 walks its own deals:
+// the balance and the credit of each midnight are exact and anchored on the
+// account itself, the open positions are marked on hourly bars. Neither has a
+// calibration that drifts, so there is nothing to recalibrate at midnight.
 //
 // bitget: the rebuilder's walk is ABSOLUTE (account bills carry balance-after
 // values, statement-is-truth like IBKR) and deliberately ignores
@@ -2366,7 +2382,7 @@ var ErrHistoryNotDeletable = errors.New("history reconstruction is not deletable
 // narrow contract and must not become a general gate.
 func historyReconstructedInEnclave(exchange string) bool {
 	switch strings.ToLower(exchange) {
-	case "ibkr", "ctrader", "polymarket", "predictfun":
+	case "ibkr", "ctrader", "polymarket", "predictfun", "mt5":
 		return true
 	default:
 		return false
@@ -2607,6 +2623,9 @@ func (s *SyncService) syncFromHistoricalProvider(ctx context.Context, connMeta *
 	}
 
 	historicalSnapshots, err := provider.GetHistoricalSnapshots(ctx, since)
+	if r, ok := provider.(connector.HistoryDiagnosticsReporter); ok && opts.diagnostics != nil {
+		opts.diagnostics(r.HistoryDiagnostics())
+	}
 	if err != nil {
 		if errors.Is(err, connector.ErrFlexTokenBusy) {
 			// Planned pacing on a shared Flex token, not a failure — the
@@ -2634,6 +2653,7 @@ func (s *SyncService) syncFromHistoricalProvider(ctx context.Context, connMeta *
 			zap.String("exchange", connMeta.Exchange),
 			zap.Error(err),
 		)
+		s.logHistoryCoverage(connMeta, provider, 0)
 		// E-M4: every caller used to discard this. The live snapshot still
 		// got written and the sync was recorded "completed", so a
 		// reconstruction failing every night — the boundary self-heal for
@@ -2642,21 +2662,7 @@ func (s *SyncService) syncFromHistoricalProvider(ctx context.Context, connMeta *
 		return err
 	}
 
-	if r, ok := provider.(connector.HistoryCoverageReporter); ok {
-		c := r.HistoryCoverage()
-		s.logger.Info("history reconstruction coverage",
-			zap.String("user_uid", connMeta.UserUID),
-			zap.String("exchange", connMeta.Exchange),
-			zap.String("label", connMeta.Label),
-			zap.Int("ledger_lines", c.LedgerLines),
-			zap.Time("oldest_line", c.OldestLine),
-			zap.Int("held_positions", c.HeldPositions),
-			zap.Int("instruments", c.Instruments),
-			zap.Int("price_points", c.PricePoints),
-			zap.Int("price_allowance_left", c.PriceAllowanceLeft),
-			zap.Int("days", len(historicalSnapshots)),
-		)
-	}
+	s.logHistoryCoverage(connMeta, provider, len(historicalSnapshots))
 
 	// In USD before the gate compares it with stored days and anything is
 	// written (fx.go).
@@ -2672,6 +2678,28 @@ func (s *SyncService) syncFromHistoricalProvider(ctx context.Context, connMeta *
 	}
 
 	return s.persistHistoricalSnapshots(ctx, connMeta, historicalSnapshots, firstSync, sourceInEnclave, opts)
+}
+
+// logHistoryCoverage logs what a provider that counts its reads went through.
+// Counts only: after a refused reconstruction they are all there is to go on.
+func (s *SyncService) logHistoryCoverage(connMeta *repository.ExchangeConnection, provider connector.HistoricalSnapshotProvider, days int) {
+	r, ok := provider.(connector.HistoryCoverageReporter)
+	if !ok {
+		return
+	}
+	c := r.HistoryCoverage()
+	s.logger.Info("history reconstruction coverage",
+		zap.String("user_uid", connMeta.UserUID),
+		zap.String("exchange", connMeta.Exchange),
+		zap.String("label", connMeta.Label),
+		zap.Int("ledger_lines", c.LedgerLines),
+		zap.Time("oldest_line", c.OldestLine),
+		zap.Int("held_positions", c.HeldPositions),
+		zap.Int("instruments", c.Instruments),
+		zap.Int("price_points", c.PricePoints),
+		zap.Int("price_allowance_left", c.PriceAllowanceLeft),
+		zap.Int("days", days),
+	)
 }
 
 // checkAgainstStoredDays holds a reconstruction to the days already stored for
@@ -2697,6 +2725,11 @@ func (s *SyncService) checkAgainstStoredDays(ctx context.Context, connMeta *repo
 	}
 	if rerr != nil {
 		return snapshots, nil
+	}
+	if source == sourceInEnclave && markedReconstruction(connMeta.Exchange) {
+		// Its own earlier rows are stored without a flag saying so, and a
+		// reconstruction is no witness against itself.
+		mine = liveMeasurements(mine)
 	}
 	if from, to, ok := rewritesInAnotherCurrency(snapshots, mine, connMeta.Exchange, connMeta.Label); ok {
 		// No stored day can witness it: the old ones are in another unit, and
@@ -2862,11 +2895,21 @@ func (s *SyncService) persistHistoricalSnapshots(
 
 	// Admin reconstruction: the days the live sync measured stay as measured.
 	// Cut before the inception rule and the witness, so both see only the days
-	// this run may write. External rebuilds only: an in-enclave rebuild writes
-	// the same origin flag as the live branch on the production schema, so its
-	// stored rows cannot be told from live ones.
+	// this run may write. An in-enclave rebuild writes the same origin flag as
+	// the live branch on the production schema, so this cut is for external
+	// rebuilds; a marked one tells its rows apart by their breakdown, below.
 	if opts.keepLiveDays && source == sourceExternalRebuilder {
 		kept, err := s.dropDaysFromFirstLive(ctx, connMeta, snapshots, opts)
+		if err != nil {
+			return err
+		}
+		if len(kept) == 0 {
+			return nil
+		}
+		snapshots = kept
+	}
+	if opts.keepLiveDays && source == sourceInEnclave && markedReconstruction(connMeta.Exchange) {
+		kept, err := s.keepLiveDaysOfMarked(ctx, connMeta, snapshots, opts)
 		if err != nil {
 			return err
 		}
@@ -3097,6 +3140,11 @@ type LiveDayCut struct {
 	DaysDropped         int
 	DaysDroppedOverLive int
 	MaxRelativeGap      float64
+	// Overlap pairs each dropped day with the live day it met, and
+	// InceptionHandedOver says the first live row gives up its connect-time
+	// inception deposit. Marked in-enclave reconstructions only.
+	Overlap             []LiveDayOverlap
+	InceptionHandedOver bool
 }
 
 // liveDayCut is a rebuilt series split at the connection's first live day.

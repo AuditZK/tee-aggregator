@@ -65,6 +65,10 @@ type MetaTrader struct {
 	reportedServer  string
 	accountType     string
 	company         string
+
+	historyDiagnostics *MTHistoryDiagnostics
+	// clock replaces time.Now in tests of the reconstruction.
+	clock func() time.Time
 }
 
 // mtAccountInfo is the bridge's /account-info payload.
@@ -81,6 +85,9 @@ type mtAccountInfo struct {
 	// read by the bridge from byte 0 of the MT5 account-info frame.
 	AccountType string `json:"account_type"`
 	Company     string `json:"company"`
+	// ServerOffsetSeconds is how far the server clock runs ahead of UTC now.
+	// Nil from a bridge that does not state it.
+	ServerOffsetSeconds *int `json:"server_offset_seconds"`
 }
 
 // mtBridgeMinSecretLen is the floor CFG-005 enforces at boot; repeated here
@@ -301,6 +308,7 @@ func (m *MetaTrader) GetTrades(ctx context.Context, start, end time.Time) ([]*Tr
 		Commission  float64 `json:"commission"`
 		Swap        float64 `json:"swap"`
 		CloseTime   string  `json:"close_time"`
+		Kind        string  `json:"kind"`
 	}
 	if err := m.callBridge(ctx, http.MethodGet, path, nil, &rows); err != nil {
 		return nil, err
@@ -313,7 +321,7 @@ func (m *MetaTrader) GetTrades(ctx context.Context, start, end time.Time) ([]*Tr
 			ts = start
 		}
 		// Bridge ignores from/to params — filter client-side
-		if ts.Before(start) || ts.After(until) || isBalanceSymbol(d.Symbol) {
+		if ts.Before(start) || ts.After(until) || !mtIsTradeDeal(d.Kind, d.Symbol) {
 			continue
 		}
 		side := strings.ToLower(strings.TrimSpace(d.Side))
@@ -440,12 +448,34 @@ func (m *MetaTrader) callBridge(ctx context.Context, method, path string, body a
 	return json.Unmarshal(env.Data, out)
 }
 
-// isBalanceSymbol returns true for symbols that represent balance operations.
-// The bridge normalizes all balance deals (empty symbol, "Deposit", "Withdrawal",
-// "Bonus", "Credit") to "BALANCE" with a correct side based on profit sign, so
-// we only need to recognize the canonical form here.
+// The bridge reads each deal's type into a kind. Deposits, withdrawals and
+// credit also carry the symbol "BALANCE", the only mark an older bridge left.
+const (
+	mtKindTrade   = "trade"
+	mtKindBalance = "balance"
+	mtKindCredit  = "credit"
+)
+
 func isBalanceSymbol(symbol string) bool {
 	return symbol == "BALANCE"
+}
+
+func mtIsTradeDeal(kind, symbol string) bool {
+	if kind == "" {
+		return !isBalanceSymbol(symbol)
+	}
+	return kind == mtKindTrade
+}
+
+// mtIsCapitalDeal reports a deposit, a withdrawal or a credit movement. Credit
+// counts: it is in the equity, so a grant left out of the flows would read as
+// a gain. A charge, a correction, interest or a dividend is neither capital
+// nor a trade and stays in the return.
+func mtIsCapitalDeal(kind, symbol string) bool {
+	if kind == "" {
+		return isBalanceSymbol(symbol)
+	}
+	return kind == mtKindBalance || kind == mtKindCredit
 }
 
 func priceWithFallback(closePrice, openPrice float64) float64 {
@@ -479,6 +509,7 @@ func (m *MetaTrader) GetCashflows(ctx context.Context, since time.Time) ([]*Cash
 		Side        string  `json:"side"`
 		RealizedPnl float64 `json:"realized_pnl"`
 		CloseTime   string  `json:"close_time"`
+		Kind        string  `json:"kind"`
 	}
 
 	if err := m.callBridge(ctx, "GET", path, nil, &deals); err != nil {
@@ -487,7 +518,7 @@ func (m *MetaTrader) GetCashflows(ctx context.Context, since time.Time) ([]*Cash
 
 	var cashflows []*Cashflow
 	for _, deal := range deals {
-		if !isBalanceSymbol(deal.Symbol) {
+		if !mtIsCapitalDeal(deal.Kind, deal.Symbol) {
 			continue
 		}
 		ts, _ := time.Parse(time.RFC3339, deal.CloseTime)
