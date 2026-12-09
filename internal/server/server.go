@@ -318,9 +318,12 @@ func (s *Server) handleAdminSyncConnection(w http.ResponseWriter, r *http.Reques
 // required together; passing only one is rejected rather than silently
 // widening to a full reconstruct.
 //
-// Whatever the mode, an external rebuild writes no day on or after the
-// connection's first live day (service.ReconstructHistoryAdmin): those days
-// stay as the live sync measured them.
+// Whatever the mode, an external rebuild or an MT5 one writes no day on or
+// after the connection's first live day (service.ReconstructHistoryAdmin):
+// those days stay as the live sync measured them.
+//
+// dry_run=1 answers with the days instead of writing them, with or without a
+// window.
 func (s *Server) handleAdminReconstruct(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST only"})
@@ -381,13 +384,9 @@ func (s *Server) handleAdminReconstruct(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	// dry_run only makes sense with an explicit window — it exists to inspect a
-	// splice before committing it.
+	// Without a window a dry run previews the full reconstruction, the
+	// inception rule included.
 	dryRun := q.Get("dry_run") == "1" || q.Get("dry_run") == "true"
-	if dryRun && fromStr == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "dry_run requires from and to"})
-		return
-	}
 
 	if s.handler == nil || s.handler.syncSvc == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "sync service not available"})
@@ -410,13 +409,16 @@ func (s *Server) handleAdminReconstruct(w http.ResponseWriter, r *http.Request) 
 		extendWriteDeadline(w, adminReconstructTimeout)
 		ctx, cancel := context.WithTimeout(r.Context(), adminReconstructTimeout)
 		defer cancel()
-		days, cut := s.handler.syncSvc.DryRunReconstructRange(ctx, userUID, exchange, label, from, to, since)
+		days, cut, diagnostics := s.handler.syncSvc.DryRunReconstruct(ctx, userUID, exchange, label, from, to, since)
 		rows := dryRunRows(days)
 		resp := map[string]any{
 			"success": true, "dry_run": true, "count": len(rows), "days": rows,
 		}
 		if cut != nil {
 			resp["live_day_cut"] = liveDayCutJSON(cut)
+		}
+		if diagnostics != nil {
+			resp["diagnostics"] = diagnostics
 		}
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -560,13 +562,34 @@ func (s *Server) handleAdminUnpinBrokerAccounts(w http.ResponseWriter, r *http.R
 // liveDayCutJSON is how a dry run stopped at the connection's first live day.
 // Counts and a ratio only, no balance.
 func liveDayCutJSON(c *service.LiveDayCut) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"first_live_day":         c.FirstLiveDay.Format("2006-01-02"),
 		"days_kept":              c.DaysKept,
 		"days_dropped":           c.DaysDropped,
 		"days_dropped_over_live": c.DaysDroppedOverLive,
 		"max_relative_gap":       c.MaxRelativeGap,
 	}
+	if len(c.Overlap) == 0 {
+		return out
+	}
+	overlap := make([]map[string]any, 0, len(c.Overlap))
+	for _, o := range c.Overlap {
+		overlap = append(overlap, map[string]any{
+			"day":                 o.Day.Format("2006-01-02"),
+			"rebuilt_equity":      o.RebuiltEquity,
+			"live_equity":         o.LiveEquity,
+			"equity_gap":          o.RebuiltEquity - o.LiveEquity,
+			"rebuilt_realized":    o.RebuiltRealized,
+			"live_realized":       o.LiveRealized,
+			"rebuilt_deposits":    o.RebuiltDeposits,
+			"live_deposits":       o.LiveDeposits,
+			"rebuilt_withdrawals": o.RebuiltWithdrawals,
+			"live_withdrawals":    o.LiveWithdrawals,
+		})
+	}
+	out["overlap"] = overlap
+	out["inception_handed_over"] = c.InceptionHandedOver
+	return out
 }
 
 func dryRunRows(days []*repository.Snapshot) []map[string]any {

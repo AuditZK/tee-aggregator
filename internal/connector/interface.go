@@ -273,6 +273,13 @@ type HistoryCoverageReporter interface {
 	HistoryCoverage() HistoryCoverage
 }
 
+// HistoryDiagnosticsReporter is a history provider that can say how its last
+// reconstruction decided: what it accepted, assumed and could not price. The
+// value is JSON for the loopback dry run, never for a log.
+type HistoryDiagnosticsReporter interface {
+	HistoryDiagnostics() any
+}
+
 // HistoryCoverage counts what the last reconstruction read. It carries no
 // amount and no instrument.
 type HistoryCoverage struct {
