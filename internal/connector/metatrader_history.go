@@ -59,6 +59,7 @@ func (m *MetaTrader) GetHistoricalSnapshots(ctx context.Context, since time.Time
 		currency = "USD"
 	}
 	diag.Currency = currency
+	unit, scale := mtAccountUnit(currency)
 
 	live, err := m.fetchLivePositions(ctx)
 	if err != nil {
@@ -127,18 +128,18 @@ func (m *MetaTrader) GetHistoricalSnapshots(ctx context.Context, since time.Time
 		settled := st.balance + st.credit
 		out = append(out, &HistoricalSnapshot{
 			Date:            st.day,
-			TotalEquity:     settled + valuer.floating(st),
-			RealizedBalance: settled,
-			Deposits:        st.deposits,
-			Withdrawals:     st.withdrawals,
+			TotalEquity:     (settled + valuer.floating(st)) * scale,
+			RealizedBalance: settled * scale,
+			Deposits:        st.deposits * scale,
+			Withdrawals:     st.withdrawals * scale,
 			TotalTrades:     st.trades,
 			TotalVolume:     st.volume,
-			TotalFees:       st.fees,
+			TotalFees:       st.fees * scale,
 			LongTrades:      st.longTrades,
 			ShortTrades:     st.shortTrades,
 			LongVolume:      st.longVolume,
 			ShortVolume:     st.shortVolume,
-			Currency:        currency,
+			Currency:        unit,
 			MeasuredOn:      st.day.Add(-24 * time.Hour),
 		})
 	}

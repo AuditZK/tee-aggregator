@@ -65,6 +65,7 @@ type MetaTrader struct {
 	reportedServer  string
 	accountType     string
 	company         string
+	currency        string
 
 	historyDiagnostics *MTHistoryDiagnostics
 	// clock replaces time.Now in tests of the reconstruction.
@@ -139,23 +140,46 @@ func (m *MetaTrader) Exchange() string {
 	return m.protocol
 }
 
-// TestConnection opens a session and refuses a cent account. An account-info
-// read that fails leaves the connect to the session alone, as before.
 func (m *MetaTrader) TestConnection(ctx context.Context) error {
-	if _, err := m.ensureSession(ctx); err != nil {
-		return err
-	}
-	if info, err := m.fetchAccountInfo(ctx); err == nil && mtIsCentCurrency(info.Currency) {
-		return ErrCentAccount
-	}
-	return nil
+	_, err := m.ensureSession(ctx)
+	return err
 }
 
-// mtIsCentCurrency reports an account kept in cents (USC, EUC, "USD cent"):
-// read as its base currency, every amount is a hundred times too large.
-func mtIsCentCurrency(currency string) bool {
+// mtAccountUnit reads the account currency as the currency every amount is
+// reported in and the factor that brings an amount to it. A cent account
+// (USC, EUC, "USD Cent") keeps its amounts in hundredths of its base currency.
+func mtAccountUnit(currency string) (string, float64) {
 	c := strings.ToUpper(strings.TrimSpace(currency))
-	return c == "USC" || c == "EUC" || strings.Contains(c, "CENT")
+	switch {
+	case c == "":
+		return "USD", 1
+	case c == "USC":
+		return "USD", 0.01
+	case c == "EUC":
+		return "EUR", 0.01
+	case strings.Contains(c, "CENT"):
+		if base := strings.TrimSpace(strings.ReplaceAll(c, "CENT", "")); len(base) == 3 {
+			return base, 0.01
+		}
+	}
+	return c, 1
+}
+
+// amountScale is the factor of mtAccountUnit for this account, read from the
+// account-info frame once per connector.
+func (m *MetaTrader) amountScale(ctx context.Context) (float64, error) {
+	m.mu.Lock()
+	read, currency := m.accountInfoRead, m.currency
+	m.mu.Unlock()
+	if !read {
+		info, err := m.fetchAccountInfo(ctx)
+		if err != nil {
+			return 0, err
+		}
+		currency = info.Currency
+	}
+	_, scale := mtAccountUnit(currency)
+	return scale, nil
 }
 
 // DetectIsPaper reports a demo account. The name the holder typed is checked
@@ -223,6 +247,7 @@ func (m *MetaTrader) fetchAccountInfo(ctx context.Context) (*mtAccountInfo, erro
 	m.reportedServer = strings.TrimSpace(info.Server)
 	m.accountType = strings.TrimSpace(info.AccountType)
 	m.company = strings.TrimSpace(info.Company)
+	m.currency = info.Currency
 	m.mu.Unlock()
 	return &info, nil
 }
@@ -245,17 +270,14 @@ func (m *MetaTrader) GetBalance(ctx context.Context) (*Balance, error) {
 		equity = info.Equity
 	}
 
-	currency := strings.TrimSpace(info.Currency)
-	if currency == "" {
-		currency = "USD"
-	}
+	currency, scale := mtAccountUnit(info.Currency)
 
 	// Use balance (realized cash) as Available, not margin_free.
 	// margin_free = equity - margin_used and can be deeply negative on leveraged CFD accounts.
 	return &Balance{
-		Available:     info.Balance,
-		Equity:        equity,
-		UnrealizedPnL: unreal,
+		Available:     info.Balance * scale,
+		Equity:        equity * scale,
+		UnrealizedPnL: unreal * scale,
 		Currency:      currency,
 	}, nil
 }
@@ -279,6 +301,10 @@ func (m *MetaTrader) GetPositions(ctx context.Context) ([]*Position, error) {
 	if err := m.callBridge(ctx, http.MethodGet, metatraderPathSessions+sessionID+"/positions", nil, &rows); err != nil {
 		return nil, err
 	}
+	scale, err := m.amountScale(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	out := make([]*Position, 0, len(rows))
 	for _, p := range rows {
@@ -292,7 +318,7 @@ func (m *MetaTrader) GetPositions(ctx context.Context) ([]*Position, error) {
 			Size:          p.Size,
 			EntryPrice:    p.EntryPrice,
 			MarkPrice:     p.MarkPrice,
-			UnrealizedPnL: p.UnrealizedPnL + p.Swap + p.Commission,
+			UnrealizedPnL: (p.UnrealizedPnL + p.Swap + p.Commission) * scale,
 			MarketType:    MarketCFD,
 		})
 	}
@@ -327,6 +353,10 @@ func (m *MetaTrader) GetTrades(ctx context.Context, start, end time.Time) ([]*Tr
 	if err := m.callBridge(ctx, http.MethodGet, path, nil, &rows); err != nil {
 		return nil, err
 	}
+	scale, err := m.amountScale(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	out := make([]*Trade, 0, len(rows))
 	for _, d := range rows {
@@ -349,9 +379,9 @@ func (m *MetaTrader) GetTrades(ctx context.Context, start, end time.Time) ([]*Tr
 			Side:        side,
 			Price:       priceWithFallback(d.ClosePrice, d.OpenPrice),
 			Quantity:    d.Size,
-			Fee:         mathAbs(d.Commission) + mathAbs(d.Swap),
+			Fee:         (mathAbs(d.Commission) + mathAbs(d.Swap)) * scale,
 			FeeCurrency: "USD",
-			RealizedPnL: d.RealizedPnL,
+			RealizedPnL: d.RealizedPnL * scale,
 			Timestamp:   ts.UTC(),
 			MarketType:  MarketCFD,
 		})
@@ -529,6 +559,10 @@ func (m *MetaTrader) GetCashflows(ctx context.Context, since time.Time) ([]*Cash
 	if err := m.callBridge(ctx, "GET", path, nil, &deals); err != nil {
 		return nil, err
 	}
+	scale, err := m.amountScale(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	var cashflows []*Cashflow
 	for _, deal := range deals {
@@ -553,7 +587,7 @@ func (m *MetaTrader) GetCashflows(ctx context.Context, since time.Time) ([]*Cash
 			continue
 		}
 		cashflows = append(cashflows, &Cashflow{
-			Amount:    amount,
+			Amount:    amount * scale,
 			Currency:  "USD",
 			Timestamp: ts,
 		})
