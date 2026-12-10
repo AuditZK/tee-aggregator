@@ -91,13 +91,14 @@ type Positions struct {
 	Checks      PositionChecks `json:"checks"`
 }
 
-// A fee paid in a traded asset would name the instrument.
+// A currency outside this list (a fee paid in the traded asset) would name the
+// instrument, so it is reported as "other".
 var settlementCurrencies = map[string]bool{
 	"USD": true, "USDT": true, "USDC": true, "FDUSD": true, "DAI": true,
 	"EUR": true, "GBP": true, "CHF": true, "JPY": true, "AUD": true, "CAD": true,
 }
 
-func feeCurrencyClass(c string) string {
+func currencyClass(c string) string {
 	c = strings.ToUpper(strings.TrimSpace(c))
 	switch {
 	case c == "":
@@ -177,7 +178,7 @@ func Trades(day time.Time, trades []*connector.Trade) *TradeDay {
 		}
 		out.Trades++
 		instruments[t.Symbol] = true
-		k := key{market(t.MarketType), tradeSide(t.Side), sign(t.Fee), feeCurrencyClass(t.FeeCurrency)}
+		k := key{market(t.MarketType), tradeSide(t.Side), sign(t.Fee), currencyClass(t.FeeCurrency)}
 		counts[k]++
 		v := math.Abs(t.Notional())
 		volumes[k] += v

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -17,6 +18,8 @@ type shapeReader interface {
 	TradeShape(ctx context.Context, userUID, exchange, label string, day time.Time) (*shape.TradeDay, error)
 	PositionShape(ctx context.Context, userUID, exchange, label string) (*shape.Positions, error)
 	ReadBalance(ctx context.Context, userUID, exchange, label string) (*service.BalanceReading, error)
+	FlowShape(ctx context.Context, userUID, exchange, label string, day time.Time) (*shape.FlowDay, error)
+	FundingShape(ctx context.Context, userUID, exchange, label string, day time.Time) (*shape.FundingDay, error)
 }
 
 func (s *Server) shapes() shapeReader {
@@ -69,11 +72,8 @@ func (s *Server) shapeRequest(w http.ResponseWriter, r *http.Request, allowed ..
 	return userUID, exchange, label, reader, true
 }
 
-// handleAdminTradeShape counts the trades of one closed UTC day by market,
-// side and fee, with no trade in the answer (internal/shape).
-//
-// Usage: GET /api/v1/admin/trade-shape?user_uid=X&exchange=bybit&label=Y&day=2026-03-09
-func (s *Server) handleAdminTradeShape(w http.ResponseWriter, r *http.Request) {
+// serveDayShape answers a shape of one closed UTC day for one connection.
+func (s *Server) serveDayShape(w http.ResponseWriter, r *http.Request, name string, read func(ctx context.Context, reader shapeReader, userUID, exchange, label string, day time.Time) (any, error)) {
 	userUID, exchange, label, reader, ok := s.shapeRequest(w, r, "day")
 	if !ok {
 		return
@@ -86,14 +86,52 @@ func (s *Server) handleAdminTradeShape(w http.ResponseWriter, r *http.Request) {
 	extendWriteDeadline(w, shapeTimeout)
 	ctx, cancel := context.WithTimeout(r.Context(), shapeTimeout)
 	defer cancel()
-	out, err := reader.TradeShape(ctx, userUID, exchange, label, day)
-	if err != nil {
-		s.log().Error("admin trade-shape failed", zap.String("exchange", exchange), zap.Error(err))
+	out, err := read(ctx, reader, userUID, exchange, label, day)
+	switch {
+	case errors.Is(err, service.ErrShapeUnsupported):
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "connector does not read this for this account", "exchange": exchange})
+		return
+	case errors.Is(err, service.ErrShapeNoRow):
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "no stored row for this day"})
+		return
+	case err != nil:
+		s.log().Error("admin "+name+" failed", zap.String("exchange", exchange), zap.Error(err))
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": s.sanitizeErr(err)})
 		return
 	}
-	s.log().Info("admin trade-shape served", zap.String("exchange", exchange))
+	s.log().Info("admin "+name+" served", zap.String("exchange", exchange))
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "shape": out})
+}
+
+// handleAdminTradeShape counts the trades of one closed UTC day by market,
+// side and fee, with no trade in the answer (internal/shape).
+//
+// Usage: GET /api/v1/admin/trade-shape?user_uid=X&exchange=bybit&label=Y&day=2026-03-09
+func (s *Server) handleAdminTradeShape(w http.ResponseWriter, r *http.Request) {
+	s.serveDayShape(w, r, "trade-shape", func(ctx context.Context, reader shapeReader, userUID, exchange, label string, day time.Time) (any, error) {
+		return reader.TradeShape(ctx, userUID, exchange, label, day)
+	})
+}
+
+// handleAdminFlowShape compares the flows the venue lists for the window of
+// the stored row dated day with that row's deposits and withdrawals, in
+// counts and ratios.
+//
+// Usage: GET /api/v1/admin/flow-shape?user_uid=X&exchange=okx&label=Y&day=2026-03-09
+func (s *Server) handleAdminFlowShape(w http.ResponseWriter, r *http.Request) {
+	s.serveDayShape(w, r, "flow-shape", func(ctx context.Context, reader shapeReader, userUID, exchange, label string, day time.Time) (any, error) {
+		return reader.FlowShape(ctx, userUID, exchange, label, day)
+	})
+}
+
+// handleAdminFundingShape compares the funding the venue lists for the window
+// of the stored row dated day with that row's funding, in counts and a ratio.
+//
+// Usage: GET /api/v1/admin/funding-shape?user_uid=X&exchange=bybit&label=Y&day=2026-03-09
+func (s *Server) handleAdminFundingShape(w http.ResponseWriter, r *http.Request) {
+	s.serveDayShape(w, r, "funding-shape", func(ctx context.Context, reader shapeReader, userUID, exchange, label string, day time.Time) (any, error) {
+		return reader.FundingShape(ctx, userUID, exchange, label, day)
+	})
 }
 
 // handleAdminPositionShape counts the open positions by market and side, from

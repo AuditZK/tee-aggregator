@@ -61,7 +61,7 @@ func TestAnswerTypesCarryNoAmount(t *testing.T) {
 			for i := 0; i < ty.NumField(); i++ {
 				walk(ty.Field(i).Type)
 			}
-		case reflect.Int, reflect.String:
+		case reflect.Int, reflect.String, reflect.Bool:
 		default:
 			if ty != share {
 				t.Errorf("answer type holds a %s", ty)
@@ -70,6 +70,8 @@ func TestAnswerTypesCarryNoAmount(t *testing.T) {
 	}
 	walk(reflect.TypeOf(TradeDay{}))
 	walk(reflect.TypeOf(Positions{}))
+	walk(reflect.TypeOf(FlowDay{}))
+	walk(reflect.TypeOf(FundingDay{}))
 }
 
 func TestTradesAreDeterministic(t *testing.T) {
