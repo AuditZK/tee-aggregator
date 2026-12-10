@@ -410,6 +410,31 @@ func (h *Hyperliquid) postInfo(ctx context.Context, body interface{}) (json.RawM
 	return data, nil
 }
 
+// SubAccounts lists the sub-account addresses master controls, lowercased. A
+// master with none reads as an empty list.
+func (h *Hyperliquid) SubAccounts(ctx context.Context, master string) ([]string, error) {
+	resp, err := h.postInfo(ctx, map[string]interface{}{
+		"type": "subAccounts",
+		"user": master,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("fetch hyperliquid sub-accounts: %w", err)
+	}
+	var subs []struct {
+		SubAccountUser string `json:"subAccountUser"`
+	}
+	if err := json.Unmarshal(resp, &subs); err != nil {
+		return nil, fmt.Errorf("decode hyperliquid sub-accounts: %w", err)
+	}
+	out := make([]string, 0, len(subs))
+	for _, sub := range subs {
+		if addr := strings.ToLower(strings.TrimSpace(sub.SubAccountUser)); addr != "" {
+			out = append(out, addr)
+		}
+	}
+	return out, nil
+}
+
 // GetCashflows returns the ledger movements that cross the equity GetBalance
 // measures: the perp account plus every spot balance, valued. A vault
 // position, staked HYPE, a sub-account and any other address are outside it.

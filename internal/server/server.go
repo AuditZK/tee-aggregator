@@ -140,6 +140,12 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc(portfoliosPath, s.jwtRequired(s.handler.Portfolios))
 	mux.HandleFunc(portfoliosPath+"/", s.jwtRequired(s.handler.Portfolios))
 
+	// Wallet ownership proof: rate-limited per user in the service, since every
+	// request reaches the enclave from the same gateway address.
+	mux.HandleFunc(ownershipPath, s.jwtRequired(s.handler.ConnectionOwnership))
+	mux.HandleFunc(ownershipChallengePath, s.jwtRequired(s.handler.ConnectionOwnership))
+	mux.HandleFunc(ownershipProofPath, s.jwtRequired(s.handler.ConnectionOwnership))
+
 	// Admin endpoints: enforced localhost-only (SEC-001). The `localhostOnly`
 	// wrapper inspects r.RemoteAddr (not X-Forwarded-For, which is spoofable
 	// and only set by the front proxy anyway). Non-loopback peers get 403.

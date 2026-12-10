@@ -21,7 +21,7 @@ func TestUpdateOAuthTokensQuery_LabelPredicateIsTrimAligned(t *testing.T) {
 		{"native/snake_case", false, []string{`user_uid = $4`, `is_active = true`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			q := updateOAuthTokensQuery(tc.isTS)
+			q := updateOAuthTokensQuery(tc.isTS, true)
 			if !strings.Contains(q, "TRIM(label) = TRIM($6)") {
 				t.Errorf("label predicate is not TRIM-aligned with the reads:\n%s", q)
 			}
@@ -34,5 +34,30 @@ func TestUpdateOAuthTokensQuery_LabelPredicateIsTrimAligned(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUpdateOAuthTokensQuery_ClearsOwnershipProof(t *testing.T) {
+	if q := updateOAuthTokensQuery(true, true); !strings.Contains(q, `"ownershipProvedAt" = NULL`) || !strings.Contains(q, `"ownershipMethod" = NULL`) {
+		t.Errorf("TS query keeps the proof of the replaced credentials:\n%s", q)
+	}
+	if q := updateOAuthTokensQuery(false, true); !strings.Contains(q, "ownership_proved_at = NULL") || !strings.Contains(q, "ownership_method = NULL") {
+		t.Errorf("native query keeps the proof of the replaced credentials:\n%s", q)
+	}
+	if q := updateOAuthTokensQuery(true, false); strings.Contains(q, "ownership") {
+		t.Errorf("query names ownership columns the schema lacks:\n%s", q)
+	}
+}
+
+func TestOwnershipQueriesWithoutMigration(t *testing.T) {
+	q := listOwnershipQuery(true, false, false)
+	if strings.Contains(q, "ownershipProvedAt") || !strings.Contains(q, "NULL::timestamptz") {
+		t.Errorf("listing reads absent columns:\n%s", q)
+	}
+	if q := listOwnershipQuery(false, true, true); !strings.Contains(q, "is_active = true") || !strings.Contains(q, "ownership_proved_at") {
+		t.Errorf("native active listing:\n%s", q)
+	}
+	if q := connectionKeysInRangeQuery(true, true); !strings.Contains(q, `"userUid" = $1`) || !strings.Contains(q, "DISTINCT") {
+		t.Errorf("scope query:\n%s", q)
 	}
 }
