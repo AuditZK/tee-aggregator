@@ -164,6 +164,7 @@ var instantLedgerExchanges = map[string]bool{
 	"bybit":       true,
 	"hyperliquid": true,
 	"ig":          true,
+	"ig_demo":     true,
 	"mt5":         true, // the connector reads deals the bridge dates ahead of the clock (mtDealClockSlack)
 	"okx":         true,
 	"polymarket":  true,
@@ -406,8 +407,8 @@ func reconstructsEverySync(exchange string) bool {
 // cmd/ig-probe gate) — otherwise an under-reported fee would surface as a
 // phantom withdrawal. IG earns it: its demo top-ups appear in NO transaction
 // endpoint, so only the balance reveals them. Add others one at a time, each
-// after its own reconciliation check.
-var balanceReconciledExchanges = []string{"ig"}
+// after its own reconciliation check. A demo connection is stored as ig_demo.
+var balanceReconciledExchanges = []string{"ig", "ig_demo"}
 
 func isBalanceReconciled(exchange string) bool {
 	e := strings.ToLower(exchange)
