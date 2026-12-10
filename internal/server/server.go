@@ -53,6 +53,8 @@ type Server struct {
 	recountSvc activityRecounter
 	// freeMarginSvc does the same for the admin rewrite-free-margin endpoint.
 	freeMarginSvc freeMarginRewriter
+	// shapeSvc does the same for the shape and balance endpoints.
+	shapeSvc shapeReader
 
 	// handoffHandler, when non-nil, exposes the B2 handoff endpoint
 	// at POST /api/v1/admin/handoff. Successor enclaves use this to
@@ -151,6 +153,11 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/api/v1/admin/convert-to-usd", s.localhostOnly(s.handleAdminConvertToUSD))
 	mux.HandleFunc("/api/v1/admin/recount-activity", s.localhostOnly(s.handleAdminRecountActivity))
 	mux.HandleFunc("/api/v1/admin/rewrite-free-margin", s.localhostOnly(s.handleAdminRewriteFreeMargin))
+	mux.HandleFunc("/api/v1/admin/trade-shape", s.localhostOnly(s.handleAdminTradeShape))
+	mux.HandleFunc("/api/v1/admin/position-shape", s.localhostOnly(s.handleAdminPositionShape))
+	mux.HandleFunc("/api/v1/admin/flow-shape", s.localhostOnly(s.handleAdminFlowShape))
+	mux.HandleFunc("/api/v1/admin/funding-shape", s.localhostOnly(s.handleAdminFundingShape))
+	mux.HandleFunc("/api/v1/admin/balance", s.localhostOnly(s.handleAdminBalance))
 
 	// B2 handoff: deliberately NOT gated by localhostOnly because the
 	// successor enclave runs in a different container with a non-loopback
