@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -118,6 +119,10 @@ type IG struct {
 
 	accountMu         sync.Mutex
 	selectedAccountID string
+	// accountGuard vets the account a read selected before any figure is
+	// taken from it; measuredAccount is the last one it let through.
+	accountGuard    func(accounts []string, past bool) error
+	measuredAccount atomic.Pointer[string]
 
 	historyMu sync.Mutex
 	coverage  HistoryCoverage
@@ -840,12 +845,44 @@ func (i *IG) fetchSelectedAccount(ctx context.Context) (*igAccount, error) {
 				if !igEligibleAccount(resp.Accounts[idx]) {
 					return nil, fmt.Errorf("pinned ig account %s is not a CFD or spread-bet account", i.pinnedAccountID)
 				}
-				return &resp.Accounts[idx], nil
+				return i.vetted(&resp.Accounts[idx], nil)
 			}
 		}
 		return nil, fmt.Errorf("pinned ig account %s absent from this login's accounts", i.pinnedAccountID)
 	}
-	return selectIGAccount(resp.Accounts)
+	return i.vetted(selectIGAccount(resp.Accounts))
+}
+
+// vetted passes the selected account through the guard. Without a pin in the
+// identifier the selection follows the account the holder marks as preferred
+// at IG, which the holder can change: the next read would continue the stored
+// history with another account's balance.
+func (i *IG) vetted(acct *igAccount, err error) (*igAccount, error) {
+	if err != nil {
+		return nil, err
+	}
+	if i.accountGuard != nil {
+		if err := i.accountGuard([]string{acct.AccountID}, false); err != nil {
+			return nil, err
+		}
+	}
+	id := acct.AccountID
+	i.measuredAccount.Store(&id)
+	return acct, nil
+}
+
+// SetAccountGuard implements AccountScoped.
+func (i *IG) SetAccountGuard(guard func(accounts []string, past bool) error) {
+	i.accountGuard = guard
+}
+
+// MeasuredAccounts implements AccountScoped: the account the last read
+// selected.
+func (i *IG) MeasuredAccounts() []string {
+	if id := i.measuredAccount.Load(); id != nil {
+		return []string{*id}
+	}
+	return nil
 }
 
 // ensureAccountID returns the selected account's id, resolving it once. The
