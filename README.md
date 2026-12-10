@@ -391,11 +391,49 @@ service EnclaveService {
   rpc GetAggregatedMetrics(AggregatedMetricsRequest) returns (AggregatedMetricsResponse);
   rpc GenerateSignedReport(ReportRequest) returns (SignedReportResponse);
   rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
-  // … see the full service (8 RPCs) in api/proto/enclave.proto
+  rpc ListConnectionOwnership(ConnectionOwnershipRequest) returns (ConnectionOwnershipResponse);
+  rpc RequestOwnershipChallenge(OwnershipChallengeRequest) returns (OwnershipChallengeResponse);
+  rpc SubmitOwnershipProof(OwnershipProofRequest) returns (OwnershipProofResponse);
+  // … see the full service (11 RPCs) in api/proto/enclave.proto
 }
 ```
 
 Full specification: [api/proto/enclave.proto](api/proto/enclave.proto)
+
+### Wallet ownership (payload 1.11)
+
+A signed report states how each venue was shown to belong to its holder:
+`exchange_details[].ownership` is `credentialed` (API key, token, password or
+OAuth grant), `proven` (a wallet venue whose owner signed an enclave challenge)
+or `unproven`. `ownership_verified` is true only when no venue is `unproven`.
+Verifiers read both through `reportverify.VenuesOwnership` and
+`reportverify.OwnershipVerified`; a report signed before 1.11 reads every
+wallet venue as `unproven`.
+
+The proof is requested at report time, behind the JWT:
+
+| Route | Body | Answer |
+|---|---|---|
+| `GET /api/v1/connections/ownership` | none | `{success, connections: [{exchange, label, ownership, method?, proved_at?, proof_supported}]}` |
+| `POST /api/v1/connections/ownership/challenge` | `{exchange, label, address}` | `{success, message, expires_at}` |
+| `POST /api/v1/connections/ownership/proof` | `{exchange, label, message, signature}` | `{success, connection}` |
+
+A refusal answers `{success: false, error, code}` with a stable `code`:
+`invalid_request`, `connection_not_found`, `not_applicable`,
+`challenge_expired`, `challenge_mismatch`, `bad_signature`,
+`signer_not_owner`, `venue_unreachable`, `connection_changed`,
+`rate_limited`, `unavailable`, `internal_error`.
+
+Which wallet signs depends on the venue. On Hyperliquid it is the tracked
+address or its master, on Lighter the L1 address. On Polymarket it is the
+account's signer: an email or Google account exports its key from Polymarket's
+settings first. On predict.fun it is the Privy wallet that owns the Predict
+account, which may not be the wallet used to sign in.
+
+A proof shows that the key behind the account was controlled at proof time,
+nothing about later control or the person holding it. SECURITY.md, "Wallet
+ownership proof", gives the full rules. `OWNERSHIP_PROOF_DOMAIN` (the domain
+the message names, e.g. `app.example.com`) is required in production.
 
 ### Security Properties
 

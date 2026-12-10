@@ -170,6 +170,14 @@ type Config struct {
 	// that does not check one yet. Parsed from HISTORY_SYNC_NOTIFY_TOKEN.
 	HistorySyncNotifyToken string
 
+	// OwnershipProofDomain is the bare host[:port] of the web app where users
+	// sign the wallet ownership challenge (e.g. app.example.com). It is written
+	// into every challenge, and wallets warn when it differs from the page
+	// asking for the signature. CORS_ORIGIN cannot stand in for it: it is a
+	// list, or "*". Production refuses to boot without it; development falls
+	// back to "localhost". Parsed from OWNERSHIP_PROOF_DOMAIN.
+	OwnershipProofDomain string
+
 	// HandoffPeerURL, when non-empty, points at the URL of the previous
 	// running enclave's handoff endpoint (B2). Set ONLY during the
 	// upgrade window when v_N+1 is meant to fetch the master key from
@@ -297,6 +305,8 @@ func Load() *Config {
 		PredictFunAPIKey:    strings.TrimSpace(getEnv("PREDICTFUN_API_KEY", "")),
 
 		PredictFunTransferIndexKey: strings.TrimSpace(getEnv("NODEREAL_API_KEY", "")),
+
+		OwnershipProofDomain: strings.TrimSpace(getEnv("OWNERSHIP_PROOF_DOMAIN", "")),
 
 		MTBridgeURL:        strings.TrimRight(strings.TrimSpace(getEnv("MT_BRIDGE_URL", "")), "/"),
 		MTBridgeHMACSecret: strings.TrimSpace(getEnv("MT_BRIDGE_HMAC_SECRET", "")),

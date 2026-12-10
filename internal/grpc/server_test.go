@@ -272,6 +272,7 @@ func TestMapExchangeDetails_UsesDetailedData(t *testing.T) {
 			{Name: "bybit", KYCLevel: "", IsPaper: true},
 		},
 		[]string{"binance", "bybit"},
+		signing.PayloadVersion,
 	)
 
 	if len(got) != 2 {
@@ -283,7 +284,7 @@ func TestMapExchangeDetails_UsesDetailedData(t *testing.T) {
 }
 
 func TestMapExchangeDetails_FallsBackToExchanges(t *testing.T) {
-	got := mapExchangeDetails(nil, []string{"okx"})
+	got := mapExchangeDetails(nil, []string{"okx"}, "1.10")
 
 	if len(got) != 1 {
 		t.Fatalf("len(mapExchangeDetails) = %d, want 1", len(got))

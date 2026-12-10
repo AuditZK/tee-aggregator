@@ -115,14 +115,22 @@ func aggregateMarketMetrics(metrics ...*repository.MarketMetrics) *pb.MarketMetr
 	return out
 }
 
-func mapExchangeDetails(details []signing.ExchangeInfo, exchanges []string) []*pb.ExchangeInfo {
+// mapExchangeDetails carries each venue's ownership as the report states it:
+// signed from payload 1.11, and before that the one its kind implies.
+func mapExchangeDetails(details []signing.ExchangeInfo, exchanges []string, payloadVersion string) []*pb.ExchangeInfo {
+	signed := signing.PayloadSignsOwnership(payloadVersion)
 	if len(details) > 0 {
 		out := make([]*pb.ExchangeInfo, 0, len(details))
 		for _, ex := range details {
+			claim := ""
+			if signed {
+				claim = ex.Ownership
+			}
 			out = append(out, &pb.ExchangeInfo{
-				Name:     ex.Name,
-				KycLevel: ex.KYCLevel,
-				IsPaper:  ex.IsPaper,
+				Name:      ex.Name,
+				KycLevel:  ex.KYCLevel,
+				IsPaper:   ex.IsPaper,
+				Ownership: signing.NormalizeOwnership(ex.Name, claim),
 			})
 		}
 		return out
@@ -136,9 +144,10 @@ func mapExchangeDetails(details []signing.ExchangeInfo, exchanges []string) []*p
 	out := make([]*pb.ExchangeInfo, 0, len(exchanges))
 	for _, ex := range exchanges {
 		out = append(out, &pb.ExchangeInfo{
-			Name:     ex,
-			KycLevel: "",
-			IsPaper:  false,
+			Name:      ex,
+			KycLevel:  "",
+			IsPaper:   false,
+			Ownership: signing.NormalizeOwnership(ex, ""),
 		})
 	}
 	return out

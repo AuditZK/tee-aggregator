@@ -2,6 +2,7 @@ package main
 
 import (
 	"testing"
+	"time"
 
 	"github.com/trackrecord/enclave/internal/attestation"
 	"github.com/trackrecord/enclave/internal/config"
@@ -147,5 +148,31 @@ func TestEnforceProductionAttestation_ProductionInAnyCase(t *testing.T) {
 		if enforceProductionAttestation(&config.Config{Env: env}, downgrade, zap.NewNop(), false) {
 			t.Errorf("ENV=%s bound a report without an attestation", env)
 		}
+	}
+}
+
+func TestNewOwnershipIssuer(t *testing.T) {
+	if _, err := newOwnershipIssuer("", false); err == nil {
+		t.Error("production started without a challenge domain")
+	}
+	if _, err := newOwnershipIssuer("", true); err != nil {
+		t.Errorf("development without a domain: %v", err)
+	}
+	if _, err := newOwnershipIssuer("https://app.example.com/", false); err == nil {
+		t.Error("a URL was accepted where a bare host is required")
+	}
+	a, err := newOwnershipIssuer("app.example.com", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := newOwnershipIssuer("app.example.com", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	ca, _ := a.Issue("user_test_0001", "conn-1", "0x00000000000000000000000000000000000000aa", now)
+	cb, _ := b.Issue("user_test_0001", "conn-1", "0x00000000000000000000000000000000000000aa", now)
+	if ca.Message == cb.Message {
+		t.Error("two boots drew the same challenge key")
 	}
 }

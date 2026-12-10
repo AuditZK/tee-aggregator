@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
@@ -26,6 +27,7 @@ import (
 	"github.com/trackrecord/enclave/internal/logredact"
 	"github.com/trackrecord/enclave/internal/logstream"
 	"github.com/trackrecord/enclave/internal/metrics"
+	"github.com/trackrecord/enclave/internal/ownership"
 	proxyPkg "github.com/trackrecord/enclave/internal/proxy"
 	"github.com/trackrecord/enclave/internal/rebuilderclient"
 	"github.com/trackrecord/enclave/internal/repository"
@@ -458,6 +460,20 @@ func main() {
 		)
 	}
 
+	// 11d. Wallet ownership proof. The challenge key lives in memory only: a
+	// restart voids the challenges still pending, which expire within minutes.
+	ownershipIssuer, err := newOwnershipIssuer(cfg.OwnershipProofDomain, cfg.IsDevelopment())
+	if err != nil {
+		logger.Fatal("wallet ownership proof cannot start",
+			zap.Error(err),
+			zap.String("hint", "set OWNERSHIP_PROOF_DOMAIN to the bare host of the web app where users sign, e.g. app.example.com"),
+		)
+	}
+	var ownershipSvc *service.OwnershipService
+	if connSvc != nil {
+		ownershipSvc = service.NewOwnershipService(connSvc, ownershipIssuer, logger)
+	}
+
 	// 12. Init report signer (ephemeral key per startup)
 	signer, err := signing.NewReportSignerGenerate()
 	if err != nil {
@@ -593,6 +609,9 @@ func main() {
 		portfolioSvc = service.NewPortfolioService(repository.NewPortfolioRepo(pool), connSvc)
 		grpcServices.PortfolioSvc = portfolioSvc
 	}
+	if ownershipSvc != nil {
+		grpcServices.OwnershipSvc = ownershipSvc
+	}
 
 	grpcServer := enclaveGrpc.NewServer(
 		logger,
@@ -629,6 +648,9 @@ func main() {
 	}
 	if portfolioSvc != nil {
 		handlerOptions.PortfolioSvc = portfolioSvc
+	}
+	if ownershipSvc != nil {
+		handlerOptions.OwnershipSvc = ownershipSvc
 	}
 	restServer.SetHandler(server.NewHandlerWithOptions(handlerOptions))
 
@@ -949,6 +971,26 @@ func refreshSignerAttestation(
 }
 
 // isHTTPSURL reports whether url uses the https scheme (case-insensitive).
+// newOwnershipIssuer builds the wallet ownership challenge issuer on a fresh
+// random key. Development without a domain signs for localhost.
+func newOwnershipIssuer(domain string, isDev bool) (*ownership.Issuer, error) {
+	if domain == "" {
+		if !isDev {
+			return nil, fmt.Errorf("OWNERSHIP_PROOF_DOMAIN is not set")
+		}
+		domain = "localhost"
+	}
+	key := make([]byte, ownership.MinKeyLen)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("draw challenge key: %w", err)
+	}
+	issuer, err := ownership.NewIssuer(key, domain, ownership.DefaultTTL)
+	if err != nil {
+		return nil, fmt.Errorf("OWNERSHIP_PROOF_DOMAIN: %w", err)
+	}
+	return issuer, nil
+}
+
 func isHTTPSURL(url string) bool {
 	return strings.HasPrefix(strings.ToLower(url), "https://")
 }

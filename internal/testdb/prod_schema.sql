@@ -37,7 +37,9 @@ CREATE TABLE public.exchange_connections (
     "rebuildFinalizedAt" timestamp with time zone,
     "rebuildRequestedAt" timestamp with time zone,
     "brokerAccounts" text,
-    "rebuildFrom" date
+    "rebuildFrom" date,
+    "ownershipProvedAt" timestamp with time zone,
+    "ownershipMethod" text
 );
 
 CREATE TABLE public.migrations (

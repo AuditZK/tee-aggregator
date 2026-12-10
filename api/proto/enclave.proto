@@ -30,6 +30,15 @@ service EnclaveService {
 
   // Verify a report signature
   rpc VerifyReportSignature(VerifySignatureRequest) returns (VerifySignatureResponse);
+
+  // List how each of the user's connections stands on ownership
+  rpc ListConnectionOwnership(ConnectionOwnershipRequest) returns (ConnectionOwnershipResponse);
+
+  // Issue the message a wallet signs to prove it controls a connection
+  rpc RequestOwnershipChallenge(OwnershipChallengeRequest) returns (OwnershipChallengeResponse);
+
+  // Submit the signed challenge
+  rpc SubmitOwnershipProof(OwnershipProofRequest) returns (OwnershipProofResponse);
 }
 
 // Request to process a synchronization job
@@ -331,6 +340,11 @@ message SignedReportResponse {
   string percent_signed_payload = 93;
   string percent_report_hash = 94;
   string percent_signature = 95;
+
+  // True when every venue is shown to belong to the report's holder: no
+  // wallet-address venue is left unproven. Signed at payload version >= 1.11;
+  // an older report holding a wallet venue reads false.
+  bool ownership_verified = 96;
 }
 
 // Exchange info with KYC and paper status
@@ -338,6 +352,7 @@ message ExchangeInfo {
   string name = 1;
   string kyc_level = 2; // "none", "basic", "intermediate", "advanced", or "" (unsupported)
   bool is_paper = 3;    // true = paper/testnet, false = live
+  string ownership = 4; // "credentialed", "proven" or "unproven" (wallet venue without a proof)
 }
 
 // Daily return data for charts
@@ -387,4 +402,63 @@ message VerifySignatureRequest {
 message VerifySignatureResponse {
   bool valid = 1;
   string error = 2;
+}
+
+// ============================================================================
+// Wallet ownership proof
+// ============================================================================
+//
+// A refused call answers success=false with a stable code: invalid_request,
+// connection_not_found, not_applicable, challenge_expired, challenge_mismatch,
+// bad_signature, signer_not_owner, venue_unreachable, connection_changed,
+// rate_limited, unavailable or internal_error.
+
+message ConnectionOwnershipRequest {
+  string user_uid = 1;
+}
+
+message ConnectionOwnership {
+  string exchange = 1;
+  string label = 2;
+  string ownership = 3;       // "credentialed", "proven" or "unproven"
+  string method = 4;          // "wallet_signature", "master_signature", "derived_owner_signature", "owner_signature", "credential" or ""
+  string proved_at = 5;       // RFC 3339, empty when no proof is stored
+  bool proof_supported = 6;   // a wallet signature can prove this connection
+}
+
+message ConnectionOwnershipResponse {
+  bool success = 1;
+  string error = 2;
+  string code = 3;
+  repeated ConnectionOwnership connections = 4;
+}
+
+message OwnershipChallengeRequest {
+  string user_uid = 1;
+  string exchange = 2;
+  string label = 3;
+  string address = 4;         // the wallet that will sign, 0x + 40 hex
+}
+
+message OwnershipChallengeResponse {
+  bool success = 1;
+  string error = 2;
+  string code = 3;
+  string message = 4;         // sign it as is with personal_sign (EIP-191)
+  string expires_at = 5;      // RFC 3339
+}
+
+message OwnershipProofRequest {
+  string user_uid = 1;
+  string exchange = 2;
+  string label = 3;
+  string message = 4;         // the challenge, byte for byte
+  string signature = 5;       // 65-byte r||s||v, hex
+}
+
+message OwnershipProofResponse {
+  bool success = 1;
+  string error = 2;
+  string code = 3;
+  ConnectionOwnership connection = 4;
 }

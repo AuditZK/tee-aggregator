@@ -62,6 +62,10 @@ type ExchangeConnection struct {
 	// RebuildFrom is the first day of the month a rebuild starts from. Only
 	// GetByUserExchangeLabel and ListUnfinalizedExternalRebuilds read it.
 	RebuildFrom *time.Time `json:"rebuild_from,omitempty"`
+	// OwnershipProvedAt and OwnershipMethod record the last accepted wallet
+	// ownership proof (migration 023). Only ListOwnershipByUser reads them.
+	OwnershipProvedAt *time.Time `json:"ownership_proved_at,omitempty"`
+	OwnershipMethod   string     `json:"ownership_method,omitempty"`
 }
 
 // ConnectionRepo handles exchange connection persistence.
@@ -69,18 +73,19 @@ type ExchangeConnection struct {
 type ConnectionRepo struct {
 	pool *pgxpool.Pool
 
-	capMu                     sync.Mutex
-	capabilitiesLoaded        bool
-	hasCredentialsHashCol     bool
-	hasSyncIntervalMinsCol    bool
-	hasExcludeFromReportCol   bool
-	hasKYCLevelCol            bool
-	hasIsPaperCol             bool
-	hasRebuildFinalizedAtCol  bool
-	hasRebuildRequestedAtCol  bool
-	hasRebuildFromCol         bool
-	hasBrokerAccountsCol      bool
-	isTSSchema                bool // true = TS Prisma camelCase columns
+	capMu                    sync.Mutex
+	capabilitiesLoaded       bool
+	hasCredentialsHashCol    bool
+	hasSyncIntervalMinsCol   bool
+	hasExcludeFromReportCol  bool
+	hasKYCLevelCol           bool
+	hasIsPaperCol            bool
+	hasRebuildFinalizedAtCol bool
+	hasRebuildRequestedAtCol bool
+	hasRebuildFromCol        bool
+	hasBrokerAccountsCol     bool
+	hasOwnershipCols         bool
+	isTSSchema               bool // true = TS Prisma camelCase columns
 }
 
 // NewConnectionRepo creates a new connection repository
@@ -910,7 +915,7 @@ func (r *ConnectionRepo) UpdateOAuthTokens(ctx context.Context, userUID, exchang
 	r.capMu.Unlock()
 
 	now := time.Now().UTC()
-	tag, err := r.pool.Exec(ctx, updateOAuthTokensQuery(isTS), encAccessToken, encRefreshToken, now, userUID, exchange, label)
+	tag, err := r.pool.Exec(ctx, updateOAuthTokensQuery(isTS, r.HasOwnershipCols(ctx)), encAccessToken, encRefreshToken, now, userUID, exchange, label)
 	if err != nil {
 		return err
 	}
@@ -925,17 +930,31 @@ func (r *ConnectionRepo) UpdateOAuthTokens(ctx context.Context, userUID, exchang
 // predicate MUST be TRIM-aligned with the reads (GetByUserExchangeLabel),
 // otherwise the read finds the row, the write matches nothing, and the
 // rotated single-use refresh token is lost (E-H3).
-func updateOAuthTokensQuery(isTS bool) string {
+//
+// New credentials clear the ownership proof: it vouched for the previous ones.
+func updateOAuthTokensQuery(isTS, clearOwnership bool) string {
 	if isTS {
 		return `UPDATE exchange_connections
-			SET "encryptedApiKey" = $1, "encryptedApiSecret" = $2, "updatedAt" = $3
+			SET "encryptedApiKey" = $1, "encryptedApiSecret" = $2, "updatedAt" = $3` + clearOwnershipSet(isTS, clearOwnership) + `
 			WHERE "userUid" = $4 AND exchange = $5 AND TRIM(label) = TRIM($6) AND "isActive" = true`
 	}
 	return `UPDATE exchange_connections
 			SET encrypted_api_key = $1, api_key_iv = '', api_key_auth_tag = '',
 			    encrypted_api_secret = $2, api_secret_iv = '', api_secret_auth_tag = '',
-			    updated_at = $3
+			    updated_at = $3` + clearOwnershipSet(isTS, clearOwnership) + `
 			WHERE user_uid = $4 AND exchange = $5 AND TRIM(label) = TRIM($6) AND is_active = true`
+}
+
+// clearOwnershipSet is the SET fragment that drops an ownership proof, empty
+// when the schema has no ownership columns.
+func clearOwnershipSet(isTS, hasColumns bool) string {
+	if !hasColumns {
+		return ""
+	}
+	if isTS {
+		return `, "ownershipProvedAt" = NULL, "ownershipMethod" = NULL`
+	}
+	return `, ownership_proved_at = NULL, ownership_method = NULL`
 }
 
 func (r *ConnectionRepo) getCapabilityFlags(ctx context.Context) (hasCredentialsHash bool, hasSyncIntervalMinutes bool, hasExcludeFromReport bool, hasKYCLevel bool, hasIsPaper bool) {
@@ -972,6 +991,7 @@ func (r *ConnectionRepo) getCapabilityFlags(ctx context.Context) (hasCredentials
 	rebuildRequestedCol := probe(r.colName("rebuild_requested_at"))
 	rebuildFromCol := probe(r.colName("rebuild_from"))
 	brokerAccountsCol := probe(r.colName("broker_accounts"))
+	ownershipCols := probe(r.colName("ownership_proved_at")) && probe(r.colName("ownership_method"))
 
 	r.hasCredentialsHashCol = credHashCol
 	r.hasSyncIntervalMinsCol = syncIntervalCol
@@ -982,6 +1002,7 @@ func (r *ConnectionRepo) getCapabilityFlags(ctx context.Context) (hasCredentials
 	r.hasRebuildRequestedAtCol = rebuildRequestedCol
 	r.hasRebuildFromCol = rebuildFromCol
 	r.hasBrokerAccountsCol = brokerAccountsCol
+	r.hasOwnershipCols = ownershipCols
 	r.capabilitiesLoaded = !probeFailed
 
 	return r.hasCredentialsHashCol, r.hasSyncIntervalMinsCol, r.hasExcludeFromReportCol, r.hasKYCLevelCol, r.hasIsPaperCol
@@ -1077,6 +1098,8 @@ var tsColumnMap = map[string]string{
 	"rebuild_requested_at":  "rebuildRequestedAt",
 	"rebuild_from":          "rebuildFrom",
 	"broker_accounts":       "brokerAccounts",
+	"ownership_proved_at":   "ownershipProvedAt",
+	"ownership_method":      "ownershipMethod",
 }
 
 // unfinalizedExternalRebuildsQuery builds the SELECT used by
