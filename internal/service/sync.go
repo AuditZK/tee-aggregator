@@ -18,6 +18,7 @@ import (
 	"github.com/trackrecord/enclave/internal/errsanitize"
 	"github.com/trackrecord/enclave/internal/rebuilderclient"
 	"github.com/trackrecord/enclave/internal/repository"
+	"github.com/trackrecord/enclave/internal/shape"
 	"go.uber.org/zap"
 	"golang.org/x/sync/singleflight"
 )
@@ -441,6 +442,10 @@ type SyncService struct {
 	// freeMarginPlans holds the free-margin rewrites a dry run computed,
 	// which apply writes (free_margin_rewrite.go). Zero value ready.
 	freeMarginPlans freeMarginPlanStore
+
+	// positionShapes holds the day's position reading per connection
+	// (shape.go). Zero value ready.
+	positionShapes shape.Daily
 
 	connSvc      *ConnectionService
 	snapshotRepo *repository.SnapshotRepo
