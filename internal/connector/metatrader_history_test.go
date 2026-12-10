@@ -21,6 +21,7 @@ var mtTestClock = mtClock{model: mtClockUS, standard: 2 * 3600}
 
 type fakeMTAccount struct {
 	balance, credit float64
+	currency        string
 	offset          *int
 	positions       []map[string]any
 	deals           []mtDeal
@@ -58,7 +59,11 @@ func (a *fakeMTAccount) serve(t *testing.T) *MetaTrader {
 		case r.URL.Path == "/api/v1/connect":
 			data = map[string]any{"session_id": "s1"}
 		case strings.HasSuffix(r.URL.Path, "/account-info"):
-			info := map[string]any{"balance": a.balance, "credit": a.credit, "currency": "USD"}
+			currency := a.currency
+			if currency == "" {
+				currency = "USD"
+			}
+			info := map[string]any{"balance": a.balance, "credit": a.credit, "currency": currency}
 			if a.offset != nil {
 				info["server_offset_seconds"] = *a.offset
 			}

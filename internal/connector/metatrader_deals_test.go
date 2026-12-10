@@ -24,6 +24,8 @@ func fakeMTDealsBridge(t *testing.T, deals []map[string]any) (*httptest.Server, 
 		switch {
 		case r.URL.Path == "/api/v1/connect":
 			data = map[string]any{"session_id": "s1"}
+		case strings.HasSuffix(r.URL.Path, "/account-info"):
+			data = map[string]any{"currency": "USD"}
 		case strings.HasSuffix(r.URL.Path, "/history-deals"):
 			from, _ := strconv.ParseInt(r.URL.Query().Get("from"), 10, 64)
 			to, _ := strconv.ParseInt(r.URL.Query().Get("to"), 10, 64)
