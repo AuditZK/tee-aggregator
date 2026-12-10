@@ -12,6 +12,10 @@ import (
 // ask for the exact server name.
 var ErrUnknownServer = errors.New(errsanitize.MsgUnknownServer)
 
+// ErrCentAccount marks a connect refused because the MT account is kept in
+// cents. Its text is what the frontend matches on.
+var ErrCentAccount = errors.New(errsanitize.MsgCentAccount)
+
 // ConnectFailure is why a credential test failed at connection time.
 //
 // G-H4: the connection service used to wrap EVERY non-transient failure as

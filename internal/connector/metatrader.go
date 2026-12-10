@@ -139,9 +139,23 @@ func (m *MetaTrader) Exchange() string {
 	return m.protocol
 }
 
+// TestConnection opens a session and refuses a cent account. An account-info
+// read that fails leaves the connect to the session alone, as before.
 func (m *MetaTrader) TestConnection(ctx context.Context) error {
-	_, err := m.ensureSession(ctx)
-	return err
+	if _, err := m.ensureSession(ctx); err != nil {
+		return err
+	}
+	if info, err := m.fetchAccountInfo(ctx); err == nil && mtIsCentCurrency(info.Currency) {
+		return ErrCentAccount
+	}
+	return nil
+}
+
+// mtIsCentCurrency reports an account kept in cents (USC, EUC, "USD cent"):
+// read as its base currency, every amount is a hundred times too large.
+func mtIsCentCurrency(currency string) bool {
+	c := strings.ToUpper(strings.TrimSpace(currency))
+	return c == "USC" || c == "EUC" || strings.Contains(c, "CENT")
 }
 
 // DetectIsPaper reports a demo account. The name the holder typed is checked
