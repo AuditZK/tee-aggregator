@@ -126,3 +126,21 @@ func TestReportCurrencyDefaultsToUSD(t *testing.T) {
 		t.Fatal("currency normalization drifted")
 	}
 }
+
+// Two rows of one date are measured on two days. The rates are loaded from
+// the earliest of them, whichever row comes first.
+func TestReportRateWindowStartsAtTheEarliestMeasuredDay(t *testing.T) {
+	rows := []*repository.Snapshot{
+		usdRow("ibkr", "2026-09-02", 1200, 0),
+		usdRow("bybit", "2026-09-02", 1100, 110),
+		usdRow("bybit", "2026-09-05", 1100, 0),
+	}
+	from, to := reportRateWindow(rows, time.Time{}, time.Time{})
+	if !from.Equal(ymd("2026-09-01")) || !to.Equal(ymd("2026-09-05")) {
+		t.Fatalf("window = %s..%s, want 2026-09-01..2026-09-05", dayKey(from), dayKey(to))
+	}
+	from, to = reportRateWindow(rows, ymd("2026-08-20"), ymd("2026-09-10"))
+	if !from.Equal(ymd("2026-08-20")) || !to.Equal(ymd("2026-09-10")) {
+		t.Fatalf("window = %s..%s, want the requested 2026-08-20..2026-09-10", dayKey(from), dayKey(to))
+	}
+}
