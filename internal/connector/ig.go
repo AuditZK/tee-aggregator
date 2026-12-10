@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1021,8 +1022,8 @@ func (i *IG) fetchTransactions(ctx context.Context, from, to time.Time) ([]IGRaw
 
 	for page := 1; page <= igMaxTransactionPages; page++ {
 		q := url.Values{}
-		// An hour early: every reader that needs the start exact cuts the
-		// lines again on their own UTC date.
+		// An hour early, in case IG places the bound an hour late around a
+		// clock change; the lines before from are cut below.
 		q.Set("from", igLedgerBound(from.Add(-time.Hour)))
 		q.Set("to", igLedgerBound(to))
 		q.Set("pageSize", strconv.Itoa(igTransactionPageSize))
@@ -1075,7 +1076,10 @@ func (i *IG) fetchTransactions(ctx context.Context, from, to time.Time) ([]IGRaw
 			igMaxTransactionPages, igTransactionPageSize,
 			from.UTC().Format(time.DateOnly), to.UTC().Format(time.DateOnly))
 	}
-	return out, nil
+	return slices.DeleteFunc(out, func(t IGRawTransaction) bool {
+		at, err := parseIGTime(t.DateUTC)
+		return err == nil && at.Before(from)
+	}), nil
 }
 
 // igTradeFrom converts one ledger line to a Trade, reporting false when the

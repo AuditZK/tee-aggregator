@@ -102,3 +102,29 @@ func TestIGWinterReadKeepsItsWindow(t *testing.T) {
 		t.Fatalf("got %d trades, want the one closed at 23:30", len(trades))
 	}
 }
+
+// The hour read ahead of the window is not handed to any reader: a deal closed
+// in it would otherwise price the point value of the window's own deals.
+func TestIGPaddedHourStaysOutOfTheRead(t *testing.T) {
+	day := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	ig := igLondonLedger(t, []IGRawTransaction{
+		igDealTx("Synthetic Index", "+1", "100", "150", "E50", day.Add(2*time.Hour), day.Add(3*time.Hour)),
+		igDealTx("Synthetic Index", "+1", "100", "120", "E40", day.Add(-2*time.Hour), day.Add(-30*time.Minute)),
+	})
+
+	raw, err := ig.RawTransactions(context.Background(), day, day.Add(24*time.Hour))
+	if err != nil {
+		t.Fatalf("RawTransactions: %v", err)
+	}
+	if len(raw) != 1 {
+		t.Fatalf("got %d lines, want the one inside the window", len(raw))
+	}
+
+	trades, err := ig.GetTrades(context.Background(), day, day.Add(24*time.Hour))
+	if err != nil {
+		t.Fatalf("GetTrades: %v", err)
+	}
+	if len(trades) != 1 || !near(trades[0].Multiplier, 1) {
+		t.Fatalf("got %d trades; want one priced by its own deal only", len(trades))
+	}
+}
