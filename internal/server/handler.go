@@ -108,6 +108,7 @@ type Handler struct {
 	snapshotRepo *repository.SnapshotRepo
 	userRepo     *repository.UserRepo
 	portfolioSvc portfolioService
+	ownershipSvc ownershipService
 
 	// New services for attestation, TLS, and E2E encryption
 	tlsKeygen *tlspkg.KeyGenerator
@@ -124,6 +125,7 @@ type HandlerOptions struct {
 	SnapshotRepo *repository.SnapshotRepo
 	UserRepo     *repository.UserRepo
 	PortfolioSvc portfolioService
+	OwnershipSvc ownershipService
 	TLSKeygen    *tlspkg.KeyGenerator
 	AttestSvc    *attestation.Service
 	ECIESSvc     *encryption.ECIESService
@@ -145,6 +147,7 @@ func NewHandlerWithOptions(opts HandlerOptions) *Handler {
 		snapshotRepo: opts.SnapshotRepo,
 		userRepo:     opts.UserRepo,
 		portfolioSvc: opts.PortfolioSvc,
+		ownershipSvc: opts.OwnershipSvc,
 		tlsKeygen:    opts.TLSKeygen,
 		attestSvc:    opts.AttestSvc,
 		eciesSvc:     opts.ECIESSvc,

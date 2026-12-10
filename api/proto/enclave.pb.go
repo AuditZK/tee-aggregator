@@ -1601,8 +1601,12 @@ type SignedReportResponse struct {
 	PercentSignedPayload string `protobuf:"bytes,93,opt,name=percent_signed_payload,json=percentSignedPayload,proto3" json:"percent_signed_payload,omitempty"`
 	PercentReportHash    string `protobuf:"bytes,94,opt,name=percent_report_hash,json=percentReportHash,proto3" json:"percent_report_hash,omitempty"`
 	PercentSignature     string `protobuf:"bytes,95,opt,name=percent_signature,json=percentSignature,proto3" json:"percent_signature,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// True when every venue is shown to belong to the report's holder: no
+	// wallet-address venue is left unproven. Signed at payload version >= 1.11;
+	// an older report holding a wallet venue reads false.
+	OwnershipVerified bool `protobuf:"varint,96,opt,name=ownership_verified,json=ownershipVerified,proto3" json:"ownership_verified,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *SignedReportResponse) Reset() {
@@ -1978,12 +1982,20 @@ func (x *SignedReportResponse) GetPercentSignature() string {
 	return ""
 }
 
+func (x *SignedReportResponse) GetOwnershipVerified() bool {
+	if x != nil {
+		return x.OwnershipVerified
+	}
+	return false
+}
+
 // Exchange info with KYC and paper status
 type ExchangeInfo struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	KycLevel      string                 `protobuf:"bytes,2,opt,name=kyc_level,json=kycLevel,proto3" json:"kyc_level,omitempty"` // "none", "basic", "intermediate", "advanced", or "" (unsupported)
 	IsPaper       bool                   `protobuf:"varint,3,opt,name=is_paper,json=isPaper,proto3" json:"is_paper,omitempty"`   // true = paper/testnet, false = live
+	Ownership     string                 `protobuf:"bytes,4,opt,name=ownership,proto3" json:"ownership,omitempty"`               // "credentialed", "proven" or "unproven" (wallet venue without a proof)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2037,6 +2049,13 @@ func (x *ExchangeInfo) GetIsPaper() bool {
 		return x.IsPaper
 	}
 	return false
+}
+
+func (x *ExchangeInfo) GetOwnership() string {
+	if x != nil {
+		return x.Ownership
+	}
+	return ""
 }
 
 // Daily return data for charts
@@ -2442,6 +2461,490 @@ func (x *VerifySignatureResponse) GetError() string {
 	return ""
 }
 
+type ConnectionOwnershipRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	UserUid       string                 `protobuf:"bytes,1,opt,name=user_uid,json=userUid,proto3" json:"user_uid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConnectionOwnershipRequest) Reset() {
+	*x = ConnectionOwnershipRequest{}
+	mi := &file_api_proto_enclave_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConnectionOwnershipRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConnectionOwnershipRequest) ProtoMessage() {}
+
+func (x *ConnectionOwnershipRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_enclave_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConnectionOwnershipRequest.ProtoReflect.Descriptor instead.
+func (*ConnectionOwnershipRequest) Descriptor() ([]byte, []int) {
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *ConnectionOwnershipRequest) GetUserUid() string {
+	if x != nil {
+		return x.UserUid
+	}
+	return ""
+}
+
+type ConnectionOwnership struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Exchange       string                 `protobuf:"bytes,1,opt,name=exchange,proto3" json:"exchange,omitempty"`
+	Label          string                 `protobuf:"bytes,2,opt,name=label,proto3" json:"label,omitempty"`
+	Ownership      string                 `protobuf:"bytes,3,opt,name=ownership,proto3" json:"ownership,omitempty"`                                  // "credentialed", "proven" or "unproven"
+	Method         string                 `protobuf:"bytes,4,opt,name=method,proto3" json:"method,omitempty"`                                        // "wallet_signature", "master_signature", "derived_owner_signature", "owner_signature", "credential" or ""
+	ProvedAt       string                 `protobuf:"bytes,5,opt,name=proved_at,json=provedAt,proto3" json:"proved_at,omitempty"`                    // RFC 3339, empty when no proof is stored
+	ProofSupported bool                   `protobuf:"varint,6,opt,name=proof_supported,json=proofSupported,proto3" json:"proof_supported,omitempty"` // a wallet signature can prove this connection
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ConnectionOwnership) Reset() {
+	*x = ConnectionOwnership{}
+	mi := &file_api_proto_enclave_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConnectionOwnership) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConnectionOwnership) ProtoMessage() {}
+
+func (x *ConnectionOwnership) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_enclave_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConnectionOwnership.ProtoReflect.Descriptor instead.
+func (*ConnectionOwnership) Descriptor() ([]byte, []int) {
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *ConnectionOwnership) GetExchange() string {
+	if x != nil {
+		return x.Exchange
+	}
+	return ""
+}
+
+func (x *ConnectionOwnership) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *ConnectionOwnership) GetOwnership() string {
+	if x != nil {
+		return x.Ownership
+	}
+	return ""
+}
+
+func (x *ConnectionOwnership) GetMethod() string {
+	if x != nil {
+		return x.Method
+	}
+	return ""
+}
+
+func (x *ConnectionOwnership) GetProvedAt() string {
+	if x != nil {
+		return x.ProvedAt
+	}
+	return ""
+}
+
+func (x *ConnectionOwnership) GetProofSupported() bool {
+	if x != nil {
+		return x.ProofSupported
+	}
+	return false
+}
+
+type ConnectionOwnershipResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Error         string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	Code          string                 `protobuf:"bytes,3,opt,name=code,proto3" json:"code,omitempty"`
+	Connections   []*ConnectionOwnership `protobuf:"bytes,4,rep,name=connections,proto3" json:"connections,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConnectionOwnershipResponse) Reset() {
+	*x = ConnectionOwnershipResponse{}
+	mi := &file_api_proto_enclave_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConnectionOwnershipResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConnectionOwnershipResponse) ProtoMessage() {}
+
+func (x *ConnectionOwnershipResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_enclave_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConnectionOwnershipResponse.ProtoReflect.Descriptor instead.
+func (*ConnectionOwnershipResponse) Descriptor() ([]byte, []int) {
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *ConnectionOwnershipResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *ConnectionOwnershipResponse) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *ConnectionOwnershipResponse) GetCode() string {
+	if x != nil {
+		return x.Code
+	}
+	return ""
+}
+
+func (x *ConnectionOwnershipResponse) GetConnections() []*ConnectionOwnership {
+	if x != nil {
+		return x.Connections
+	}
+	return nil
+}
+
+type OwnershipChallengeRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	UserUid       string                 `protobuf:"bytes,1,opt,name=user_uid,json=userUid,proto3" json:"user_uid,omitempty"`
+	Exchange      string                 `protobuf:"bytes,2,opt,name=exchange,proto3" json:"exchange,omitempty"`
+	Label         string                 `protobuf:"bytes,3,opt,name=label,proto3" json:"label,omitempty"`
+	Address       string                 `protobuf:"bytes,4,opt,name=address,proto3" json:"address,omitempty"` // the wallet that will sign, 0x + 40 hex
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OwnershipChallengeRequest) Reset() {
+	*x = OwnershipChallengeRequest{}
+	mi := &file_api_proto_enclave_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OwnershipChallengeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OwnershipChallengeRequest) ProtoMessage() {}
+
+func (x *OwnershipChallengeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_enclave_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OwnershipChallengeRequest.ProtoReflect.Descriptor instead.
+func (*OwnershipChallengeRequest) Descriptor() ([]byte, []int) {
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *OwnershipChallengeRequest) GetUserUid() string {
+	if x != nil {
+		return x.UserUid
+	}
+	return ""
+}
+
+func (x *OwnershipChallengeRequest) GetExchange() string {
+	if x != nil {
+		return x.Exchange
+	}
+	return ""
+}
+
+func (x *OwnershipChallengeRequest) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *OwnershipChallengeRequest) GetAddress() string {
+	if x != nil {
+		return x.Address
+	}
+	return ""
+}
+
+type OwnershipChallengeResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Error         string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	Code          string                 `protobuf:"bytes,3,opt,name=code,proto3" json:"code,omitempty"`
+	Message       string                 `protobuf:"bytes,4,opt,name=message,proto3" json:"message,omitempty"`                      // sign it as is with personal_sign (EIP-191)
+	ExpiresAt     string                 `protobuf:"bytes,5,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"` // RFC 3339
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OwnershipChallengeResponse) Reset() {
+	*x = OwnershipChallengeResponse{}
+	mi := &file_api_proto_enclave_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OwnershipChallengeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OwnershipChallengeResponse) ProtoMessage() {}
+
+func (x *OwnershipChallengeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_enclave_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OwnershipChallengeResponse.ProtoReflect.Descriptor instead.
+func (*OwnershipChallengeResponse) Descriptor() ([]byte, []int) {
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *OwnershipChallengeResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *OwnershipChallengeResponse) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *OwnershipChallengeResponse) GetCode() string {
+	if x != nil {
+		return x.Code
+	}
+	return ""
+}
+
+func (x *OwnershipChallengeResponse) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
+func (x *OwnershipChallengeResponse) GetExpiresAt() string {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return ""
+}
+
+type OwnershipProofRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	UserUid       string                 `protobuf:"bytes,1,opt,name=user_uid,json=userUid,proto3" json:"user_uid,omitempty"`
+	Exchange      string                 `protobuf:"bytes,2,opt,name=exchange,proto3" json:"exchange,omitempty"`
+	Label         string                 `protobuf:"bytes,3,opt,name=label,proto3" json:"label,omitempty"`
+	Message       string                 `protobuf:"bytes,4,opt,name=message,proto3" json:"message,omitempty"`     // the challenge, byte for byte
+	Signature     string                 `protobuf:"bytes,5,opt,name=signature,proto3" json:"signature,omitempty"` // 65-byte r||s||v, hex
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OwnershipProofRequest) Reset() {
+	*x = OwnershipProofRequest{}
+	mi := &file_api_proto_enclave_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OwnershipProofRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OwnershipProofRequest) ProtoMessage() {}
+
+func (x *OwnershipProofRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_enclave_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OwnershipProofRequest.ProtoReflect.Descriptor instead.
+func (*OwnershipProofRequest) Descriptor() ([]byte, []int) {
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *OwnershipProofRequest) GetUserUid() string {
+	if x != nil {
+		return x.UserUid
+	}
+	return ""
+}
+
+func (x *OwnershipProofRequest) GetExchange() string {
+	if x != nil {
+		return x.Exchange
+	}
+	return ""
+}
+
+func (x *OwnershipProofRequest) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *OwnershipProofRequest) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
+func (x *OwnershipProofRequest) GetSignature() string {
+	if x != nil {
+		return x.Signature
+	}
+	return ""
+}
+
+type OwnershipProofResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Error         string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	Code          string                 `protobuf:"bytes,3,opt,name=code,proto3" json:"code,omitempty"`
+	Connection    *ConnectionOwnership   `protobuf:"bytes,4,opt,name=connection,proto3" json:"connection,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OwnershipProofResponse) Reset() {
+	*x = OwnershipProofResponse{}
+	mi := &file_api_proto_enclave_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OwnershipProofResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OwnershipProofResponse) ProtoMessage() {}
+
+func (x *OwnershipProofResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_enclave_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OwnershipProofResponse.ProtoReflect.Descriptor instead.
+func (*OwnershipProofResponse) Descriptor() ([]byte, []int) {
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *OwnershipProofResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *OwnershipProofResponse) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *OwnershipProofResponse) GetCode() string {
+	if x != nil {
+		return x.Code
+	}
+	return ""
+}
+
+func (x *OwnershipProofResponse) GetConnection() *ConnectionOwnership {
+	if x != nil {
+		return x.Connection
+	}
+	return nil
+}
+
 type SyncJobResponse_Snapshot struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Balance       float64                `protobuf:"fixed64,1,opt,name=balance,proto3" json:"balance,omitempty"`
@@ -2453,7 +2956,7 @@ type SyncJobResponse_Snapshot struct {
 
 func (x *SyncJobResponse_Snapshot) Reset() {
 	*x = SyncJobResponse_Snapshot{}
-	mi := &file_api_proto_enclave_proto_msgTypes[23]
+	mi := &file_api_proto_enclave_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2465,7 +2968,7 @@ func (x *SyncJobResponse_Snapshot) String() string {
 func (*SyncJobResponse_Snapshot) ProtoMessage() {}
 
 func (x *SyncJobResponse_Snapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[23]
+	mi := &file_api_proto_enclave_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2650,7 +3153,7 @@ const file_api_proto_enclave_proto_rawDesc = "" +
 	"\rbase_currency\x18\b \x01(\tR\fbaseCurrency\x12$\n" +
 	"\x0erisk_free_rate\x18\t \x01(\x01R\friskFreeRate\x12!\n" +
 	"\fportfolio_id\x18\n" +
-	" \x01(\tR\vportfolioId\"\xd9\x0e\n" +
+	" \x01(\tR\vportfolioId\"\x88\x0f\n" +
 	"\x14SignedReportResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12\x1b\n" +
@@ -2708,11 +3211,13 @@ const file_api_proto_enclave_proto_rawDesc = "" +
 	"\x0esigned_payload\x18\\ \x01(\tR\rsignedPayload\x124\n" +
 	"\x16percent_signed_payload\x18] \x01(\tR\x14percentSignedPayload\x12.\n" +
 	"\x13percent_report_hash\x18^ \x01(\tR\x11percentReportHash\x12+\n" +
-	"\x11percent_signature\x18_ \x01(\tR\x10percentSignature\"Z\n" +
+	"\x11percent_signature\x18_ \x01(\tR\x10percentSignature\x12-\n" +
+	"\x12ownership_verified\x18` \x01(\bR\x11ownershipVerified\"x\n" +
 	"\fExchangeInfo\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1b\n" +
 	"\tkyc_level\x18\x02 \x01(\tR\bkycLevel\x12\x19\n" +
-	"\bis_paper\x18\x03 \x01(\bR\aisPaper\"\xf7\x03\n" +
+	"\bis_paper\x18\x03 \x01(\bR\aisPaper\x12\x1c\n" +
+	"\townership\x18\x04 \x01(\tR\townership\"\xf7\x03\n" +
 	"\x0fDailyReturnData\x12\x12\n" +
 	"\x04date\x18\x01 \x01(\tR\x04date\x12\x1d\n" +
 	"\n" +
@@ -2757,7 +3262,46 @@ const file_api_proto_enclave_proto_rawDesc = "" +
 	"public_key\x18\x03 \x01(\tR\tpublicKey\"E\n" +
 	"\x17VerifySignatureResponse\x12\x14\n" +
 	"\x05valid\x18\x01 \x01(\bR\x05valid\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error2\xd2\x05\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\"7\n" +
+	"\x1aConnectionOwnershipRequest\x12\x19\n" +
+	"\buser_uid\x18\x01 \x01(\tR\auserUid\"\xc3\x01\n" +
+	"\x13ConnectionOwnership\x12\x1a\n" +
+	"\bexchange\x18\x01 \x01(\tR\bexchange\x12\x14\n" +
+	"\x05label\x18\x02 \x01(\tR\x05label\x12\x1c\n" +
+	"\townership\x18\x03 \x01(\tR\townership\x12\x16\n" +
+	"\x06method\x18\x04 \x01(\tR\x06method\x12\x1b\n" +
+	"\tproved_at\x18\x05 \x01(\tR\bprovedAt\x12'\n" +
+	"\x0fproof_supported\x18\x06 \x01(\bR\x0eproofSupported\"\xa1\x01\n" +
+	"\x1bConnectionOwnershipResponse\x12\x18\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\x12\x12\n" +
+	"\x04code\x18\x03 \x01(\tR\x04code\x12>\n" +
+	"\vconnections\x18\x04 \x03(\v2\x1c.enclave.ConnectionOwnershipR\vconnections\"\x82\x01\n" +
+	"\x19OwnershipChallengeRequest\x12\x19\n" +
+	"\buser_uid\x18\x01 \x01(\tR\auserUid\x12\x1a\n" +
+	"\bexchange\x18\x02 \x01(\tR\bexchange\x12\x14\n" +
+	"\x05label\x18\x03 \x01(\tR\x05label\x12\x18\n" +
+	"\aaddress\x18\x04 \x01(\tR\aaddress\"\x99\x01\n" +
+	"\x1aOwnershipChallengeResponse\x12\x18\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\x12\x12\n" +
+	"\x04code\x18\x03 \x01(\tR\x04code\x12\x18\n" +
+	"\amessage\x18\x04 \x01(\tR\amessage\x12\x1d\n" +
+	"\n" +
+	"expires_at\x18\x05 \x01(\tR\texpiresAt\"\x9c\x01\n" +
+	"\x15OwnershipProofRequest\x12\x19\n" +
+	"\buser_uid\x18\x01 \x01(\tR\auserUid\x12\x1a\n" +
+	"\bexchange\x18\x02 \x01(\tR\bexchange\x12\x14\n" +
+	"\x05label\x18\x03 \x01(\tR\x05label\x12\x18\n" +
+	"\amessage\x18\x04 \x01(\tR\amessage\x12\x1c\n" +
+	"\tsignature\x18\x05 \x01(\tR\tsignature\"\x9a\x01\n" +
+	"\x16OwnershipProofResponse\x12\x18\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\x12\x12\n" +
+	"\x04code\x18\x03 \x01(\tR\x04code\x12<\n" +
+	"\n" +
+	"connection\x18\x04 \x01(\v2\x1c.enclave.ConnectionOwnershipR\n" +
+	"connection2\xf7\a\n" +
 	"\x0eEnclaveService\x12C\n" +
 	"\x0eProcessSyncJob\x12\x17.enclave.SyncJobRequest\x1a\x18.enclave.SyncJobResponse\x12]\n" +
 	"\x14GetAggregatedMetrics\x12!.enclave.AggregatedMetricsRequest\x1a\".enclave.AggregatedMetricsResponse\x12`\n" +
@@ -2766,7 +3310,10 @@ const file_api_proto_enclave_proto_rawDesc = "" +
 	"\x15GetPerformanceMetrics\x12\".enclave.PerformanceMetricsRequest\x1a#.enclave.PerformanceMetricsResponse\x12H\n" +
 	"\vHealthCheck\x12\x1b.enclave.HealthCheckRequest\x1a\x1c.enclave.HealthCheckResponse\x12M\n" +
 	"\x14GenerateSignedReport\x12\x16.enclave.ReportRequest\x1a\x1d.enclave.SignedReportResponse\x12Z\n" +
-	"\x15VerifyReportSignature\x12\x1f.enclave.VerifySignatureRequest\x1a .enclave.VerifySignatureResponseB*Z(github.com/trackrecord/enclave/api/protob\x06proto3"
+	"\x15VerifyReportSignature\x12\x1f.enclave.VerifySignatureRequest\x1a .enclave.VerifySignatureResponse\x12d\n" +
+	"\x17ListConnectionOwnership\x12#.enclave.ConnectionOwnershipRequest\x1a$.enclave.ConnectionOwnershipResponse\x12d\n" +
+	"\x19RequestOwnershipChallenge\x12\".enclave.OwnershipChallengeRequest\x1a#.enclave.OwnershipChallengeResponse\x12W\n" +
+	"\x14SubmitOwnershipProof\x12\x1e.enclave.OwnershipProofRequest\x1a\x1f.enclave.OwnershipProofResponseB*Z(github.com/trackrecord/enclave/api/protob\x06proto3"
 
 var (
 	file_api_proto_enclave_proto_rawDescOnce sync.Once
@@ -2781,7 +3328,7 @@ func file_api_proto_enclave_proto_rawDescGZIP() []byte {
 }
 
 var file_api_proto_enclave_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_api_proto_enclave_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
+var file_api_proto_enclave_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
 var file_api_proto_enclave_proto_goTypes = []any{
 	(SyncJobRequest_SyncType)(0),         // 0: enclave.SyncJobRequest.SyncType
 	(HealthCheckResponse_Status)(0),      // 1: enclave.HealthCheckResponse.Status
@@ -2808,11 +3355,18 @@ var file_api_proto_enclave_proto_goTypes = []any{
 	(*DrawdownPeriodData)(nil),           // 22: enclave.DrawdownPeriodData
 	(*VerifySignatureRequest)(nil),       // 23: enclave.VerifySignatureRequest
 	(*VerifySignatureResponse)(nil),      // 24: enclave.VerifySignatureResponse
-	(*SyncJobResponse_Snapshot)(nil),     // 25: enclave.SyncJobResponse.Snapshot
+	(*ConnectionOwnershipRequest)(nil),   // 25: enclave.ConnectionOwnershipRequest
+	(*ConnectionOwnership)(nil),          // 26: enclave.ConnectionOwnership
+	(*ConnectionOwnershipResponse)(nil),  // 27: enclave.ConnectionOwnershipResponse
+	(*OwnershipChallengeRequest)(nil),    // 28: enclave.OwnershipChallengeRequest
+	(*OwnershipChallengeResponse)(nil),   // 29: enclave.OwnershipChallengeResponse
+	(*OwnershipProofRequest)(nil),        // 30: enclave.OwnershipProofRequest
+	(*OwnershipProofResponse)(nil),       // 31: enclave.OwnershipProofResponse
+	(*SyncJobResponse_Snapshot)(nil),     // 32: enclave.SyncJobResponse.Snapshot
 }
 var file_api_proto_enclave_proto_depIdxs = []int32{
 	0,  // 0: enclave.SyncJobRequest.type:type_name -> enclave.SyncJobRequest.SyncType
-	25, // 1: enclave.SyncJobResponse.latest_snapshot:type_name -> enclave.SyncJobResponse.Snapshot
+	32, // 1: enclave.SyncJobResponse.latest_snapshot:type_name -> enclave.SyncJobResponse.Snapshot
 	8,  // 2: enclave.SnapshotTimeSeriesResponse.snapshots:type_name -> enclave.DailySnapshot
 	9,  // 3: enclave.DailySnapshot.breakdown:type_name -> enclave.MarketBreakdown
 	10, // 4: enclave.MarketBreakdown.global:type_name -> enclave.MarketMetrics
@@ -2829,27 +3383,35 @@ var file_api_proto_enclave_proto_depIdxs = []int32{
 	20, // 15: enclave.SignedReportResponse.daily_returns:type_name -> enclave.DailyReturnData
 	21, // 16: enclave.SignedReportResponse.monthly_returns:type_name -> enclave.MonthlyReturnData
 	19, // 17: enclave.SignedReportResponse.exchange_details:type_name -> enclave.ExchangeInfo
-	2,  // 18: enclave.EnclaveService.ProcessSyncJob:input_type -> enclave.SyncJobRequest
-	4,  // 19: enclave.EnclaveService.GetAggregatedMetrics:input_type -> enclave.AggregatedMetricsRequest
-	6,  // 20: enclave.EnclaveService.GetSnapshotTimeSeries:input_type -> enclave.SnapshotTimeSeriesRequest
-	11, // 21: enclave.EnclaveService.CreateUserConnection:input_type -> enclave.CreateUserConnectionRequest
-	15, // 22: enclave.EnclaveService.GetPerformanceMetrics:input_type -> enclave.PerformanceMetricsRequest
-	13, // 23: enclave.EnclaveService.HealthCheck:input_type -> enclave.HealthCheckRequest
-	17, // 24: enclave.EnclaveService.GenerateSignedReport:input_type -> enclave.ReportRequest
-	23, // 25: enclave.EnclaveService.VerifyReportSignature:input_type -> enclave.VerifySignatureRequest
-	3,  // 26: enclave.EnclaveService.ProcessSyncJob:output_type -> enclave.SyncJobResponse
-	5,  // 27: enclave.EnclaveService.GetAggregatedMetrics:output_type -> enclave.AggregatedMetricsResponse
-	7,  // 28: enclave.EnclaveService.GetSnapshotTimeSeries:output_type -> enclave.SnapshotTimeSeriesResponse
-	12, // 29: enclave.EnclaveService.CreateUserConnection:output_type -> enclave.CreateUserConnectionResponse
-	16, // 30: enclave.EnclaveService.GetPerformanceMetrics:output_type -> enclave.PerformanceMetricsResponse
-	14, // 31: enclave.EnclaveService.HealthCheck:output_type -> enclave.HealthCheckResponse
-	18, // 32: enclave.EnclaveService.GenerateSignedReport:output_type -> enclave.SignedReportResponse
-	24, // 33: enclave.EnclaveService.VerifyReportSignature:output_type -> enclave.VerifySignatureResponse
-	26, // [26:34] is the sub-list for method output_type
-	18, // [18:26] is the sub-list for method input_type
-	18, // [18:18] is the sub-list for extension type_name
-	18, // [18:18] is the sub-list for extension extendee
-	0,  // [0:18] is the sub-list for field type_name
+	26, // 18: enclave.ConnectionOwnershipResponse.connections:type_name -> enclave.ConnectionOwnership
+	26, // 19: enclave.OwnershipProofResponse.connection:type_name -> enclave.ConnectionOwnership
+	2,  // 20: enclave.EnclaveService.ProcessSyncJob:input_type -> enclave.SyncJobRequest
+	4,  // 21: enclave.EnclaveService.GetAggregatedMetrics:input_type -> enclave.AggregatedMetricsRequest
+	6,  // 22: enclave.EnclaveService.GetSnapshotTimeSeries:input_type -> enclave.SnapshotTimeSeriesRequest
+	11, // 23: enclave.EnclaveService.CreateUserConnection:input_type -> enclave.CreateUserConnectionRequest
+	15, // 24: enclave.EnclaveService.GetPerformanceMetrics:input_type -> enclave.PerformanceMetricsRequest
+	13, // 25: enclave.EnclaveService.HealthCheck:input_type -> enclave.HealthCheckRequest
+	17, // 26: enclave.EnclaveService.GenerateSignedReport:input_type -> enclave.ReportRequest
+	23, // 27: enclave.EnclaveService.VerifyReportSignature:input_type -> enclave.VerifySignatureRequest
+	25, // 28: enclave.EnclaveService.ListConnectionOwnership:input_type -> enclave.ConnectionOwnershipRequest
+	28, // 29: enclave.EnclaveService.RequestOwnershipChallenge:input_type -> enclave.OwnershipChallengeRequest
+	30, // 30: enclave.EnclaveService.SubmitOwnershipProof:input_type -> enclave.OwnershipProofRequest
+	3,  // 31: enclave.EnclaveService.ProcessSyncJob:output_type -> enclave.SyncJobResponse
+	5,  // 32: enclave.EnclaveService.GetAggregatedMetrics:output_type -> enclave.AggregatedMetricsResponse
+	7,  // 33: enclave.EnclaveService.GetSnapshotTimeSeries:output_type -> enclave.SnapshotTimeSeriesResponse
+	12, // 34: enclave.EnclaveService.CreateUserConnection:output_type -> enclave.CreateUserConnectionResponse
+	16, // 35: enclave.EnclaveService.GetPerformanceMetrics:output_type -> enclave.PerformanceMetricsResponse
+	14, // 36: enclave.EnclaveService.HealthCheck:output_type -> enclave.HealthCheckResponse
+	18, // 37: enclave.EnclaveService.GenerateSignedReport:output_type -> enclave.SignedReportResponse
+	24, // 38: enclave.EnclaveService.VerifyReportSignature:output_type -> enclave.VerifySignatureResponse
+	27, // 39: enclave.EnclaveService.ListConnectionOwnership:output_type -> enclave.ConnectionOwnershipResponse
+	29, // 40: enclave.EnclaveService.RequestOwnershipChallenge:output_type -> enclave.OwnershipChallengeResponse
+	31, // 41: enclave.EnclaveService.SubmitOwnershipProof:output_type -> enclave.OwnershipProofResponse
+	31, // [31:42] is the sub-list for method output_type
+	20, // [20:31] is the sub-list for method input_type
+	20, // [20:20] is the sub-list for extension type_name
+	20, // [20:20] is the sub-list for extension extendee
+	0,  // [0:20] is the sub-list for field type_name
 }
 
 func init() { file_api_proto_enclave_proto_init() }
@@ -2864,7 +3426,7 @@ func file_api_proto_enclave_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_proto_enclave_proto_rawDesc), len(file_api_proto_enclave_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   24,
+			NumMessages:   31,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

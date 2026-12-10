@@ -57,6 +57,33 @@ var (
 // module outside this one cannot import internal/signing to name it.
 type SignedReport = signing.SignedReport
 
+// VenueOwnership is one venue of a report and how its ownership stands.
+type VenueOwnership = signing.VenueOwnership
+
+// The values of VenueOwnership.Ownership.
+const (
+	OwnershipCredentialed = signing.OwnershipCredentialed
+	OwnershipProven       = signing.OwnershipProven
+	OwnershipUnproven     = signing.OwnershipUnproven
+)
+
+// OwnershipVerified reports whether every venue of a report is shown to belong
+// to its holder. From payload 1.11 it is the signed verdict; an older report
+// carries none, and holding a wallet-address venue makes it unverified. It
+// says nothing about the signature: call Verify first.
+func OwnershipVerified(report *SignedReport) bool {
+	return report != nil && report.OwnershipEstablished()
+}
+
+// VenuesOwnership lists each venue of a report with its ownership, under the
+// same rule as OwnershipVerified.
+func VenuesOwnership(report *SignedReport) []VenueOwnership {
+	if report == nil {
+		return nil
+	}
+	return report.VenueOwnership()
+}
+
 // VCEKChecker is an optional hook that a caller can plug in to verify the
 // SEV-SNP VCEK certificate chain against the AMD KDS out-of-band. When nil,
 // the Verifier falls back to the attestation.vcekVerified flag that the

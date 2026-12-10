@@ -260,6 +260,19 @@ type OAuthCredentialSource interface {
 	CurrentCredentials() (accessToken, refreshToken string)
 }
 
+// SubAccountLister is implemented by venues where one wallet controls
+// sub-accounts that trade under addresses of their own.
+type SubAccountLister interface {
+	SubAccounts(ctx context.Context, master string) ([]string, error)
+}
+
+// AccountOwnerReader is implemented by venues whose accounts are smart
+// contract wallets with an owner key recorded on chain. AccountOwner returns
+// that key lowercased, or "" when the address is not such an account.
+type AccountOwnerReader interface {
+	AccountOwner(ctx context.Context, account string) (string, error)
+}
+
 // HistoricalSnapshotProvider optionally provides historical daily snapshots
 // since a date, for the reconstruction every sync of IBKR and cTrader re-runs.
 type HistoricalSnapshotProvider interface {

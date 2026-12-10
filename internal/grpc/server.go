@@ -60,6 +60,7 @@ type Server struct {
 	metricsSvc        *service.MetricsService
 	reportSvc         *service.ReportService
 	portfolioSvc      reportPortfolios
+	ownershipSvc      ownershipService
 	snapshotRepo      *repository.SnapshotRepo
 	userRepo          *repository.UserRepo
 	attestSvc         *attestation.Service
@@ -107,6 +108,7 @@ type Services struct {
 	MetricsSvc   *service.MetricsService
 	ReportSvc    *service.ReportService
 	PortfolioSvc reportPortfolios
+	OwnershipSvc ownershipService
 	SnapshotRepo *repository.SnapshotRepo
 	UserRepo     *repository.UserRepo
 	AttestSvc    *attestation.Service
@@ -125,6 +127,7 @@ func NewServer(logger *zap.Logger, svcs Services, opts ServerOptions) *Server {
 		metricsSvc:        svcs.MetricsSvc,
 		reportSvc:         svcs.ReportSvc,
 		portfolioSvc:      svcs.PortfolioSvc,
+		ownershipSvc:      svcs.OwnershipSvc,
 		snapshotRepo:      svcs.SnapshotRepo,
 		userRepo:          svcs.UserRepo,
 		attestSvc:         svcs.AttestSvc,
@@ -217,6 +220,10 @@ var methodsRequireJWT = map[string]bool{
 	"/enclave.EnclaveService/GetPerformanceMetrics": true,
 	"/enclave.EnclaveService/GetSnapshotTimeSeries": true,
 	"/enclave.EnclaveService/GetAggregatedMetrics":  true,
+
+	"/enclave.EnclaveService/ListConnectionOwnership":   true,
+	"/enclave.EnclaveService/RequestOwnershipChallenge": true,
+	"/enclave.EnclaveService/SubmitOwnershipProof":      true,
 }
 
 // resolveUserUID returns the authenticated caller UID (AUTH-002). When
@@ -849,7 +856,8 @@ func (s *Server) GenerateSignedReport(ctx context.Context, req *pb.ReportRequest
 		EnclaveMode:        currentEnclaveMode(),
 		AnnualizationDays:  int32(report.AnnualizationDays),
 	}
-	resp.ExchangeDetails = mapExchangeDetails(report.ExchangeDetails, report.Exchanges)
+	resp.ExchangeDetails = mapExchangeDetails(report.ExchangeDetails, report.Exchanges, report.PayloadVersion)
+	resp.OwnershipVerified = report.OwnershipEstablished()
 	resp.SignedPayload = s.signedPayload(report)
 	if payload := s.percentSignedPayload(report); payload != "" {
 		resp.PercentSignedPayload = payload

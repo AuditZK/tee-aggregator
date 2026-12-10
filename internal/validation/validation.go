@@ -327,3 +327,74 @@ func ValidateReportRequest(req *ReportRequest) error {
 	}
 	return nil
 }
+
+const maxOwnershipMessageLen = 1024
+
+var (
+	walletAddressRegex   = regexp.MustCompile(`^0[xX][0-9a-fA-F]{40}$`)
+	walletSignatureRegex = regexp.MustCompile(`^(0[xX])?[0-9a-fA-F]{130}$`)
+)
+
+// ValidateConnectionRef checks how a client names one of its connections.
+func ValidateConnectionRef(exchange, label string) error {
+	if err := ValidateExchange(exchange); err != nil {
+		return err
+	}
+	return ValidateLabel(label)
+}
+
+// OwnershipChallengeRequest asks for a message the wallet at Address signs.
+type OwnershipChallengeRequest struct {
+	UserUID  string
+	Exchange string
+	Label    string
+	Address  string
+}
+
+// ValidateOwnershipChallenge validates a wallet ownership challenge request.
+func ValidateOwnershipChallenge(req *OwnershipChallengeRequest) error {
+	if err := ValidateUserUID(req.UserUID); err != nil {
+		return err
+	}
+	if err := ValidateConnectionRef(req.Exchange, req.Label); err != nil {
+		return err
+	}
+	if !walletAddressRegex.MatchString(req.Address) {
+		return fmt.Errorf("invalid address: must be 0x followed by 40 hex characters")
+	}
+	return nil
+}
+
+// OwnershipProofRequest carries a signed ownership challenge.
+type OwnershipProofRequest struct {
+	UserUID   string
+	Exchange  string
+	Label     string
+	Message   string
+	Signature string
+}
+
+// ValidateOwnershipProof validates a signed wallet ownership challenge.
+func ValidateOwnershipProof(req *OwnershipProofRequest) error {
+	if err := ValidateUserUID(req.UserUID); err != nil {
+		return err
+	}
+	if err := ValidateConnectionRef(req.Exchange, req.Label); err != nil {
+		return err
+	}
+	if req.Message == "" {
+		return fmt.Errorf("message is required")
+	}
+	if len(req.Message) > maxOwnershipMessageLen {
+		return fmt.Errorf("message too long: max %d bytes", maxOwnershipMessageLen)
+	}
+	for i := 0; i < len(req.Message); i++ {
+		if c := req.Message[i]; c != '\n' && (c < 0x20 || c > 0x7e) {
+			return fmt.Errorf("message contains a character no challenge carries")
+		}
+	}
+	if !walletSignatureRegex.MatchString(req.Signature) {
+		return fmt.Errorf("invalid signature: must be 65 bytes of hex")
+	}
+	return nil
+}

@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -80,8 +81,41 @@ const (
 	//       never zero in its place. The percent view withholds the three
 	//       amounts the way it withholds nav. Daily aggregates only: no
 	//       instrument, size or individual trade.
-	PayloadVersion = "1.10"
+	// 1.11 = adds ownership on each exchangeDetails entry and ownershipVerified.
+	//       A venue linked from a bare wallet address (IsWalletVenue) proves
+	//       nothing about who holds it, since anyone can paste an address: the
+	//       entry says whether its owner signed the challenge ("proven") or not
+	//       ("unproven"), and a venue reached with a credential its holder
+	//       issued is "credentialed". ownershipVerified is true only when no
+	//       venue is left unproven. An older report holding a wallet venue
+	//       reads as unverified (OwnershipEstablished), its hash untouched.
+	PayloadVersion = "1.11"
 )
+
+// payloadVersionsWithoutOwnership are the pre-1.11 signed-payload shapes, with
+// no ownership on exchangeDetails and no ownershipVerified. Older reports keep
+// their original shape so VerifyReport reproduces their hash.
+var payloadVersionsWithoutOwnership = map[string]struct{}{
+	"":     {},
+	"1.0":  {},
+	"1.1":  {},
+	"1.2":  {},
+	"1.3":  {},
+	"1.4":  {},
+	"1.5":  {},
+	"1.6":  {},
+	"1.7":  {},
+	"1.8":  {},
+	"1.9":  {},
+	"1.10": {},
+}
+
+// PayloadSignsOwnership reports whether a payload version carries ownership
+// under its signature.
+func PayloadSignsOwnership(payloadVersion string) bool {
+	_, legacy := payloadVersionsWithoutOwnership[payloadVersion]
+	return !legacy
+}
 
 // payloadVersionsWithoutDailyActivity are the pre-1.10 signed-payload shapes,
 // whose daily returns carry no committed share, turnover, trades or amounts.
@@ -413,11 +447,77 @@ type BenchmarkMetrics struct {
 	Correlation      float64 `json:"correlation"`
 }
 
+// How a venue was shown to belong to the report's holder, signed at
+// PayloadVersion >= 1.11.
+//
+//	"credentialed" — linked with a credential its holder issued: API key,
+//	                 token, password or OAuth grant.
+//	"proven"       — a wallet-address venue whose owner signed the challenge.
+//	"unproven"     — a wallet-address venue with no such signature.
+const (
+	OwnershipCredentialed = "credentialed"
+	OwnershipProven       = "proven"
+	OwnershipUnproven     = "unproven"
+)
+
+var walletVenues = map[string]struct{}{
+	"hyperliquid": {},
+	"lighter":     {},
+	"polymarket":  {},
+	"predictfun":  {},
+}
+
+func venueKey(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// IsWalletVenue reports whether a venue is linked from a bare public wallet
+// address, which anyone can link without owning it.
+func IsWalletVenue(name string) bool {
+	_, ok := walletVenues[venueKey(name)]
+	return ok
+}
+
+// NormalizeOwnership is the ownership a venue is signed with. A wallet-address
+// venue is proven only on an explicit proof, never by a default or a
+// credential claim; any other venue defaults to credentialed.
+func NormalizeOwnership(venue, ownership string) string {
+	if IsWalletVenue(venue) {
+		if ownership == OwnershipProven {
+			return OwnershipProven
+		}
+		return OwnershipUnproven
+	}
+	if ownership == "" {
+		return OwnershipCredentialed
+	}
+	return ownership
+}
+
 // ExchangeInfo stores exchange-level metadata included in signed reports.
 type ExchangeInfo struct {
-	Name     string `json:"name"`
-	KYCLevel string `json:"kyc_level"`
-	IsPaper  bool   `json:"is_paper"`
+	Name      string `json:"name"`
+	KYCLevel  string `json:"kyc_level"`
+	IsPaper   bool   `json:"is_paper"`
+	Ownership string `json:"ownership,omitempty"` // signed at PayloadVersion >= 1.11
+}
+
+// VenueOwnership is one venue of a report and how its ownership stands.
+type VenueOwnership struct {
+	Venue     string `json:"venue"`
+	Ownership string `json:"ownership"`
+}
+
+func normalizeExchangeDetails(in []ExchangeInfo) []ExchangeInfo {
+	if in == nil {
+		return nil
+	}
+	out := make([]ExchangeInfo, len(in))
+	for i, ex := range in {
+		ex.Ownership = NormalizeOwnership(ex.Name, ex.Ownership)
+		out[i] = ex
+	}
+	return out
 }
 
 // ReportInput contains the data to include in a signed report.
@@ -523,6 +623,10 @@ type SignedReport struct {
 	VerifiedFrom string                `json:"verified_from,omitempty"` // signed at PayloadVersion >= 1.9
 	Portfolio    *PortfolioComposition `json:"portfolio,omitempty"`     // signed at PayloadVersion >= 1.9
 
+	// Set by Sign from the exchange details, never from the input. Read it
+	// through OwnershipEstablished, which also covers older reports.
+	OwnershipVerified bool `json:"ownership_verified"` // signed at PayloadVersion >= 1.11
+
 	// The same report with every amount withheld, signed on its own so a
 	// report shared in percentages stays verifiable. See PercentPayload.
 	PercentReportHash string `json:"percent_report_hash,omitempty"`
@@ -560,7 +664,7 @@ func (s *ReportSigner) Sign(input *ReportInput) (*SignedReport, error) {
 		Benchmark:          input.BenchmarkUsed,
 		RiskFreeRate:       input.RiskFreeRate,
 		Exchanges:          input.Exchanges,
-		ExchangeDetails:    input.ExchangeDetails,
+		ExchangeDetails:    normalizeExchangeDetails(input.ExchangeDetails),
 		DailyReturns:       input.DailyReturns,
 		MonthlyReturns:     input.MonthlyReturns,
 		RiskMetrics:        input.RiskMetrics,
@@ -574,6 +678,7 @@ func (s *ReportSigner) Sign(input *ReportInput) (*SignedReport, error) {
 		VerifiedFrom:       input.VerifiedFrom,
 		Portfolio:          input.Portfolio,
 	}
+	report.OwnershipVerified = ownershipVerified(report.VenueOwnership())
 
 	financialJSON, err := CanonicalPayload(report)
 	if err != nil {
@@ -592,6 +697,51 @@ func (s *ReportSigner) Sign(input *ReportInput) (*SignedReport, error) {
 	}
 
 	return report, nil
+}
+
+// VenueOwnership lists each venue of the report with its ownership: the signed
+// value from 1.11 on, and before that the one its kind implies, since no proof
+// existed then. A venue named only in Exchanges is listed too.
+func (r *SignedReport) VenueOwnership() []VenueOwnership {
+	signed := PayloadSignsOwnership(r.PayloadVersion)
+	out := make([]VenueOwnership, 0, len(r.ExchangeDetails)+len(r.Exchanges))
+	named := make(map[string]bool, len(r.ExchangeDetails)+len(r.Exchanges))
+	for _, ex := range r.ExchangeDetails {
+		claim := ""
+		if signed {
+			claim = ex.Ownership
+		}
+		out = append(out, VenueOwnership{Venue: ex.Name, Ownership: NormalizeOwnership(ex.Name, claim)})
+		named[venueKey(ex.Name)] = true
+	}
+	for _, name := range r.Exchanges {
+		if named[venueKey(name)] {
+			continue
+		}
+		out = append(out, VenueOwnership{Venue: name, Ownership: NormalizeOwnership(name, "")})
+		named[venueKey(name)] = true
+	}
+	return out
+}
+
+func ownershipVerified(venues []VenueOwnership) bool {
+	for _, v := range venues {
+		if v.Ownership != OwnershipCredentialed && v.Ownership != OwnershipProven {
+			return false
+		}
+	}
+	return true
+}
+
+// OwnershipEstablished reports whether every venue of the report is shown to
+// belong to its holder. A report older than 1.11 holding a wallet-address venue
+// is not, whatever its unsigned fields claim.
+func (r *SignedReport) OwnershipEstablished() bool {
+	derived := ownershipVerified(r.VenueOwnership())
+	if !PayloadSignsOwnership(r.PayloadVersion) {
+		return derived
+	}
+	return derived && r.OwnershipVerified
 }
 
 // signPayload returns hex(SHA-256(payload)) and the ECDSA signature over that
@@ -751,7 +901,10 @@ func buildFinancialPayload(report *SignedReport) map[string]any {
 		payload["benchmark"] = report.Benchmark
 	}
 	if len(report.ExchangeDetails) > 0 {
-		payload["exchangeDetails"] = toExchangeDetailsPayload(report.ExchangeDetails)
+		payload["exchangeDetails"] = toExchangeDetailsPayload(report.ExchangeDetails, report.PayloadVersion)
+	}
+	if PayloadSignsOwnership(report.PayloadVersion) {
+		payload["ownershipVerified"] = report.OwnershipVerified
 	}
 	if report.RiskMetrics != nil {
 		payload["metrics"].(map[string]any)["riskMetrics"] = map[string]any{
@@ -782,14 +935,19 @@ func buildFinancialPayload(report *SignedReport) map[string]any {
 	return payload
 }
 
-func toExchangeDetailsPayload(in []ExchangeInfo) []map[string]any {
+func toExchangeDetailsPayload(in []ExchangeInfo, payloadVersion string) []map[string]any {
+	signsOwnership := PayloadSignsOwnership(payloadVersion)
 	out := make([]map[string]any, 0, len(in))
 	for _, ex := range in {
-		out = append(out, map[string]any{
+		entry := map[string]any{
 			"name":     ex.Name,
 			"kycLevel": ex.KYCLevel,
 			"isPaper":  ex.IsPaper,
-		})
+		}
+		if signsOwnership {
+			entry["ownership"] = ex.Ownership
+		}
+		out = append(out, entry)
 	}
 	return out
 }
@@ -1032,6 +1190,9 @@ func VerifyReport(report *SignedReport) (bool, error) {
 	if hex.EncodeToString(recomputed[:]) != report.ReportHash {
 		return false, nil
 	}
+	if !ownershipConsistent(report) {
+		return false, nil
+	}
 
 	return Verify(report.ReportHash, report.Signature, report.PublicKey, report.SignatureAlgorithm)
 }
@@ -1055,8 +1216,20 @@ func VerifyPercentReport(report *SignedReport) (bool, error) {
 	if hex.EncodeToString(recomputed[:]) != report.PercentReportHash {
 		return false, nil
 	}
+	if !ownershipConsistent(report) {
+		return false, nil
+	}
 
 	return Verify(report.PercentReportHash, report.PercentSignature, report.PublicKey, report.SignatureAlgorithm)
+}
+
+// ownershipConsistent refuses a signed ownershipVerified that its own signed
+// exchange details contradict.
+func ownershipConsistent(report *SignedReport) bool {
+	if !PayloadSignsOwnership(report.PayloadVersion) {
+		return true
+	}
+	return report.OwnershipVerified == ownershipVerified(report.VenueOwnership())
 }
 
 // Errors surfaced by the strict verifier helpers.
