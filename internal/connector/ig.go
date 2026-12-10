@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1042,6 +1043,31 @@ func (i *IG) RawTransactions(ctx context.Context, since, until time.Time) ([]IGR
 	return i.fetchTransactions(ctx, since, until)
 }
 
+// igLedgerBound writes a bound of a ledger request the way IG reads it: as a
+// London wall-clock time, an hour ahead of UTC under British Summer Time,
+// whatever the account's own zone. Written in UTC, a summer request ended an
+// hour short, and the lines of that hour were never read: the next window
+// opened after them.
+func igLedgerBound(t time.Time) string {
+	t = t.UTC()
+	if igBritishSummerTime(t) {
+		t = t.Add(time.Hour)
+	}
+	return t.Format(igTimeFormat)
+}
+
+// igBritishSummerTime reports whether London is an hour ahead of UTC at t:
+// from 01:00 UTC on the last Sunday of March to 01:00 UTC on the last Sunday
+// of October. Computed here so the bounds do not depend on a zone database
+// being present in the image.
+func igBritishSummerTime(t time.Time) bool {
+	lastSunday := func(month time.Month) time.Time {
+		d := time.Date(t.Year(), month+1, 0, 1, 0, 0, 0, time.UTC)
+		return d.AddDate(0, 0, -int(d.Weekday()))
+	}
+	return !t.Before(lastSunday(time.March)) && t.Before(lastSunday(time.October))
+}
+
 func (i *IG) fetchTransactions(ctx context.Context, from, to time.Time) ([]IGRawTransaction, error) {
 	accountID, err := i.ensureAccountID(ctx)
 	if err != nil {
@@ -1053,8 +1079,10 @@ func (i *IG) fetchTransactions(ctx context.Context, from, to time.Time) ([]IGRaw
 
 	for page := 1; page <= igMaxTransactionPages; page++ {
 		q := url.Values{}
-		q.Set("from", from.UTC().Format(igTimeFormat))
-		q.Set("to", to.UTC().Format(igTimeFormat))
+		// An hour early, in case IG places the bound an hour late around a
+		// clock change; the lines before from are cut below.
+		q.Set("from", igLedgerBound(from.Add(-time.Hour)))
+		q.Set("to", igLedgerBound(to))
 		q.Set("pageSize", strconv.Itoa(igTransactionPageSize))
 		q.Set("pageNumber", strconv.Itoa(page))
 
@@ -1105,7 +1133,10 @@ func (i *IG) fetchTransactions(ctx context.Context, from, to time.Time) ([]IGRaw
 			igMaxTransactionPages, igTransactionPageSize,
 			from.UTC().Format(time.DateOnly), to.UTC().Format(time.DateOnly))
 	}
-	return out, nil
+	return slices.DeleteFunc(out, func(t IGRawTransaction) bool {
+		at, err := parseIGTime(t.DateUTC)
+		return err == nil && at.Before(from)
+	}), nil
 }
 
 // igTradeFrom converts one ledger line to a Trade, reporting false when the
