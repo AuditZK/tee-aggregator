@@ -158,7 +158,13 @@ func NewIG(creds *Credentials, demo bool) *IG {
 		pinnedAccountID: pinned,
 		baseURL:         baseURL,
 		isDemo:          demo,
-		client:          &http.Client{Timeout: 30 * time.Second},
+		// No redirect is followed: Go replays a redirected login's body, the
+		// password in it, and carries the API key and the session tokens to
+		// whatever host the redirect names.
+		client: &http.Client{
+			Timeout:       30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 
@@ -458,6 +464,9 @@ func (i *IG) loginFailure(status int, body []byte, encrypted bool) error {
 	if isRetryableStatus(status) {
 		return fmt.Errorf("%w: ig session HTTP %d: %s", ErrTransient, status, detail)
 	}
+	if igMinuteAllowanceBody(body) {
+		return fmt.Errorf("%w: ig rate limited: session HTTP %d: %s", ErrTransient, status, detail)
+	}
 	// The v2 login is refused when the DEFAULT account is share dealing, and
 	// unlike v3 no account pin gets past it.
 	if encrypted && bytes.Contains(body, []byte("stockbroking-not-supported")) {
@@ -572,7 +581,18 @@ func (i *IG) authedOnce(ctx context.Context, version, path string, query url.Val
 		req.Header.Set("Accept", igContentType)
 		return req, nil
 	})
+	// IG refuses a request over the per-minute allowance with a 403, which
+	// reads as a permanent refusal unless it is named.
+	if err != nil && igMinuteAllowanceBody(body) {
+		err = fmt.Errorf("%w: ig rate limited: %w", ErrTransient, err)
+	}
 	return body, sess.gen, err
+}
+
+// igMinuteAllowanceBody reports whether IG refused a request because the key
+// or the account is over its allowance for the minute.
+func igMinuteAllowanceBody(body []byte) bool {
+	return bytes.Contains(body, []byte("exceeded-api-key-allowance")) || bytes.Contains(body, []byte("exceeded-account-allowance"))
 }
 
 // igDecimalSeparator reports which of '.' / ',' in digits acts as the decimal
@@ -1001,7 +1021,7 @@ func (i *IG) fetchTransactions(ctx context.Context, from, to time.Time) ([]IGRaw
 		q.Set("pageSize", strconv.Itoa(igTransactionPageSize))
 		q.Set("pageNumber", strconv.Itoa(page))
 
-		body, err := i.doAuthed(ctx, "2", "/history/transactions", q, accountID)
+		body, err := i.doAuthedPaced(ctx, "2", "/history/transactions", q, accountID)
 		if err != nil {
 			return nil, fmt.Errorf("fetch ig transactions: %w", err)
 		}
