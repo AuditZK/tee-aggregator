@@ -51,7 +51,14 @@ type KuCoin struct {
 
 	mu        sync.Mutex
 	fallbacks []string
+
+	// cashflowNotes carries the markers the last GetCashflows raised.
+	cashflowNotes noteList
 }
+
+// CapabilityWarnings implements CapabilityWarner with the flows the last
+// GetCashflows could not value.
+func (k *KuCoin) CapabilityWarnings() []string { return k.cashflowNotes.get() }
 
 // NewKuCoin creates a new KuCoin connector.
 func NewKuCoin(creds *Credentials) *KuCoin {
@@ -344,11 +351,6 @@ func (k *KuCoin) GetTrades(ctx context.Context, start, end time.Time) ([]*Trade,
 	}
 
 	return trades, nil
-}
-
-// GetCashflows returns nil — not reliably available on KuCoin.
-func (k *KuCoin) GetCashflows(_ context.Context, _ time.Time) ([]*Cashflow, error) {
-	return nil, nil
 }
 
 // fetchPriceMap loads every spot pair in one public call, keyed Binance-style
