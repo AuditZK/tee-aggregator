@@ -445,3 +445,26 @@ func TestParseRebuildFromReadsTheMonthInUTC(t *testing.T) {
 		t.Fatalf("current UTC month refused: %v", err)
 	}
 }
+
+func TestParseClosedDay(t *testing.T) {
+	now := time.Date(2026, 3, 10, 0, 30, 0, 0, time.UTC)
+	for in, ok := range map[string]bool{
+		"2026-03-09":            true,
+		"2016-03-10":            true,
+		"2026-03-10":            false,
+		"2026-03-11":            false,
+		"2016-03-09":            false,
+		"":                      false,
+		"2026-03-09T12:00:00Z":  false,
+		"2026-03-01/2026-03-09": false,
+		"2026-03":               false,
+	} {
+		day, err := ParseClosedDay(in, now)
+		if (err == nil) != ok {
+			t.Errorf("ParseClosedDay(%q) err = %v, want ok %v", in, err, ok)
+		}
+		if ok && day.Format("2006-01-02") != in {
+			t.Errorf("ParseClosedDay(%q) = %s", in, day)
+		}
+	}
+}

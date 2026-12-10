@@ -153,6 +153,26 @@ func ParseHistoryStart(fromStr string, now time.Time) (time.Time, error) {
 	return from, nil
 }
 
+// ParseClosedDay parses a YYYY-MM-DD day that has ended in UTC. A day still
+// running would answer differently from one call to the next.
+func ParseClosedDay(s string, now time.Time) (time.Time, error) {
+	if s == "" {
+		return time.Time{}, fmt.Errorf("day is required")
+	}
+	day, err := time.Parse("2006-01-02", s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid day format: use YYYY-MM-DD")
+	}
+	today := now.UTC().Truncate(24 * time.Hour)
+	if !day.Before(today) {
+		return time.Time{}, fmt.Errorf("day must have ended in UTC")
+	}
+	if day.Before(today.AddDate(-maxHistoryYears, 0, 0)) {
+		return time.Time{}, fmt.Errorf("day too far back: max %d years", maxHistoryYears)
+	}
+	return day, nil
+}
+
 // ParseRebuildFrom parses the YYYY-MM month a history rebuild starts from and
 // returns its first day, UTC. Empty means no start was asked for.
 func ParseRebuildFrom(s string, now time.Time) (time.Time, error) {
