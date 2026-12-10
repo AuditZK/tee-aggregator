@@ -29,6 +29,14 @@ const (
 	predictFunMaxMatchPages    = 100
 )
 
+// ZeroDev's ECDSA validator records the owner of every Kernel v0.3.1 smart
+// account, a Predict account included; the selector is its public
+// ecdsaValidatorStorage(address) getter.
+const (
+	predictFunECDSAValidator = "0x845ADb2C711129d4f3966735eD98a9F09fC4cE57"
+	predictFunOwnerSelector  = "0x20709efc"
+)
+
 // PredictFunAPIKeyEnv names the application key the venue requires on every
 // request. It is AuditZK's, not the user's: the user only gives an address.
 const PredictFunAPIKeyEnv = "PREDICTFUN_API_KEY"
@@ -369,29 +377,62 @@ func (p *PredictFun) fetchPositions(ctx context.Context) ([]predictFunPosition, 
 
 // fetchCash reads the account's USDT from the chain.
 func (p *PredictFun) fetchCash(ctx context.Context) (float64, error) {
+	result, err := p.ethCall(ctx, "balance", predictFunUSDT, "0x70a08231"+predictFunAddressWord(p.wallet))
+	if err != nil {
+		return 0, err
+	}
+	raw, ok := new(big.Int).SetString(strings.TrimPrefix(result, "0x"), 16)
+	if !ok {
+		return 0, fmt.Errorf("%w: predict.fun balance read: unreadable chain answer", ErrTransient)
+	}
+	cash, _ := new(big.Float).Quo(new(big.Float).SetInt(raw), big.NewFloat(1e18)).Float64()
+	return cash, nil
+}
+
+// AccountOwner reads the current owner key of a Predict account on chain, as
+// the venue's own SDK does. A zero owner means the address is not one.
+func (p *PredictFun) AccountOwner(ctx context.Context, account string) (string, error) {
+	if !polymarketWallet.MatchString(account) {
+		return "", errors.New("predict.fun owner read: invalid account address")
+	}
+	result, err := p.ethCall(ctx, "owner", predictFunECDSAValidator, predictFunOwnerSelector+predictFunAddressWord(account))
+	if err != nil {
+		return "", err
+	}
+	word := strings.ToLower(strings.TrimPrefix(result, "0x"))
+	if len(word) != 64 || !isLowerHex(word) || strings.Trim(word[:24], "0") != "" {
+		return "", errors.New("predict.fun owner read: malformed chain answer")
+	}
+	if strings.Trim(word[24:], "0") == "" {
+		return "", nil
+	}
+	return "0x" + word[24:], nil
+}
+
+// ethCall runs one read-only call against the chain node at the latest block
+// and returns its 0x-prefixed result. what names the read in errors, which
+// never carry the address.
+func (p *PredictFun) ethCall(ctx context.Context, what, to, data string) (string, error) {
 	call := map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "eth_call",
-		"params": []any{map[string]string{
-			"to":   predictFunUSDT,
-			"data": "0x70a08231" + strings.Repeat("0", 24) + strings.ToLower(p.wallet[2:]),
-		}, "latest"},
+		"params": []any{map[string]string{"to": to, "data": data}, "latest"},
 	}
 	body, _ := json.Marshal(call)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.rpcURL, bytes.NewReader(body))
 	if err != nil {
-		return 0, errors.New("predict.fun: build balance request")
+		return "", fmt.Errorf("predict.fun: build %s request", what)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("%w: predict.fun balance read: %w", ErrTransient, unwrapURLError(err))
+		return "", fmt.Errorf("%w: predict.fun %s read: %w", ErrTransient, what, unwrapURLError(err))
 	}
-	data, err := ReadCappedBody(resp.Body, DefaultMaxResponseBytes)
+	payload, err := ReadCappedBody(resp.Body, DefaultMaxResponseBytes)
 	if err != nil {
-		return 0, fmt.Errorf("read predict.fun balance: %w", err)
+		return "", fmt.Errorf("read predict.fun %s: %w", what, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("%w: predict.fun balance read: chain node answered %d", ErrTransient, resp.StatusCode)
+		return "", fmt.Errorf("%w: predict.fun %s read: chain node answered %d", ErrTransient, what, resp.StatusCode)
 	}
 	var out struct {
 		Result string `json:"result"`
@@ -399,15 +440,24 @@ func (p *PredictFun) fetchCash(ctx context.Context) (float64, error) {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(data, &out); err != nil || out.Error != nil || !strings.HasPrefix(out.Result, "0x") {
-		return 0, fmt.Errorf("%w: predict.fun balance read: unreadable chain answer", ErrTransient)
+	if err := json.Unmarshal(payload, &out); err != nil || out.Error != nil || !strings.HasPrefix(out.Result, "0x") {
+		return "", fmt.Errorf("%w: predict.fun %s read: unreadable chain answer", ErrTransient, what)
 	}
-	raw, ok := new(big.Int).SetString(strings.TrimPrefix(out.Result, "0x"), 16)
-	if !ok {
-		return 0, fmt.Errorf("%w: predict.fun balance read: unreadable chain answer", ErrTransient)
+	return out.Result, nil
+}
+
+// predictFunAddressWord is an address as a 32-byte ABI word, without 0x.
+func predictFunAddressWord(addr string) string {
+	return strings.Repeat("0", 24) + strings.ToLower(addr[2:])
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if (s[i] < '0' || s[i] > '9') && (s[i] < 'a' || s[i] > 'f') {
+			return false
+		}
 	}
-	cash, _ := new(big.Float).Quo(new(big.Float).SetInt(raw), big.NewFloat(1e18)).Float64()
-	return cash, nil
+	return true
 }
 
 func (p *PredictFun) ready() error {

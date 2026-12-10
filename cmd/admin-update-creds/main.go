@@ -109,14 +109,20 @@ func main() {
 		fatalf("detect schema: %v", err)
 	}
 
+	clearOwnership, err := hasOwnershipColumns(ctx, pool, isTS)
+	if err != nil {
+		fatalf("detect ownership columns: %v", err)
+	}
+
 	args := updateCredsArgs{
-		UserUID:    *userUID,
-		Exchange:   *exchange,
-		Label:      *label,
-		APIKey:     apiKey,
-		APISecret:  apiSecret,
-		Passphrase: passphrase,
-		DryRun:     *dryRun,
+		ClearOwnership: clearOwnership,
+		UserUID:        *userUID,
+		Exchange:       *exchange,
+		Label:          *label,
+		APIKey:         apiKey,
+		APISecret:      apiSecret,
+		Passphrase:     passphrase,
+		DryRun:         *dryRun,
 	}
 	if isTS {
 		if err := updateTS(ctx, pool, enc, args); err != nil {
@@ -147,6 +153,39 @@ func detectTSSchema(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 	return exists, nil
 }
 
+func hasOwnershipColumns(ctx context.Context, pool *pgxpool.Pool, isTS bool) (bool, error) {
+	col := "ownership_proved_at"
+	if isTS {
+		col = "ownershipProvedAt"
+	}
+	var exists bool
+	q := `SELECT EXISTS (
+	    SELECT 1 FROM information_schema.columns
+	    WHERE table_name = 'exchange_connections' AND column_name = $1
+	)`
+	if err := pool.QueryRow(ctx, q, col).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+// clearOwnershipSet drops the wallet ownership proof with the credentials it
+// vouched for.
+func clearOwnershipSet(isTS, hasColumns bool) string {
+	switch {
+	case !hasColumns:
+		return ""
+	case isTS:
+		return `,
+	        "ownershipProvedAt" = NULL,
+	        "ownershipMethod" = NULL`
+	default:
+		return `,
+	        ownership_proved_at = NULL,
+	        ownership_method = NULL`
+	}
+}
+
 // updateCredsArgs bundles the per-row inputs for the credential UPDATE
 // helpers. QUAL-001: extracted to keep updateTS / updateGo under
 // SonarQube's S107 (>7 params) threshold.
@@ -158,6 +197,8 @@ type updateCredsArgs struct {
 	APISecret  string
 	Passphrase string
 	DryRun     bool
+	// ClearOwnership is set when the schema stores wallet ownership proofs.
+	ClearOwnership bool
 }
 
 func updateTS(ctx context.Context, pool *pgxpool.Pool, enc *encryption.Service, args updateCredsArgs) error {
@@ -211,7 +252,7 @@ func updateTS(ctx context.Context, pool *pgxpool.Pool, enc *encryption.Service, 
 	        "encryptedApiSecret" = $2,
 	        "encryptedPassphrase" = $3,
 	        "isActive" = true,
-	        "updatedAt" = NOW()
+	        "updatedAt" = NOW()` + clearOwnershipSet(true, args.ClearOwnership) + `
 	    WHERE id = $4
 	    RETURNING id, "userUid", exchange, label, "isActive"`
 
@@ -277,7 +318,7 @@ func updateGo(ctx context.Context, pool *pgxpool.Pool, enc *encryption.Service, 
 	        passphrase_iv        = CASE WHEN $7 THEN $9 ELSE passphrase_iv END,
 	        passphrase_auth_tag  = CASE WHEN $7 THEN $10 ELSE passphrase_auth_tag END,
 	        is_active = true,
-	        updated_at = NOW()
+	        updated_at = NOW()` + clearOwnershipSet(false, args.ClearOwnership) + `
 	    WHERE user_uid = $11
 	      AND exchange = $12
 	      AND TRIM(label) = TRIM($13)

@@ -125,6 +125,95 @@ other code path may send them anywhere.
    those figures are as trustworthy as the bridge's operator, not as the
    hardware.
 
+### Wallet ownership proof
+
+A venue linked with a credential (API key, token, password, OAuth grant) is
+tied to its holder by that credential. A wallet-address venue (Hyperliquid,
+Lighter, Polymarket, predict.fun) is read from a public address that anyone
+can type in. Since payload 1.11 a signed report states, per venue, how the
+account was shown to belong to its holder:
+
+| `exchange_details[].ownership` | Meaning |
+|---|---|
+| `credentialed` | Non-wallet venue, linked with a credential its holder issued |
+| `proven` | Wallet venue whose owner signed an enclave challenge, or a Lighter read-only token |
+| `unproven` | Wallet venue with no such proof |
+
+`ownership_verified` (signed as `ownershipVerified`) is true only when every
+venue of the report is `credentialed` or `proven`. A report signed before 1.11
+carries no ownership claim, and every wallet venue in it reads as `unproven`.
+
+**Flow.** The proof is asked at report time, not at connect time, and stored
+on the connection (`ownership_proved_at`, `ownership_method`, migration 023):
+
+1. `POST /api/v1/connections/ownership/challenge` (or gRPC
+   `RequestOwnershipChallenge`) with the connection's exchange, label and the
+   signing address. The enclave returns an EIP-4361-style message that names
+   `OWNERSHIP_PROOF_DOMAIN`, the address, an expiry (5 minutes) and a nonce. The
+   nonce is an HMAC over user, connection, address and validity window under a
+   32-byte key drawn from `crypto/rand` at boot and held only in memory, so the
+   enclave keeps no challenge state and a restart voids pending challenges.
+2. The wallet signs the message with `personal_sign`.
+3. `POST /api/v1/connections/ownership/proof` (or `SubmitOwnershipProof`). The
+   enclave checks the nonce, the expiry and the recovered signer, then links
+   the signer to the tracked account:
+   - Hyperliquid: the signer is the tracked address (`wallet_signature`), or
+     the tracked address is one of the signer's sub-accounts, read from the
+     public `subAccounts` info endpoint (`master_signature`). That call is made
+     only after the signature has verified.
+   - Lighter: the signer is the tracked L1 address (`wallet_signature`). A
+     connection made with a read-only token (`ro:`) is `proven` by that token
+     (`credential`) and needs no signature.
+   - Polymarket: the signer is the tracked address (`wallet_signature`), or
+     the tracked address is a wallet Polymarket's factories deploy for the
+     signer: the legacy proxy, the legacy Safe or the deposit wallet, derived
+     offline with CREATE2 (`derived_owner_signature`). No call is made. The
+     wallet to sign with is the account's signer; an email or Google account
+     has to export its key from Polymarket's settings first.
+   - predict.fun: the tracked address is a smart account whose current owner,
+     read on chain from the ZeroDev ECDSA validator (`ecdsaValidatorStorage`),
+     is the signer (`owner_signature`). The wallet to sign with is the Privy
+     wallet that owns the account, which may not be the one used to sign in.
+     The `eth_call` goes to the BNB Chain node the connector already reads the
+     account's USDT balance from, carries only that same public address, and
+     is made only after the signature has verified, so it adds no egress.
+
+The proof is written only while the connection's encrypted API key is still
+the one it was checked against. Any credential write on an existing row clears
+it: the OAuth token rotation (`UpdateOAuthTokens`) and the
+`cmd/admin-update-creds` tool. Re-encryption under a new DEK
+(`RebindCredentials`) keeps the same plaintext and keeps the proof. Calls are
+rate-limited per user (burst 10, one token per 30 s, bounded tracker). The
+address, the message and the signature never reach a log.
+
+**What a proof establishes.** Whoever holds the report's account controlled the
+private key of the signer at proof time, and the signer is the tracked address,
+its master, its current on-chain owner (predict.fun) or its first owner
+(Polymarket).
+
+**What it does not establish.**
+- Control after the proof time. A key sold or shared later keeps its stamp
+  until the connection's credentials change.
+- The current owner of a Polymarket Safe or deposit wallet. The derivation
+  proves the signer is the wallet's original owner, so one whose ownership was
+  transferred still links to its first owner: reading the current owner would
+  need a Polygon RPC, which the enclave does not call.
+- That the address is not also tracked by another user. Two holders of the
+  same key can both prove it; cross-user uniqueness is not enforced.
+- Anything about the person behind the key (identity, KYC). The `kycLevel`
+  field is separate and self-declared.
+
+**Report scope.** A venue reads `proven` in a report only when every
+connection of that venue whose snapshots the report is computed from is
+proven, paused and disconnected ones included. Excluding a connection from the
+report (or leaving it out of a portfolio) takes it out of the scope. A report
+never fails for a missing proof; it is signed with the venue `unproven`.
+
+**Cache.** A cached report is not served when it predates payload 1.11 and
+holds a wallet venue, when a proof was stamped after it was signed, or when the
+ownership it signed no longer matches its connections (a proof cleared, a
+credential replaced).
+
 ---
 
 ## Hardware Isolation (AMD SEV-SNP)
@@ -538,6 +627,8 @@ CREATE TABLE exchange_connections (
   "encryptedApiSecret"  TEXT NOT NULL,  -- AES-256-GCM
   "encryptedPassphrase" TEXT,           -- AES-256-GCM (optional)
   "credentialsHash"     TEXT,           -- SHA-256 (for deduplication)
+  "ownershipProvedAt"   TIMESTAMPTZ,    -- wallet ownership proof time (migration 023)
+  "ownershipMethod"     TEXT,           -- wallet_signature | master_signature | derived_owner_signature | owner_signature | credential
   "isActive"            BOOLEAN DEFAULT TRUE,
   "createdAt"           TIMESTAMP DEFAULT NOW(),
   "updatedAt"           TIMESTAMP DEFAULT NOW(),

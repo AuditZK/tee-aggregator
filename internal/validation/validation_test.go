@@ -468,3 +468,63 @@ func TestParseClosedDay(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateOwnershipChallenge(t *testing.T) {
+	valid := OwnershipChallengeRequest{
+		UserUID: "user_abc1234567890", Exchange: "hyperliquid", Label: "main",
+		Address: "0x" + strings.Repeat("ab", 20),
+	}
+	if err := ValidateOwnershipChallenge(&valid); err != nil {
+		t.Fatalf("valid request refused: %v", err)
+	}
+	for name, mutate := range map[string]func(*OwnershipChallengeRequest){
+		"missing user":       func(r *OwnershipChallengeRequest) { r.UserUID = "" },
+		"exchange casing":    func(r *OwnershipChallengeRequest) { r.Exchange = "Hyper Liquid" },
+		"empty label":        func(r *OwnershipChallengeRequest) { r.Label = " " },
+		"label with slash":   func(r *OwnershipChallengeRequest) { r.Label = "main/other" },
+		"address no prefix":  func(r *OwnershipChallengeRequest) { r.Address = strings.Repeat("ab", 20) },
+		"address short":      func(r *OwnershipChallengeRequest) { r.Address = "0x" + strings.Repeat("ab", 19) },
+		"address not hex":    func(r *OwnershipChallengeRequest) { r.Address = "0x" + strings.Repeat("zz", 20) },
+		"address with space": func(r *OwnershipChallengeRequest) { r.Address = " 0x" + strings.Repeat("ab", 20) },
+	} {
+		req := valid
+		mutate(&req)
+		if err := ValidateOwnershipChallenge(&req); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestValidateOwnershipProof(t *testing.T) {
+	valid := OwnershipProofRequest{
+		UserUID: "user_abc1234567890", Exchange: "lighter", Label: "main",
+		Message:   "app.example.com wants you to prove control of\n0x" + strings.Repeat("ab", 20),
+		Signature: "0x" + strings.Repeat("cd", 65),
+	}
+	if err := ValidateOwnershipProof(&valid); err != nil {
+		t.Fatalf("valid request refused: %v", err)
+	}
+	noPrefix := valid
+	noPrefix.Signature = strings.Repeat("cd", 65)
+	if err := ValidateOwnershipProof(&noPrefix); err != nil {
+		t.Errorf("unprefixed signature refused: %v", err)
+	}
+	for name, mutate := range map[string]func(*OwnershipProofRequest){
+		"missing user":      func(r *OwnershipProofRequest) { r.UserUID = "" },
+		"missing message":   func(r *OwnershipProofRequest) { r.Message = "" },
+		"oversized message": func(r *OwnershipProofRequest) { r.Message = strings.Repeat("a", 1025) },
+		"control character": func(r *OwnershipProofRequest) { r.Message = "line\x00break" },
+		"carriage return":   func(r *OwnershipProofRequest) { r.Message = "line\r\nbreak" },
+		"non ascii":         func(r *OwnershipProofRequest) { r.Message = "café" },
+		"short signature":   func(r *OwnershipProofRequest) { r.Signature = "0x" + strings.Repeat("cd", 64) },
+		"long signature":    func(r *OwnershipProofRequest) { r.Signature = "0x" + strings.Repeat("cd", 66) },
+		"signature not hex": func(r *OwnershipProofRequest) { r.Signature = "0x" + strings.Repeat("gg", 65) },
+		"missing label":     func(r *OwnershipProofRequest) { r.Label = "" },
+	} {
+		req := valid
+		mutate(&req)
+		if err := ValidateOwnershipProof(&req); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

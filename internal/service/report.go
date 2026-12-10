@@ -37,15 +37,25 @@ var withdrawalsAtOpen = map[string]bool{"ibkr": true}
 type ReportService struct {
 	metricsSvc       *MetricsService
 	snapshotRepo     *repository.SnapshotRepo
-	connSvc          *ConnectionService
+	connSvc          reportConnections
 	signedReportRepo *repository.SignedReportRepo
 	signer           *signing.ReportSigner
 	benchmarkSvc     *BenchmarkService
 	logger           *zap.Logger
 }
 
+// reportConnections is what a report reads about the connections behind it.
+type reportConnections interface {
+	GetExchangeMetadata(ctx context.Context, userUID string) ([]*ExchangeMetadata, error)
+	WalletVenueOwnership(ctx context.Context, userUID string, scope map[string]struct{}) (map[string]string, time.Time, error)
+}
+
 // SetConnectionService configures optional exchange metadata enrichment.
 func (s *ReportService) SetConnectionService(connSvc *ConnectionService) {
+	if connSvc == nil {
+		s.connSvc = nil
+		return
+	}
 	s.connSvc = connSvc
 }
 
@@ -356,6 +366,7 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 	for _, snap := range snapshots {
 		exchangeSet[snap.Exchange] = true
 	}
+	scope := connectionScope(snapshots)
 	var exchanges []string
 	for ex := range exchangeSet {
 		exchanges = append(exchanges, ex)
@@ -384,7 +395,7 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 		BaseCurrency:     ccy,
 		BenchmarkUsed:    req.Benchmark,
 		Exchanges:        exchanges,
-		ExchangeDetails:  s.buildExchangeDetails(ctx, req.UserUID, exchanges),
+		ExchangeDetails:  s.buildExchangeDetails(ctx, req.UserUID, exchanges, scope),
 		DailyReturns:     toSigningDailyReturns(dailyReturns, snapshots, externalRebuilderDays),
 		MonthlyReturns:   toSigningMonthlyReturns(monthlyReturns),
 		VerifiedFrom:     verifiedFromOf(snapshots, externalRebuilderDays),
@@ -545,8 +556,88 @@ func (s *ReportService) checkReportCache(ctx context.Context, req *GenerateRepor
 		}
 		return nil
 	}
+	if !s.cachedOwnershipCurrent(ctx, req, &report, cached.CreatedAt) {
+		if s.logger != nil {
+			s.logger.Info("signed report cache bypassed: wallet ownership changed since it was signed",
+				zap.String("user_uid", req.UserUID))
+		}
+		return nil
+	}
 
 	return &report
+}
+
+// cachedOwnershipCurrent reports whether a cached report still states the
+// ownership of its wallet venues. A cached report is only ever unscoped, so
+// its scope is every connection with a snapshot in the period.
+func (s *ReportService) cachedOwnershipCurrent(ctx context.Context, req *GenerateReportRequest, report *signing.SignedReport, cachedAt time.Time) bool {
+	if !holdsWalletVenue(report) {
+		return true
+	}
+	if !signing.PayloadSignsOwnership(report.PayloadVersion) || s.connSvc == nil || s.snapshotRepo == nil {
+		return false
+	}
+	keys, err := s.snapshotRepo.GetConnectionKeysInRange(ctx, req.UserUID, req.StartDate, req.EndDate)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("report scope lookup failed", zap.Error(err))
+		}
+		return false
+	}
+	scope := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		scope[snapshotConnectionKey(k.Exchange, k.Label)] = struct{}{}
+	}
+	current, latestProof, err := s.connSvc.WalletVenueOwnership(ctx, req.UserUID, scope)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("wallet ownership lookup failed", zap.Error(err))
+		}
+		return false
+	}
+	return ownershipMatchesCache(report, cachedAt, current, latestProof)
+}
+
+// connectionScope is the set of connection keys a report's snapshots come
+// from: the connections whose ownership it vouches for.
+func connectionScope(snapshots []*repository.Snapshot) map[string]struct{} {
+	scope := make(map[string]struct{})
+	for _, snap := range snapshots {
+		scope[snapshotConnectionKey(snap.Exchange, snap.Label)] = struct{}{}
+	}
+	return scope
+}
+
+func holdsWalletVenue(report *signing.SignedReport) bool {
+	for _, v := range report.VenueOwnership() {
+		if signing.IsWalletVenue(v.Venue) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownershipMatchesCache refuses a report signed before the ownership format,
+// one older than a proof stamped since, and one whose signed venue ownership
+// differs from what the connections state now (a proof cleared, a credential
+// replaced).
+func ownershipMatchesCache(report *signing.SignedReport, cachedAt time.Time, current map[string]string, latestProof time.Time) bool {
+	if !signing.PayloadSignsOwnership(report.PayloadVersion) {
+		return !holdsWalletVenue(report)
+	}
+	if latestProof.After(cachedAt) {
+		return false
+	}
+	for _, v := range report.VenueOwnership() {
+		if !signing.IsWalletVenue(v.Venue) {
+			continue
+		}
+		now := signing.NormalizeOwnership(v.Venue, current[strings.ToLower(strings.TrimSpace(v.Venue))])
+		if now != v.Ownership {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *ReportService) servesCachedReport(report *signing.SignedReport, userUID string) bool {
@@ -1089,12 +1180,12 @@ func calculateDrawdownData(daily []dailyReturn) *drawdownData {
 // Per-day labelling rule (most-restrictive wins; surfaced for verifier
 // policy):
 //
-//	- "rebuilder-service" if any snapshot for the day came from the external
-//	  history-rebuilder (the day's data path briefly left the SEV-SNP
-//	  perimeter).
-//	- "in-enclave" if no rebuilder taint but at least one snapshot was
-//	  reconstructed inside the enclave (IBKR Flex etc.).
-//	- "live" if every snapshot for the day is a live daily-sync write.
+//   - "rebuilder-service" if any snapshot for the day came from the external
+//     history-rebuilder (the day's data path briefly left the SEV-SNP
+//     perimeter).
+//   - "in-enclave" if no rebuilder taint but at least one snapshot was
+//     reconstructed inside the enclave (IBKR Flex etc.).
+//   - "live" if every snapshot for the day is a live daily-sync write.
 //
 // This decision is made off the snapshot set, NOT the daily-return slice, so
 // the label reflects the underlying data even when the daily aggregation has
@@ -1192,6 +1283,8 @@ func toSigningDrawdownData(dd *drawdownData) *signing.DrawdownData {
 	}
 }
 
+// buildDefaultExchangeDetails is what a report states about its venues when
+// nothing more can be read: no KYC level, live, and a wallet venue unproven.
 func buildDefaultExchangeDetails(exchanges []string) []signing.ExchangeInfo {
 	if len(exchanges) == 0 {
 		return nil
@@ -1200,18 +1293,21 @@ func buildDefaultExchangeDetails(exchanges []string) []signing.ExchangeInfo {
 	details := make([]signing.ExchangeInfo, 0, len(exchanges))
 	for _, ex := range exchanges {
 		details = append(details, signing.ExchangeInfo{
-			Name:     ex,
-			KYCLevel: "",
-			IsPaper:  false,
+			Name:      ex,
+			KYCLevel:  "",
+			IsPaper:   false,
+			Ownership: signing.NormalizeOwnership(ex, ""),
 		})
 	}
 	return details
 }
 
-func (s *ReportService) buildExchangeDetails(ctx context.Context, userUID string, exchanges []string) []signing.ExchangeInfo {
-	defaultDetails := buildDefaultExchangeDetails(exchanges)
-	if s.connSvc == nil {
-		return defaultDetails
+// buildExchangeDetails reads each venue's metadata and ownership. scope holds
+// the connection keys whose snapshots the report is computed from.
+func (s *ReportService) buildExchangeDetails(ctx context.Context, userUID string, exchanges []string, scope map[string]struct{}) []signing.ExchangeInfo {
+	details := buildDefaultExchangeDetails(exchanges)
+	if s.connSvc == nil || len(details) == 0 {
+		return details
 	}
 
 	metadata, err := s.connSvc.GetExchangeMetadata(ctx, userUID)
@@ -1219,37 +1315,29 @@ func (s *ReportService) buildExchangeDetails(ctx context.Context, userUID string
 		if s.logger != nil {
 			s.logger.Warn("failed to load exchange metadata; using defaults", zap.Error(err))
 		}
-		return defaultDetails
 	}
-	if len(metadata) == 0 {
-		return defaultDetails
-	}
-
 	metaByExchange := make(map[string]*ExchangeMetadata, len(metadata))
 	for _, m := range metadata {
-		key := strings.ToLower(strings.TrimSpace(m.Exchange))
-		metaByExchange[key] = m
+		metaByExchange[strings.ToLower(strings.TrimSpace(m.Exchange))] = m
 	}
 
-	merged := make([]signing.ExchangeInfo, 0, len(exchanges))
-	for _, ex := range exchanges {
-		key := strings.ToLower(strings.TrimSpace(ex))
-		if md, ok := metaByExchange[key]; ok {
-			merged = append(merged, signing.ExchangeInfo{
-				Name:     ex,
-				KYCLevel: md.KYCLevel,
-				IsPaper:  md.IsPaper,
-			})
-			continue
+	ownershipByVenue, _, err := s.connSvc.WalletVenueOwnership(ctx, userUID, scope)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("failed to load wallet ownership; wallet venues signed as unproven", zap.Error(err))
 		}
-		merged = append(merged, signing.ExchangeInfo{
-			Name:     ex,
-			KYCLevel: "",
-			IsPaper:  false,
-		})
+		ownershipByVenue = nil
 	}
 
-	return merged
+	for i := range details {
+		key := strings.ToLower(strings.TrimSpace(details[i].Name))
+		if md, ok := metaByExchange[key]; ok {
+			details[i].KYCLevel = md.KYCLevel
+			details[i].IsPaper = md.IsPaper
+		}
+		details[i].Ownership = signing.NormalizeOwnership(details[i].Name, ownershipByVenue[key])
+	}
+	return details
 }
 
 // VerifySignature checks if a report signature is valid. Uses the enclave's

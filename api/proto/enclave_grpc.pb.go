@@ -19,14 +19,17 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	EnclaveService_ProcessSyncJob_FullMethodName        = "/enclave.EnclaveService/ProcessSyncJob"
-	EnclaveService_GetAggregatedMetrics_FullMethodName  = "/enclave.EnclaveService/GetAggregatedMetrics"
-	EnclaveService_GetSnapshotTimeSeries_FullMethodName = "/enclave.EnclaveService/GetSnapshotTimeSeries"
-	EnclaveService_CreateUserConnection_FullMethodName  = "/enclave.EnclaveService/CreateUserConnection"
-	EnclaveService_GetPerformanceMetrics_FullMethodName = "/enclave.EnclaveService/GetPerformanceMetrics"
-	EnclaveService_HealthCheck_FullMethodName           = "/enclave.EnclaveService/HealthCheck"
-	EnclaveService_GenerateSignedReport_FullMethodName  = "/enclave.EnclaveService/GenerateSignedReport"
-	EnclaveService_VerifyReportSignature_FullMethodName = "/enclave.EnclaveService/VerifyReportSignature"
+	EnclaveService_ProcessSyncJob_FullMethodName            = "/enclave.EnclaveService/ProcessSyncJob"
+	EnclaveService_GetAggregatedMetrics_FullMethodName      = "/enclave.EnclaveService/GetAggregatedMetrics"
+	EnclaveService_GetSnapshotTimeSeries_FullMethodName     = "/enclave.EnclaveService/GetSnapshotTimeSeries"
+	EnclaveService_CreateUserConnection_FullMethodName      = "/enclave.EnclaveService/CreateUserConnection"
+	EnclaveService_GetPerformanceMetrics_FullMethodName     = "/enclave.EnclaveService/GetPerformanceMetrics"
+	EnclaveService_HealthCheck_FullMethodName               = "/enclave.EnclaveService/HealthCheck"
+	EnclaveService_GenerateSignedReport_FullMethodName      = "/enclave.EnclaveService/GenerateSignedReport"
+	EnclaveService_VerifyReportSignature_FullMethodName     = "/enclave.EnclaveService/VerifyReportSignature"
+	EnclaveService_ListConnectionOwnership_FullMethodName   = "/enclave.EnclaveService/ListConnectionOwnership"
+	EnclaveService_RequestOwnershipChallenge_FullMethodName = "/enclave.EnclaveService/RequestOwnershipChallenge"
+	EnclaveService_SubmitOwnershipProof_FullMethodName      = "/enclave.EnclaveService/SubmitOwnershipProof"
 )
 
 // EnclaveServiceClient is the client API for EnclaveService service.
@@ -52,6 +55,12 @@ type EnclaveServiceClient interface {
 	GenerateSignedReport(ctx context.Context, in *ReportRequest, opts ...grpc.CallOption) (*SignedReportResponse, error)
 	// Verify a report signature
 	VerifyReportSignature(ctx context.Context, in *VerifySignatureRequest, opts ...grpc.CallOption) (*VerifySignatureResponse, error)
+	// List how each of the user's connections stands on ownership
+	ListConnectionOwnership(ctx context.Context, in *ConnectionOwnershipRequest, opts ...grpc.CallOption) (*ConnectionOwnershipResponse, error)
+	// Issue the message a wallet signs to prove it controls a connection
+	RequestOwnershipChallenge(ctx context.Context, in *OwnershipChallengeRequest, opts ...grpc.CallOption) (*OwnershipChallengeResponse, error)
+	// Submit the signed challenge
+	SubmitOwnershipProof(ctx context.Context, in *OwnershipProofRequest, opts ...grpc.CallOption) (*OwnershipProofResponse, error)
 }
 
 type enclaveServiceClient struct {
@@ -142,6 +151,36 @@ func (c *enclaveServiceClient) VerifyReportSignature(ctx context.Context, in *Ve
 	return out, nil
 }
 
+func (c *enclaveServiceClient) ListConnectionOwnership(ctx context.Context, in *ConnectionOwnershipRequest, opts ...grpc.CallOption) (*ConnectionOwnershipResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ConnectionOwnershipResponse)
+	err := c.cc.Invoke(ctx, EnclaveService_ListConnectionOwnership_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *enclaveServiceClient) RequestOwnershipChallenge(ctx context.Context, in *OwnershipChallengeRequest, opts ...grpc.CallOption) (*OwnershipChallengeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(OwnershipChallengeResponse)
+	err := c.cc.Invoke(ctx, EnclaveService_RequestOwnershipChallenge_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *enclaveServiceClient) SubmitOwnershipProof(ctx context.Context, in *OwnershipProofRequest, opts ...grpc.CallOption) (*OwnershipProofResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(OwnershipProofResponse)
+	err := c.cc.Invoke(ctx, EnclaveService_SubmitOwnershipProof_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // EnclaveServiceServer is the server API for EnclaveService service.
 // All implementations must embed UnimplementedEnclaveServiceServer
 // for forward compatibility.
@@ -165,6 +204,12 @@ type EnclaveServiceServer interface {
 	GenerateSignedReport(context.Context, *ReportRequest) (*SignedReportResponse, error)
 	// Verify a report signature
 	VerifyReportSignature(context.Context, *VerifySignatureRequest) (*VerifySignatureResponse, error)
+	// List how each of the user's connections stands on ownership
+	ListConnectionOwnership(context.Context, *ConnectionOwnershipRequest) (*ConnectionOwnershipResponse, error)
+	// Issue the message a wallet signs to prove it controls a connection
+	RequestOwnershipChallenge(context.Context, *OwnershipChallengeRequest) (*OwnershipChallengeResponse, error)
+	// Submit the signed challenge
+	SubmitOwnershipProof(context.Context, *OwnershipProofRequest) (*OwnershipProofResponse, error)
 	mustEmbedUnimplementedEnclaveServiceServer()
 }
 
@@ -198,6 +243,15 @@ func (UnimplementedEnclaveServiceServer) GenerateSignedReport(context.Context, *
 }
 func (UnimplementedEnclaveServiceServer) VerifyReportSignature(context.Context, *VerifySignatureRequest) (*VerifySignatureResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method VerifyReportSignature not implemented")
+}
+func (UnimplementedEnclaveServiceServer) ListConnectionOwnership(context.Context, *ConnectionOwnershipRequest) (*ConnectionOwnershipResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListConnectionOwnership not implemented")
+}
+func (UnimplementedEnclaveServiceServer) RequestOwnershipChallenge(context.Context, *OwnershipChallengeRequest) (*OwnershipChallengeResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method RequestOwnershipChallenge not implemented")
+}
+func (UnimplementedEnclaveServiceServer) SubmitOwnershipProof(context.Context, *OwnershipProofRequest) (*OwnershipProofResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SubmitOwnershipProof not implemented")
 }
 func (UnimplementedEnclaveServiceServer) mustEmbedUnimplementedEnclaveServiceServer() {}
 func (UnimplementedEnclaveServiceServer) testEmbeddedByValue()                        {}
@@ -364,6 +418,60 @@ func _EnclaveService_VerifyReportSignature_Handler(srv interface{}, ctx context.
 	return interceptor(ctx, in, info, handler)
 }
 
+func _EnclaveService_ListConnectionOwnership_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ConnectionOwnershipRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnclaveServiceServer).ListConnectionOwnership(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnclaveService_ListConnectionOwnership_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnclaveServiceServer).ListConnectionOwnership(ctx, req.(*ConnectionOwnershipRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _EnclaveService_RequestOwnershipChallenge_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(OwnershipChallengeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnclaveServiceServer).RequestOwnershipChallenge(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnclaveService_RequestOwnershipChallenge_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnclaveServiceServer).RequestOwnershipChallenge(ctx, req.(*OwnershipChallengeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _EnclaveService_SubmitOwnershipProof_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(OwnershipProofRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnclaveServiceServer).SubmitOwnershipProof(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnclaveService_SubmitOwnershipProof_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnclaveServiceServer).SubmitOwnershipProof(ctx, req.(*OwnershipProofRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // EnclaveService_ServiceDesc is the grpc.ServiceDesc for EnclaveService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -402,6 +510,18 @@ var EnclaveService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "VerifyReportSignature",
 			Handler:    _EnclaveService_VerifyReportSignature_Handler,
+		},
+		{
+			MethodName: "ListConnectionOwnership",
+			Handler:    _EnclaveService_ListConnectionOwnership_Handler,
+		},
+		{
+			MethodName: "RequestOwnershipChallenge",
+			Handler:    _EnclaveService_RequestOwnershipChallenge_Handler,
+		},
+		{
+			MethodName: "SubmitOwnershipProof",
+			Handler:    _EnclaveService_SubmitOwnershipProof_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
