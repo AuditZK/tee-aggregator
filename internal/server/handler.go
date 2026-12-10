@@ -52,8 +52,6 @@ func connectCreateFailure(err error) (int, string) {
 	switch {
 	case errors.Is(err, connector.ErrUnknownServer):
 		return http.StatusBadRequest, connector.ErrUnknownServer.Error()
-	case errors.Is(err, connector.ErrCentAccount):
-		return http.StatusBadRequest, connector.ErrCentAccount.Error()
 	case connector.IsIPRestriction(err):
 		return http.StatusBadRequest, connector.ErrIPRestricted.Error()
 	case strings.Contains(err.Error(), "invalid credentials"):
