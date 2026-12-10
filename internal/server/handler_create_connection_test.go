@@ -172,6 +172,12 @@ func TestConnectCreateFailure_Mapping(t *testing.T) {
 			wantMessage: "broker server name not recognized",
 		},
 		{
+			name:        "MT cent account",
+			err:         connector.ErrCentAccount,
+			wantStatus:  http.StatusBadRequest,
+			wantMessage: "cent accounts are not supported",
+		},
+		{
 			name:        "rejected key",
 			err:         errors.New("invalid credentials: bitget API error: Apikey does not exist (code 40037)"),
 			wantStatus:  http.StatusBadRequest,

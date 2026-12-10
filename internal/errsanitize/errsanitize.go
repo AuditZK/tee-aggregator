@@ -41,6 +41,9 @@ const (
 	// MsgUnknownServer is a broker server name the MT bridge cannot place: a
 	// typo or an unsupported broker, which only the holder can correct.
 	MsgUnknownServer = "broker server name not recognized"
+	// MsgCentAccount is an MT account kept in cents: its amounts would read
+	// as a hundred times the dollars.
+	MsgCentAccount = "cent accounts are not supported"
 	// MsgBrokerAccountsChanged is a broker report edited to cover other
 	// accounts than the connection measures; the stored history is kept.
 	MsgBrokerAccountsChanged = "the broker report now covers different accounts than this connection, contact support to include them"
@@ -65,6 +68,7 @@ var categories = []category{
 	// holder typed it, so any later substring could be sitting inside it.
 	{"unknown_server", MsgUnknownServer},
 	{MsgUnknownServer, MsgUnknownServer},
+	{MsgCentAccount, MsgCentAccount},
 	// Ahead of "already exists": an account already measured is not the same
 	// connection twice, and the holder fixes it in the broker's query.
 	{"broker_accounts_changed", MsgBrokerAccountsChanged},
