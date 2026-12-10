@@ -18,7 +18,14 @@ const hyperliquidAPI = "https://api.hyperliquid.xyz"
 type Hyperliquid struct {
 	walletAddress string
 	client        *http.Client
+
+	// cashflowNotes carries the markers the last GetCashflows raised.
+	cashflowNotes noteList
 }
+
+// CapabilityWarnings implements CapabilityWarner with the token movements the
+// last GetCashflows could not value.
+func (h *Hyperliquid) CapabilityWarnings() []string { return h.cashflowNotes.get() }
 
 // NewHyperliquid creates a new Hyperliquid connector.
 func NewHyperliquid(creds *Credentials) *Hyperliquid {
@@ -403,48 +410,213 @@ func (h *Hyperliquid) postInfo(ctx context.Context, body interface{}) (json.RawM
 	return data, nil
 }
 
-// GetCashflows returns deposits/withdrawals from Hyperliquid ledger.
+// GetCashflows returns the ledger movements that cross the equity GetBalance
+// measures: the perp account plus every spot balance, valued. A vault
+// position, staked HYPE, a sub-account and any other address are outside it.
+// Amounts are signed (positive in) and in USD: USDC as is, any other token at
+// its current USDC mid price, as GetBalance values it. The classification is
+// the history rebuilder's, so live days and rebuilt days book the same
+// movement the same way.
 func (h *Hyperliquid) GetCashflows(ctx context.Context, since time.Time) ([]*Cashflow, error) {
 	type ledgerRow struct {
-		Time  int64  `json:"time"`
-		Hash  string `json:"hash"`
-		Delta struct {
-			Type string `json:"type"`
-			Usdc string `json:"usdc"`
-		} `json:"delta"`
+		Time  int64           `json:"time"`
+		Hash  string          `json:"hash"`
+		Delta json.RawMessage `json:"delta"`
 	}
 	updates, err := hlInfoPaged(ctx, h, "userNonFundingLedgerUpdates", since, func(r ledgerRow) hlPagedKey {
-		return hlPagedKey{time: r.Time, id: r.Hash + "|" + r.Delta.Type + "|" + r.Delta.Usdc}
+		return hlPagedKey{time: r.Time, id: r.Hash + "|" + string(r.Delta)}
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	var cashflows []*Cashflow
+	var crossings []hlCrossing
 	for _, u := range updates {
-		ts := time.UnixMilli(u.Time).UTC()
-		amount, _ := strconv.ParseFloat(u.Delta.Usdc, 64)
-		if amount == 0 {
-			continue
-		}
-
-		switch u.Delta.Type {
-		case "deposit":
-			cashflows = append(cashflows, &Cashflow{
-				Amount:    math.Abs(amount),
-				Currency:  "USDC",
-				Timestamp: ts,
-			})
-		case "withdraw":
-			cashflows = append(cashflows, &Cashflow{
-				Amount:    -math.Abs(amount),
-				Currency:  "USDC",
-				Timestamp: ts,
-			})
-		}
+		crossings = append(crossings, hlCrossingsFromDelta(time.UnixMilli(u.Time).UTC(), u.Delta, h.walletAddress)...)
 	}
 
+	// Price map only when a token other than a USD stablecoin crossed. Without
+	// it those crossings are left out and named; the USDC ones still count.
+	var prices map[string]float64
+	for _, c := range crossings {
+		if c.token != "" && !IsStablecoinUSD(c.token) {
+			if pm, perr := h.fetchSpotPriceMap(ctx); perr == nil {
+				prices = pm
+			}
+			break
+		}
+	}
+	unpriced := unpricedAssets{}
+	var cashflows []*Cashflow
+	for _, c := range crossings {
+		usd := c.usd
+		if c.token != "" {
+			switch px := prices[c.token]; {
+			case IsStablecoinUSD(c.token):
+				usd = c.size
+			case px > 0:
+				usd = c.size * px
+			default:
+				unpriced.add(c.token)
+				continue
+			}
+		}
+		if usd != 0 {
+			cashflows = append(cashflows, &Cashflow{Amount: usd, Currency: "USDC", Timestamp: c.t})
+		}
+	}
+	h.cashflowNotes.set(unpriced.markers("hyperliquid"))
 	return cashflows, nil
+}
+
+// hlCrossing is one movement across the perimeter: a USD amount, or a signed
+// quantity of a spot token still to be valued.
+type hlCrossing struct {
+	t     time.Time
+	usd   float64
+	token string
+	size  float64
+}
+
+// hlCrossingsFromDelta turns one userNonFundingLedgerUpdates delta into the
+// perimeter crossings it makes: none for a move inside the account, one for a
+// plain transfer, two for a token sent with a fee paid in USDC. Unknown types
+// cross nothing. It follows the history rebuilder's ledgerEntriesFromDelta:
+//
+//   - deposit in, withdraw out with its fee;
+//   - internalTransfer, subAccountTransfer, spotTransfer and send are flows
+//     when the other end is another address, nothing between the wallet's own
+//     dexes; the sender pays the fee;
+//   - vaultDeposit and vaultCreate (with its fee) out, vaultWithdraw in;
+//   - spotGenesis brings a token in;
+//   - staking, matched by shape (isDeposit and "stak" in the type), moves HYPE
+//     out of or back into the spot balance;
+//   - accountClassTransfer (perp <-> spot) and everything else: nothing.
+func hlCrossingsFromDelta(ts time.Time, raw json.RawMessage, wallet string) []hlCrossing {
+	var d struct {
+		Type            string `json:"type"`
+		Usdc            string `json:"usdc"`
+		NetWithdrawnUsd string `json:"netWithdrawnUsd"`
+		RequestedUsd    string `json:"requestedUsd"`
+		User            string `json:"user"`
+		Destination     string `json:"destination"`
+		Token           string `json:"token"`
+		Amount          string `json:"amount"`
+		Fee             string `json:"fee"`
+		FeeToken        string `json:"feeToken"`
+		IsDeposit       *bool  `json:"isDeposit"`
+	}
+	if json.Unmarshal(raw, &d) != nil {
+		return nil
+	}
+	num := func(v string) float64 { x, _ := strconv.ParseFloat(v, 64); return x }
+	cash := func(amount float64) []hlCrossing {
+		if amount == 0 {
+			return nil
+		}
+		return []hlCrossing{{t: ts, usd: amount}}
+	}
+	token := func(sym string, size float64) []hlCrossing {
+		if sym == "" || size == 0 {
+			return nil
+		}
+		return []hlCrossing{{t: ts, token: sym, size: size}}
+	}
+	// usdcFee is the fee this account pays in USDC; a fee charged in the
+	// native token is too small to value and is left out.
+	usdcFee := func() float64 {
+		if d.FeeToken != "" && !strings.EqualFold(d.FeeToken, "USDC") {
+			return 0
+		}
+		return math.Abs(num(d.Fee))
+	}
+	// direction is +1 when the movement arrives from another address, -1 when
+	// it leaves for one, 0 when both ends are this wallet or it cannot be told.
+	direction := func() float64 {
+		fromMe, toMe := strings.EqualFold(d.User, wallet), strings.EqualFold(d.Destination, wallet)
+		switch {
+		case fromMe && !toMe && d.Destination != "":
+			return -1
+		case toMe && !fromMe && d.User != "":
+			return 1
+		}
+		return 0
+	}
+	sent := func(amount float64) []hlCrossing { return cash(-(amount + usdcFee())) }
+
+	switch d.Type {
+	case "deposit":
+		if v := math.Abs(num(d.Usdc)); v > 0 {
+			return cash(v)
+		}
+	case "withdraw":
+		v := math.Abs(num(d.NetWithdrawnUsd))
+		if v == 0 {
+			v = math.Abs(num(d.Usdc))
+		}
+		if v > 0 {
+			return sent(v)
+		}
+	case "internalTransfer", "subAccountTransfer":
+		switch direction() {
+		case -1:
+			return sent(num(d.Usdc))
+		case 1:
+			return cash(num(d.Usdc))
+		}
+	case "spotTransfer", "send":
+		dir := direction()
+		if dir == 0 {
+			return nil // between this wallet's own dexes
+		}
+		if strings.EqualFold(d.Token, "USDC") || d.Token == "" && d.Usdc != "" {
+			amt := num(d.Amount)
+			if amt == 0 {
+				amt = num(d.Usdc)
+			}
+			if dir < 0 {
+				return sent(amt)
+			}
+			return cash(amt)
+		}
+		out := token(hlTokenSymbol(d.Token), dir*num(d.Amount))
+		if dir < 0 {
+			out = append(out, cash(-usdcFee())...)
+		}
+		return out
+	case "vaultDeposit":
+		return cash(-num(d.Usdc))
+	case "vaultCreate":
+		return sent(num(d.Usdc))
+	case "vaultWithdraw":
+		v := num(d.NetWithdrawnUsd)
+		if v == 0 {
+			v = num(d.RequestedUsd)
+		}
+		return cash(v)
+	case "spotGenesis":
+		return token(hlTokenSymbol(d.Token), num(d.Amount))
+	}
+	// Staking moves HYPE between the spot balance and the staking balance;
+	// the second is outside the perimeter. Matched on shape rather than on a
+	// type name the API does not document.
+	if d.IsDeposit != nil && d.Token != "" && strings.Contains(strings.ToLower(d.Type), "stak") {
+		size := num(d.Amount)
+		if *d.IsDeposit {
+			size = -size
+		}
+		return token(hlTokenSymbol(d.Token), size)
+	}
+	return nil
+}
+
+// hlTokenSymbol strips the ":0x..." token id Hyperliquid appends to some token
+// names in ledger rows ("HYPE:0x0d01dc56...").
+func hlTokenSymbol(s string) string {
+	if i := strings.IndexByte(s, ':'); i > 0 {
+		s = s[:i]
+	}
+	return strings.ToUpper(strings.TrimSpace(s))
 }
 
 // GetBalanceByMarket returns per-market equity (swap for perps, spot if available).
