@@ -92,20 +92,36 @@ func TestLighterTestConnectionAcceptsATokenTheVenueAccepts(t *testing.T) {
 	}
 }
 
-func TestLighterTestConnectionRefusesAnUnrecognisedAnswer(t *testing.T) {
-	for name, body := range map[string]string{
-		"error code in a 200": `{"code":20013,"message":"invalid auth"}`,
-		"empty object":        `{}`,
-		"not json":            `<html></html>`,
+func TestLighterTestConnectionRefusesAnAuthCodeInA200(t *testing.T) {
+	srv := newLighterTokenServer(t, lighterTestAccount, func(w http.ResponseWriter) {
+		_, _ = w.Write([]byte(`{"code":20013,"message":"invalid auth"}`))
+	})
+	err := lighterAt(srv.URL).TestConnection(context.Background())
+	if err == nil {
+		t.Fatal("connection accepted")
+	}
+	if errors.Is(err, ErrTransient) {
+		t.Errorf("classified transient: %v", err)
+	}
+}
+
+// An answer that is neither a success nor an authentication refusal defers
+// the check rather than blaming the user's token.
+func TestLighterTestConnectionDefersAnUnrecognisedAnswer(t *testing.T) {
+	for name, write := range map[string]func(http.ResponseWriter){
+		"empty object":        func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{}`)) },
+		"not json":            func(w http.ResponseWriter) { _, _ = w.Write([]byte(`<html></html>`)) },
+		"other code in a 200": func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{"code":22403,"message":"time range"}`)) },
+		"400 parameter error": func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"code":22403,"message":"time range exceeds maximum"}`))
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			srv := newLighterTokenServer(t, lighterTestAccount, func(w http.ResponseWriter) { _, _ = w.Write([]byte(body)) })
+			srv := newLighterTokenServer(t, lighterTestAccount, write)
 			err := lighterAt(srv.URL).TestConnection(context.Background())
-			if err == nil {
-				t.Fatal("connection accepted")
-			}
-			if errors.Is(err, ErrTransient) {
-				t.Errorf("classified transient: %v", err)
+			if err == nil || !errors.Is(err, ErrTransient) {
+				t.Fatalf("unrecognised answer = %v, want ErrTransient", err)
 			}
 		})
 	}

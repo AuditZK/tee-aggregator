@@ -218,9 +218,9 @@ func (s *HandoffServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 5. Verify report_data binds the nonce + ECIES pubkey + signing pk
-	//    + TLS fingerprint. Same construction the production attestation
-	//    flow uses, so we get cryptographic proof that the response will
-	//    only be decryptable inside the successor's TEE.
+	//    + TLS fingerprint, with the construction the production attestation
+	//    flow uses. The binding counts only once the report carrying it has
+	//    been verified against the silicon signature (step 6).
 	expectedReportData := computeExpectedReportData(req.Attestation, nonceBytes)
 	if !constantTimeStringsEqualLowerHex(req.Attestation.Attestation.ReportData, expectedReportData) {
 		s.logRejection(logger, "report_data mismatch", fmt.Errorf("got=%s want=%s",

@@ -135,7 +135,7 @@ func linkLighter(ctx context.Context, s *OwnershipService, account, signer strin
 		}
 		return OwnershipMethodWalletSignature, nil
 	}
-	if !strings.HasPrefix(account, "ro:") {
+	if !strings.HasPrefix(strings.TrimSpace(account), "ro:") {
 		return "", ErrOwnershipNotControlled
 	}
 	conn, err := s.conns.venueConnector("lighter", account)

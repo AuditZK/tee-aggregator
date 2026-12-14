@@ -110,23 +110,42 @@ func (l *Lighter) verifyAuthToken(ctx context.Context, accountIndex int) error {
 		"start_timestamp": strconv.FormatInt(start.UnixMilli(), 10),
 		"end_timestamp":   strconv.FormatInt(end.UnixMilli(), 10),
 	}, l.authToken)
+	// Only an explicit authentication refusal (HTTP 401/403 or code 20013)
+	// rejects the token. Any other answer is read as the check not having run:
+	// the connection is then saved with its validation deferred, which costs
+	// nothing on ownership, since a token proves nothing without a signature.
 	if err != nil {
 		if errors.Is(err, ErrTransient) {
 			return err
 		}
-		return fmt.Errorf("lighter: invalid credentials: token refused for account %d: %w", accountIndex, err)
+		if lighterAuthRefused(err.Error()) {
+			return fmt.Errorf("lighter: invalid credentials: token refused for account %d: %w", accountIndex, err)
+		}
+		return fmt.Errorf("%w: lighter token check inconclusive: %w", ErrTransient, err)
 	}
 	var resp struct {
 		Code    int    `json:"code"`
 		DataURL string `json:"data_url"`
 	}
 	if err := json.Unmarshal(data, &resp); err != nil {
-		return fmt.Errorf("lighter: invalid credentials: unreadable token check response: %w", err)
+		return fmt.Errorf("%w: lighter token check inconclusive: unreadable response: %w", ErrTransient, err)
 	}
 	if resp.Code == http.StatusOK || resp.Code == 22504 || resp.DataURL != "" {
 		return nil
 	}
-	return fmt.Errorf("lighter: invalid credentials: token refused for account %d (code=%d)", accountIndex, resp.Code)
+	if resp.Code == lighterCodeInvalidAuth {
+		return fmt.Errorf("lighter: invalid credentials: token refused for account %d (code=%d)", accountIndex, resp.Code)
+	}
+	return fmt.Errorf("%w: lighter token check inconclusive (code=%d)", ErrTransient, resp.Code)
+}
+
+// lighterCodeInvalidAuth is the code Lighter answers a token it does not accept.
+const lighterCodeInvalidAuth = 20013
+
+func lighterAuthRefused(msg string) bool {
+	return strings.Contains(msg, "lighter API error 401") ||
+		strings.Contains(msg, "lighter API error 403") ||
+		strings.Contains(msg, strconv.Itoa(lighterCodeInvalidAuth))
 }
 
 // AccountOwner returns the L1 address, lowercased, that controls the account
