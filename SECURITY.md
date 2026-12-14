@@ -180,8 +180,7 @@ on the connection (`ownership_proved_at`, `ownership_method`, migration 023):
 
 The proof is written only while the connection's encrypted API key is still
 the one it was checked against. Any credential write on an existing row clears
-it: the OAuth token rotation (`UpdateOAuthTokens`) and the
-`cmd/admin-update-creds` tool. Re-encryption under a new DEK
+it, including the OAuth token rotation (`UpdateOAuthTokens`). Re-encryption under a new DEK
 (`RebindCredentials`) keeps the same plaintext and keeps the proof. Calls are
 rate-limited per user (burst 10, one token per 30 s, bounded tracker). The
 address, the message and the signature never reach a log.
@@ -380,8 +379,7 @@ weakening the trust model:
     `POST /api/v1/admin/handoff`)
   - Client: `internal/bootstrap/handoff_client.go` (called from
     `cmd/enclave/main.go` when `HANDOFF_PEER_URL` is set)
-  - Tooling: `cmd/release-sign` (operator) and
-    `cmd/admin-export-master-key` (one-shot for v0→v1 migration)
+  - Tooling: `cmd/release-sign` (operator)
 
 - See [doc/RELEASE_PROCEDURE.md](doc/RELEASE_PROCEDURE.md) for the
   steady-state release workflow and

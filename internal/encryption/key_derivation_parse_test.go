@@ -118,36 +118,6 @@ func TestIsHardwareKey(t *testing.T) {
 	}
 }
 
-// ExportRawMasterKeyForLegacyMigration returns a copy — verify we cannot
-// mutate the underlying master key via the returned slice.
-func TestExportRawMasterKeyForLegacyMigration_ReturnsCopy(t *testing.T) {
-	master := bytes.Repeat([]byte{0xAB}, 32)
-	s := &KeyDerivationService{masterKey: master}
-
-	got, err := ExportRawMasterKeyForLegacyMigration(s)
-	if err != nil {
-		t.Fatalf("export: %v", err)
-	}
-	if !bytes.Equal(got, master) {
-		t.Fatal("exported bytes must equal master")
-	}
-
-	// Mutate the returned copy — must not affect the service.
-	got[0] = 0xFF
-	if s.masterKey[0] == 0xFF {
-		t.Fatal("returned slice was not a copy")
-	}
-}
-
-func TestExportRawMasterKeyForLegacyMigration_NilSafe(t *testing.T) {
-	if _, err := ExportRawMasterKeyForLegacyMigration(nil); err == nil {
-		t.Fatal("nil receiver should return an error")
-	}
-	if _, err := ExportRawMasterKeyForLegacyMigration(&KeyDerivationService{}); err == nil {
-		t.Fatal("empty masterKey should return an error")
-	}
-}
-
 // WrapKey + UnwrapKey round-trip via the AES-GCM path. Tests that both
 // sides agree on the layout (base64 ciphertext / iv / auth tag).
 func TestWrapUnwrapKey_RoundTrip(t *testing.T) {

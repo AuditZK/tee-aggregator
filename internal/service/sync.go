@@ -404,8 +404,8 @@ func reconstructsEverySync(exchange string) bool {
 // capital flows from the settled-balance residual rather than trusting the
 // broker's cashflow report alone (see doc/plan-balance-reconciled-cashflow.md).
 // An exchange belongs here only once its ledger is proven complete — realized
-// P&L + charges reconcile to ~0 residual over an account's life (the
-// cmd/ig-probe gate) — otherwise an under-reported fee would surface as a
+// P&L + charges reconcile to ~0 residual over an account's life —
+// otherwise an under-reported fee would surface as a
 // phantom withdrawal. IG earns it: its demo top-ups appear in NO transaction
 // endpoint, so only the balance reveals them. Add others one at a time, each
 // after its own reconciliation check. A demo connection is stored as ig_demo.
