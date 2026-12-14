@@ -421,7 +421,7 @@ message ConnectionOwnership {
   string exchange = 1;
   string label = 2;
   string ownership = 3;       // "credentialed", "proven" or "unproven"
-  string method = 4;          // "wallet_signature", "master_signature", "derived_owner_signature", "owner_signature", "credential" or ""
+  string method = 4;          // "wallet_signature", "master_signature", "derived_owner_signature", "owner_signature" or ""
   string proved_at = 5;       // RFC 3339, empty when no proof is stored
   bool proof_supported = 6;   // a wallet signature can prove this connection
 }

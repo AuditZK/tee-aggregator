@@ -124,7 +124,7 @@ func (f *fakeOwnershipStore) recordOwnershipProof(_ context.Context, conn *repos
 }
 
 func (f *fakeOwnershipStore) venueConnector(exchange, _ string) (connector.Connector, error) {
-	if exchange == "predictfun" && f.owners != nil {
+	if (exchange == "predictfun" || exchange == "lighter") && f.owners != nil {
 		return f.owners, nil
 	}
 	if f.venue == nil {
@@ -320,13 +320,56 @@ func TestProveLighterL1(t *testing.T) {
 	}
 }
 
-func TestLighterTokenNeedsNoSignature(t *testing.T) {
-	store := &fakeOwnershipStore{}
-	store.add("conn-lt-1", testOwner, "lighter", "main", "ro:1234:single:1900000000:synthetic")
+const lighterSyntheticToken = "ro:1234:single:1900000000:synthetic"
+
+// A token-form Lighter connection is proven like an address-form one: by the
+// wallet that controls the account the token names.
+func TestProveLighterTokenBySignerOfTheIndexedAccount(t *testing.T) {
+	w := newTestWallet(t)
+	owners := &fakeAccountOwner{owner: strings.ToUpper(w.address[:2]) + strings.ToUpper(w.address[2:])}
+	store := &fakeOwnershipStore{owners: owners}
+	store.add("conn-lt-1", testOwner, "lighter", "main", lighterSyntheticToken)
 	s, _ := newTestOwnershipService(t, store)
 
-	_, err := s.Challenge(context.Background(), testOwner, "lighter", "main", newTestWallet(t).address)
-	assertCode(t, err, OwnershipCodeNotApplicable)
+	msg, sig := challengeAndSign(t, s, w, "lighter", "main")
+	got, err := s.Prove(context.Background(), testOwner, "lighter", "main", msg, sig)
+	if err != nil {
+		t.Fatalf("Prove: %v", err)
+	}
+	if got.Method != OwnershipMethodWalletSignature || got.Ownership != signing.OwnershipProven {
+		t.Fatalf("Prove = %+v", got)
+	}
+	if store.recorded["conn-lt-1"] != OwnershipMethodWalletSignature {
+		t.Errorf("recorded = %v", store.recorded)
+	}
+}
+
+func TestProveLighterTokenRefusesAnotherSigner(t *testing.T) {
+	cases := []struct {
+		name   string
+		owners *fakeAccountOwner
+		code   string
+	}{
+		{"other wallet", &fakeAccountOwner{owner: newTestWallet(t).address}, OwnershipCodeSignerNotOwner},
+		{"no owner read", &fakeAccountOwner{owner: ""}, OwnershipCodeSignerNotOwner},
+		{"account not found", &fakeAccountOwner{err: errors.New("lighter: no account found")}, OwnershipCodeSignerNotOwner},
+		{"venue down", &fakeAccountOwner{err: fmt.Errorf("%w: lighter API error 503", connector.ErrTransient)}, OwnershipCodeVenueUnreachable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newTestWallet(t)
+			store := &fakeOwnershipStore{owners: tc.owners}
+			store.add("conn-lt-1", testOwner, "lighter", "main", lighterSyntheticToken)
+			s, _ := newTestOwnershipService(t, store)
+
+			msg, sig := challengeAndSign(t, s, w, "lighter", "main")
+			_, err := s.Prove(context.Background(), testOwner, "lighter", "main", msg, sig)
+			assertCode(t, err, tc.code)
+			if len(store.recorded) != 0 {
+				t.Errorf("recorded = %v", store.recorded)
+			}
+		})
+	}
 }
 
 func TestProvePolymarket(t *testing.T) {
@@ -481,7 +524,7 @@ func TestEveryWalletVenueHasAnOwnershipRule(t *testing.T) {
 		if _, ok := walletLinks[normalizeExchange(venue)]; !ok {
 			t.Errorf("wallet venue %s has no ownership rule", venue)
 		}
-		if !proofSupported(venue, "0x00000000000000000000000000000000000000aa") {
+		if !proofSupported(venue) {
 			t.Errorf("proof not supported for wallet venue %s", venue)
 		}
 	}

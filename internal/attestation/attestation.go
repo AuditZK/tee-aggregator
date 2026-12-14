@@ -285,10 +285,18 @@ func (s *Service) fetchSevSnpAttestation(ctx context.Context, nonce []byte) (*Se
 // happens to collide with a different split can never produce identical
 // report_data. Mirrored in pkg/reportverify.expectedReportData.
 func (s *Service) buildReportData(nonce []byte) string {
+	return ReportDataDigest(s.tlsFingerprint, s.e2ePublicKey, s.signingPubKey, nonce)
+}
+
+// ReportDataDigest is the lower-case hex SHA-256 digest buildReportData puts
+// in the first 32 bytes of REPORT_DATA. Exported so every in-repo consumer
+// that recomputes the binding (the key handoff server) shares this one
+// implementation of the layout.
+func ReportDataDigest(tlsFingerprint, e2ePublicKey, signingPublicKey string, nonce []byte) string {
 	h := sha256.New()
-	writeLenPrefixed(h, []byte(s.tlsFingerprint))
-	writeLenPrefixed(h, []byte(s.e2ePublicKey))
-	writeLenPrefixed(h, []byte(s.signingPubKey))
+	writeLenPrefixed(h, []byte(tlsFingerprint))
+	writeLenPrefixed(h, []byte(e2ePublicKey))
+	writeLenPrefixed(h, []byte(signingPublicKey))
 	writeLenPrefixed(h, nonce) // nil nonce ⇒ writes 8 zero bytes, still domain-separated
 	return hex.EncodeToString(h.Sum(nil))
 }

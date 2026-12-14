@@ -2,7 +2,6 @@ package bootstrap
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -231,9 +230,8 @@ func (s *HandoffServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 6. Verify the SEV-SNP attestation chain itself (silicon signature,
-	//    VCEK, etc.). We DON'T check measurement allowlist here because we
-	//    already did it via SignedAllowlist above. Skip the strict measurement
-	//    check by passing a fake report shape that doesn't trigger it.
+	//    VCEK). Refuses every request until a raw report is verified here;
+	//    see verifyAttestationChain.
 	if err := s.verifyAttestationChain(r.Context(), req.Attestation); err != nil {
 		s.logRejection(logger, "verify attestation chain", err)
 		writeJSON(w, http.StatusForbidden, HandoffErrorResponse{Error: "attestation rejected", RequestID: requestID})
@@ -302,53 +300,24 @@ func (s *HandoffServer) acceptNonce(nonceHex string) bool {
 	return true
 }
 
-// computeExpectedReportData replicates internal/attestation.buildReportData
-// so we can compare byte-for-byte against what the successor put in its
-// attestation. Pulled into a free function to keep the dependency
-// directional (bootstrap → attestation, not the reverse).
-//
-// Layout: SHA-256 of length-prefixed concatenation of:
-//
-//	tls_fingerprint_hex || e2e_pubkey_pem || signing_pubkey || nonce
-//
-// followed by 32 bytes of zeros — matches the snpguest 64-byte report_data
-// field convention used everywhere else in this codebase.
+// computeExpectedReportData returns the REPORT_DATA a successor's attestation
+// must carry: attestation.ReportDataDigest over (tls fingerprint, e2e pubkey,
+// signing pubkey, nonce), the same function the enclave uses when it builds
+// its own report, followed by 32 zero bytes to fill SEV-SNP's 64-byte field.
+// Lower-case hex.
 func computeExpectedReportData(report *attestation.AttestationReport, nonce []byte) string {
-	h := sha256.New()
+	var tlsFP, e2ePub, signingPub string
 	if report.TLSBinding != nil {
-		writeLenPrefixed(h, []byte(report.TLSBinding.Fingerprint))
-	} else {
-		writeLenPrefixed(h, nil)
+		tlsFP = report.TLSBinding.Fingerprint
 	}
 	if report.E2EEncryption != nil {
-		writeLenPrefixed(h, []byte(report.E2EEncryption.PublicKey))
-	} else {
-		writeLenPrefixed(h, nil)
+		e2ePub = report.E2EEncryption.PublicKey
 	}
 	if report.ReportSigning != nil {
-		writeLenPrefixed(h, []byte(report.ReportSigning.PublicKey))
-	} else {
-		writeLenPrefixed(h, nil)
+		signingPub = report.ReportSigning.PublicKey
 	}
-	if len(nonce) > 0 {
-		writeLenPrefixed(h, nonce)
-	}
-	digest := h.Sum(nil)
-
-	// snpguest reportData is 64 bytes; we use 32 bytes of digest + 32
-	// bytes of zero pad, encoded as lower-case hex, matching the
-	// existing attestation flow.
-	padded := make([]byte, 64)
-	copy(padded, digest)
-	return strings.ToLower(hex.EncodeToString(padded))
-}
-
-func writeLenPrefixed(h io.Writer, b []byte) {
-	var l [4]byte
-	n := uint32(len(b))
-	l[0], l[1], l[2], l[3] = byte(n>>24), byte(n>>16), byte(n>>8), byte(n)
-	_, _ = h.Write(l[:])
-	_, _ = h.Write(b)
+	digest := attestation.ReportDataDigest(tlsFP, e2ePub, signingPub, nonce)
+	return digest + strings.Repeat("0", len(digest))
 }
 
 func constantTimeStringsEqualLowerHex(a, b string) bool {
@@ -364,31 +333,23 @@ func constantTimeStringsEqualLowerHex(a, b string) bool {
 	return diff == 0
 }
 
-// verifyAttestationChain runs the SEV-SNP signature + VCEK check. We
-// cannot reuse pkg/reportverify.Verifier directly because its public
-// Verify() method takes a SignedReport, not a raw AttestationReport.
-// Instead we do the parts that matter for handoff: the SEV-SNP report
-// must be present, sev-snp platform, attested=true, vcek-verified
-// (or VCEKChecker invoked).
+// ErrRawReportVerificationRequired is returned for every handoff request until
+// the server verifies a raw SEV-SNP report and its VCEK certificate chain
+// itself. The JSON attestation a successor sends carries its verification
+// outcome as booleans the successor sets, which proves nothing to this side.
+var ErrRawReportVerificationRequired = errors.New("handoff disabled: raw SEV-SNP report and VCEK chain verification is required before the master key can be released")
+
+// verifyAttestationChain must establish that the successor's report was
+// signed by AMD silicon (VCEK chained to ARK/ASK) and take measurement and
+// report_data from that signed report. The request carries no raw report, and
+// the repository has no in-process verifier for one, so it refuses every
+// request. Caller-supplied flags (verified, vcek_verified,
+// report_data_bound_to_request) are deliberately not consulted.
 func (s *HandoffServer) verifyAttestationChain(_ context.Context, report *attestation.AttestationReport) error {
 	if report == nil || report.Attestation == nil {
 		return errors.New("attestation block missing")
 	}
-	if !strings.EqualFold(report.Platform, attestation.PlatformSevSnp) {
-		return fmt.Errorf("platform=%q (need sev-snp)", report.Platform)
-	}
-	if !report.Attestation.Verified {
-		return errors.New("attestation.verified = false")
-	}
-	// VCEK check is delegated. The reportverify Verifier carries the
-	// VCEKChecker; if not configured, we trust the in-report flag.
-	if !report.Attestation.VcekVerified {
-		return errors.New("vcek_verified = false (refuse to trust unattested chain)")
-	}
-	if !report.Attestation.ReportDataBoundToRequest {
-		return errors.New("report_data not bound to request (snpguest --random fallback)")
-	}
-	return nil
+	return ErrRawReportVerificationRequired
 }
 
 func (s *HandoffServer) logRejection(logger *zap.Logger, step string, err error) {

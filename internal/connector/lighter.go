@@ -77,9 +77,70 @@ func (l *Lighter) DetectIsPaper(_ context.Context) (bool, error) {
 	return false, nil
 }
 
+// TestConnection reads the account and, for the token form, checks the token
+// against the venue. The account endpoint is public and takes no token, so a
+// successful read alone says nothing about the token: it is sent to an
+// authenticated endpoint for the account it names, and anything but an
+// accepted answer refuses the connection.
 func (l *Lighter) TestConnection(ctx context.Context) error {
-	_, err := l.GetBalance(ctx)
-	return err
+	account, err := l.fetchAccount(ctx)
+	if err != nil {
+		return err
+	}
+	if l.authToken == "" {
+		return nil
+	}
+	if l.accountIndex == nil || account.Index != *l.accountIndex {
+		return errors.New("lighter: invalid credentials: token account does not match the account read")
+	}
+	return l.verifyAuthToken(ctx, account.Index)
+}
+
+// verifyAuthToken asks /api/v1/export, the endpoint the token exists for, for
+// an empty one-minute window of the account. The venue checks the token's
+// signature and its binding to account_index before answering. Network
+// failures, 429 and 5xx stay ErrTransient; every other refusal is a
+// credential failure.
+func (l *Lighter) verifyAuthToken(ctx context.Context, accountIndex int) error {
+	end := time.Now().UTC()
+	start := end.Add(-time.Minute)
+	data, err := l.request(ctx, "/api/v1/export", map[string]string{
+		"type":            "trade",
+		"account_index":   strconv.Itoa(accountIndex),
+		"start_timestamp": strconv.FormatInt(start.UnixMilli(), 10),
+		"end_timestamp":   strconv.FormatInt(end.UnixMilli(), 10),
+	}, l.authToken)
+	if err != nil {
+		if errors.Is(err, ErrTransient) {
+			return err
+		}
+		return fmt.Errorf("lighter: invalid credentials: token refused for account %d: %w", accountIndex, err)
+	}
+	var resp struct {
+		Code    int    `json:"code"`
+		DataURL string `json:"data_url"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return fmt.Errorf("lighter: invalid credentials: unreadable token check response: %w", err)
+	}
+	if resp.Code == http.StatusOK || resp.Code == 22504 || resp.DataURL != "" {
+		return nil
+	}
+	return fmt.Errorf("lighter: invalid credentials: token refused for account %d (code=%d)", accountIndex, resp.Code)
+}
+
+// AccountOwner returns the L1 address, lowercased, that controls the account
+// this connector tracks, read from the public account endpoint. The account
+// argument is ignored: the connector already holds the account it tracks.
+func (l *Lighter) AccountOwner(ctx context.Context, _ string) (string, error) {
+	account, err := l.fetchAccount(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !lighterL1Address.MatchString(account.L1Address) {
+		return "", nil
+	}
+	return strings.ToLower(account.L1Address), nil
 }
 
 func (l *Lighter) GetBalance(ctx context.Context) (*Balance, error) {

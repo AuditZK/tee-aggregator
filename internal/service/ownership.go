@@ -14,14 +14,13 @@ import (
 	"go.uber.org/zap"
 )
 
-// How a wallet venue connection was shown to belong to its holder. All but
-// credential are stored with the proof; credential is read off the credential form.
+// How a wallet venue connection was shown to belong to its holder, stored with
+// the proof.
 const (
 	OwnershipMethodWalletSignature       = "wallet_signature"
 	OwnershipMethodMasterSignature       = "master_signature"
 	OwnershipMethodDerivedOwnerSignature = "derived_owner_signature"
 	OwnershipMethodOwnerSignature        = "owner_signature"
-	OwnershipMethodCredential            = "credential"
 )
 
 var (
@@ -125,9 +124,37 @@ func linkHyperliquid(ctx context.Context, s *OwnershipService, account, signer s
 	return "", ErrOwnershipNotControlled
 }
 
-func linkLighter(_ context.Context, _ *OwnershipService, account, signer string) (string, error) {
-	tracked, err := ownership.NormalizeAddress(account)
-	if err != nil || signer != tracked {
+// A Lighter account is tracked by its L1 address, or by a read-only token that
+// names an account index. For the token form, the L1 address that controls the
+// indexed account is read from the venue's public account endpoint; the token
+// itself proves nothing here.
+func linkLighter(ctx context.Context, s *OwnershipService, account, signer string) (string, error) {
+	if tracked, err := ownership.NormalizeAddress(account); err == nil {
+		if signer != tracked {
+			return "", ErrOwnershipNotControlled
+		}
+		return OwnershipMethodWalletSignature, nil
+	}
+	if !strings.HasPrefix(account, "ro:") {
+		return "", ErrOwnershipNotControlled
+	}
+	conn, err := s.conns.venueConnector("lighter", account)
+	if err != nil {
+		return "", fmt.Errorf("create lighter connector: %w", err)
+	}
+	reader, ok := conn.(connector.AccountOwnerReader)
+	if !ok {
+		return "", ErrOwnershipNotControlled
+	}
+	owner, err := reader.AccountOwner(ctx, account)
+	if err != nil {
+		if errors.Is(err, connector.ErrTransient) {
+			return "", ErrOwnershipVenueUnreachable
+		}
+		return "", ErrOwnershipNotControlled
+	}
+	controller, err := ownership.NormalizeAddress(owner)
+	if err != nil || controller != signer {
 		return "", ErrOwnershipNotControlled
 	}
 	return OwnershipMethodWalletSignature, nil
@@ -183,18 +210,13 @@ func linkPredictFun(ctx context.Context, s *OwnershipService, account, signer st
 	return OwnershipMethodOwnerSignature, nil
 }
 
-// credentialProvesOwnership reports whether a connection's credential could
-// only have come from the account holder: a Lighter read-only token is signed
-// by the account's own key, where its other form is a bare public address.
-func credentialProvesOwnership(exchange, apiKey string) bool {
-	return normalizeExchange(exchange) == "lighter" && strings.HasPrefix(strings.TrimSpace(apiKey), "ro:")
-}
-
 // proofSupported reports whether a wallet signature can prove a connection.
-func proofSupported(exchange, apiKey string) bool {
+// Every wallet venue goes through the signature, whatever form its credential
+// takes: a stored credential is never itself read as proof of ownership.
+func proofSupported(exchange string) bool {
 	venue := normalizeExchange(exchange)
 	_, ok := walletLinks[venue]
-	return ok && signing.IsWalletVenue(venue) && !credentialProvesOwnership(venue, apiKey)
+	return ok && signing.IsWalletVenue(venue)
 }
 
 // ownershipStore is what OwnershipService needs from the connections.
@@ -339,9 +361,6 @@ func (s *OwnershipService) resolve(ctx context.Context, userUID, exchange, label
 	account, err := s.conns.trackedAccount(conn)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("open connection: %w", err)
-	}
-	if credentialProvesOwnership(venue, account) {
-		return nil, "", nil, ErrOwnershipNotApplicable
 	}
 	return conn, account, link, nil
 }

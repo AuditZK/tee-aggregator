@@ -2510,7 +2510,7 @@ type ConnectionOwnership struct {
 	Exchange       string                 `protobuf:"bytes,1,opt,name=exchange,proto3" json:"exchange,omitempty"`
 	Label          string                 `protobuf:"bytes,2,opt,name=label,proto3" json:"label,omitempty"`
 	Ownership      string                 `protobuf:"bytes,3,opt,name=ownership,proto3" json:"ownership,omitempty"`                                  // "credentialed", "proven" or "unproven"
-	Method         string                 `protobuf:"bytes,4,opt,name=method,proto3" json:"method,omitempty"`                                        // "wallet_signature", "master_signature", "derived_owner_signature", "owner_signature", "credential" or ""
+	Method         string                 `protobuf:"bytes,4,opt,name=method,proto3" json:"method,omitempty"`                                        // "wallet_signature", "master_signature", "derived_owner_signature", "owner_signature" or ""
 	ProvedAt       string                 `protobuf:"bytes,5,opt,name=proved_at,json=provedAt,proto3" json:"proved_at,omitempty"`                    // RFC 3339, empty when no proof is stored
 	ProofSupported bool                   `protobuf:"varint,6,opt,name=proof_supported,json=proofSupported,proto3" json:"proof_supported,omitempty"` // a wallet signature can prove this connection
 	unknownFields  protoimpl.UnknownFields

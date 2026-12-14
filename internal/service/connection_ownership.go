@@ -11,7 +11,6 @@ import (
 	"github.com/trackrecord/enclave/internal/encryption"
 	"github.com/trackrecord/enclave/internal/repository"
 	"github.com/trackrecord/enclave/internal/signing"
-	"go.uber.org/zap"
 )
 
 // ConnectionOwnership is how one connection stands with respect to the
@@ -37,14 +36,14 @@ func (s *ConnectionService) ListConnectionOwnership(ctx context.Context, userUID
 	}
 	out := make([]ConnectionOwnership, 0, len(rows))
 	for _, conn := range rows {
-		status, method, provedAt, apiKey := s.ownershipOf(conn)
+		status, method, provedAt := s.ownershipOf(conn)
 		out = append(out, ConnectionOwnership{
 			Exchange:       conn.Exchange,
 			Label:          conn.Label,
 			Ownership:      status,
 			Method:         method,
 			ProvedAt:       provedAt,
-			ProofSupported: status == signing.OwnershipUnproven && proofSupported(conn.Exchange, apiKey),
+			ProofSupported: status == signing.OwnershipUnproven && proofSupported(conn.Exchange),
 		})
 	}
 	return out, nil
@@ -64,7 +63,7 @@ func (s *ConnectionService) WalletVenueOwnership(ctx context.Context, userUID st
 	}
 	rows := make([]ownershipRow, 0, len(conns))
 	for _, conn := range conns {
-		status, _, _, _ := s.ownershipOf(conn)
+		status, _, _ := s.ownershipOf(conn)
 		rows = append(rows, ownershipRow{
 			key:      snapshotConnectionKey(conn.Exchange, conn.Label),
 			status:   status,
@@ -116,36 +115,18 @@ func walletVenueOwnership(rows []ownershipRow, scope map[string]struct{}) (map[s
 	return out, latest
 }
 
-// ownershipOf decides one connection's ownership. It returns the decrypted api
-// key when it had to read it, which only the credential form of Lighter needs.
-func (s *ConnectionService) ownershipOf(conn *repository.ExchangeConnection) (status, method string, provedAt *time.Time, apiKey string) {
-	venue := normalizeExchange(conn.Exchange)
-	if !signing.IsWalletVenue(venue) {
-		return signing.OwnershipCredentialed, "", nil, ""
-	}
-	if venue == "lighter" {
-		key, err := s.trackedAccount(conn)
-		if err != nil {
-			if s.logger != nil {
-				s.logger.Warn("connection credential unreadable; ownership read as unproven",
-					zap.String("user_uid", conn.UserUID),
-					zap.String("exchange", conn.Exchange),
-					zap.String("label", conn.Label),
-					zap.Error(err),
-				)
-			}
-			return signing.OwnershipUnproven, "", nil, ""
-		}
-		apiKey = key
-		if credentialProvesOwnership(venue, key) {
-			return signing.OwnershipProven, OwnershipMethodCredential, nil, apiKey
-		}
+// ownershipOf decides one connection's ownership from its stored proof alone.
+// A wallet venue connection is proven only once a wallet signature has been
+// checked and recorded against its current credential.
+func (s *ConnectionService) ownershipOf(conn *repository.ExchangeConnection) (status, method string, provedAt *time.Time) {
+	if !signing.IsWalletVenue(normalizeExchange(conn.Exchange)) {
+		return signing.OwnershipCredentialed, "", nil
 	}
 	if conn.OwnershipProvedAt != nil && conn.OwnershipMethod != "" {
 		at := conn.OwnershipProvedAt.UTC()
-		return signing.OwnershipProven, conn.OwnershipMethod, &at, apiKey
+		return signing.OwnershipProven, conn.OwnershipMethod, &at
 	}
-	return signing.OwnershipUnproven, "", nil, apiKey
+	return signing.OwnershipUnproven, "", nil
 }
 
 // trackedAccount decrypts the account identifier a wallet venue connection
