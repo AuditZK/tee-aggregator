@@ -228,7 +228,7 @@ JWT (HS256) and ECDSA-P256 report signing use the Go standard library only — n
 
 **Mitigation**:
 - AMD SEV-SNP encrypts VM memory with hardware-managed keys
-- Attestation verifies binary hash before DEK unwrap
+- The DEK is unwrapped with a key derived from the SEV-SNP measurement
 
 #### 3. Supply Chain Attack
 **Threat**: Malicious code in Go module.
@@ -242,7 +242,8 @@ JWT (HS256) and ECDSA-P256 report signing use the Go standard library only — n
 **Threat**: Infrastructure access to deploy modified binary.
 
 **Mitigation**:
-- SEV-SNP measurement covers the full binary
+- The attestation endpoint publishes the SHA-256 of the running binary, which
+  must match the reproducible build of this repository
 - Gateway verifies attestation report before connecting
 
 ### Out-of-Scope Threats
@@ -302,7 +303,7 @@ Auditors should focus on:
 
 **Build Verification:**
 - [ ] Reproduce build on clean Ubuntu 22.04 VM (see [Reproducible Builds](#reproducible-builds))
-- [ ] Verify binary SHA-256 matches published hash
+- [ ] Verify binary SHA-256 matches `binarySha256` from the attestation endpoint
 - [ ] Review `Dockerfile` for unexpected layers
 
 ### Previous Audits
