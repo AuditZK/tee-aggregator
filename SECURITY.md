@@ -136,7 +136,7 @@ account was shown to belong to its holder:
 | `exchange_details[].ownership` | Meaning |
 |---|---|
 | `credentialed` | Non-wallet venue, linked with a credential its holder issued |
-| `proven` | Wallet venue whose owner signed an enclave challenge, or a Lighter read-only token |
+| `proven` | Wallet venue whose owner signed an enclave challenge |
 | `unproven` | Wallet venue with no such proof |
 
 `ownership_verified` (signed as `ownershipVerified`) is true only when every
@@ -161,9 +161,10 @@ on the connection (`ownership_proved_at`, `ownership_method`, migration 023):
      the tracked address is one of the signer's sub-accounts, read from the
      public `subAccounts` info endpoint (`master_signature`). That call is made
      only after the signature has verified.
-   - Lighter: the signer is the tracked L1 address (`wallet_signature`). A
-     connection made with a read-only token (`ro:`) is `proven` by that token
-     (`credential`) and needs no signature.
+   - Lighter: the signer is the tracked L1 address (`wallet_signature`). For a
+     connection made with a read-only token (`ro:`), the signer is the L1
+     address the public account endpoint returns for the account index the
+     token names (`wallet_signature`). The token itself is not a proof.
    - Polymarket: the signer is the tracked address (`wallet_signature`), or
      the tracked address is a wallet Polymarket's factories deploy for the
      signer: the legacy proxy, the legacy Safe or the deposit wallet, derived
@@ -375,8 +376,9 @@ weakening the trust model:
   malicious release.
 
 - Implementation:
-  - Server: `internal/bootstrap/handoff_server.go` (mounted on
-    `POST /api/v1/admin/handoff`)
+  - Server: `internal/bootstrap/handoff_server.go`
+    (`POST /api/v1/admin/handoff`). It refuses every request until it
+    verifies a raw SEV-SNP report and its VCEK chain in-process.
   - Client: `internal/bootstrap/handoff_client.go` (called from
     `cmd/enclave/main.go` when `HANDOFF_PEER_URL` is set)
   - Tooling: `cmd/release-sign` (operator)
