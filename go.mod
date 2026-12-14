@@ -16,9 +16,9 @@ module github.com/trackrecord/enclave
 // name-constraint bypasses, net/url IPv6 host parse, os FileInfo root escape
 // (≤1.26.2), html/template escaper-bypass XSS (GO-2026-4982/4980), net
 // NUL-byte panic (GO-2026-4971) and the net/http HTTP/2 SETTINGS infinite
-// loop (GO-2026-4918) (≤1.26.3). The Docker images pin golang:1.26.11-alpine;
+// loop (GO-2026-4918) (≤1.26.3). The Docker images pin golang:1.26.12-alpine;
 // this makes local developer builds match.
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
@@ -26,9 +26,9 @@ require (
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 	github.com/jackc/pgx/v5 v5.9.2
 	go.uber.org/zap v1.26.0
-	golang.org/x/crypto v0.57.0
-	golang.org/x/sync v0.23.0
-	golang.org/x/term v0.46.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/sync v0.25.0
+	golang.org/x/term v0.48.0
 	google.golang.org/grpc v1.83.2
 	google.golang.org/protobuf v1.36.11
 )
@@ -39,8 +39,8 @@ require (
 	github.com/jackc/puddle/v2 v2.2.2 // indirect
 	go.uber.org/goleak v1.3.0 // indirect
 	go.uber.org/multierr v1.10.0 // indirect
-	golang.org/x/net v0.60.0 // indirect
-	golang.org/x/sys v0.48.0 // indirect
-	golang.org/x/text v0.42.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect
 )
