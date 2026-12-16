@@ -182,8 +182,9 @@ func (m *MetaTrader) HistoryCoverage() HistoryCoverage {
 	}
 }
 
-// sessionGet reads a session path, opening a new session once when the
-// bridge has dropped the one held: it expires them after minutes idle.
+// sessionGet reads a session path, opening a new session once when the one
+// held is dead: the bridge expires a session after minutes idle, and the
+// broker can close the socket under a session the bridge still lists.
 func (m *MetaTrader) sessionGet(ctx context.Context, path string, out any) error {
 	for attempt := 0; ; attempt++ {
 		sessionID, err := m.ensureSession(ctx)
@@ -191,7 +192,7 @@ func (m *MetaTrader) sessionGet(ctx context.Context, path string, out any) error
 			return err
 		}
 		err = m.callBridge(ctx, http.MethodGet, metatraderPathSessions+sessionID+path, nil, out)
-		if err == nil || attempt > 0 || !strings.Contains(err.Error(), "SESSION_NOT_FOUND") {
+		if err == nil || attempt > 0 || !mtSessionDead(err) {
 			return err
 		}
 		m.mu.Lock()
