@@ -234,12 +234,8 @@ func mtIsPaper(typedServer, reportedServer, accountType string) bool {
 
 // fetchAccountInfo reads /account-info and keeps the broker-reported fields.
 func (m *MetaTrader) fetchAccountInfo(ctx context.Context) (*mtAccountInfo, error) {
-	sessionID, err := m.ensureSession(ctx)
-	if err != nil {
-		return nil, err
-	}
 	var info mtAccountInfo
-	if err := m.callBridge(ctx, http.MethodGet, metatraderPathSessions+sessionID+"/account-info", nil, &info); err != nil {
+	if err := m.sessionGet(ctx, "/account-info", &info); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
@@ -283,11 +279,6 @@ func (m *MetaTrader) GetBalance(ctx context.Context) (*Balance, error) {
 }
 
 func (m *MetaTrader) GetPositions(ctx context.Context) ([]*Position, error) {
-	sessionID, err := m.ensureSession(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	var rows []struct {
 		Symbol        string  `json:"symbol"`
 		Side          string  `json:"side"`
@@ -298,7 +289,7 @@ func (m *MetaTrader) GetPositions(ctx context.Context) ([]*Position, error) {
 		Swap          float64 `json:"swap"`
 		Commission    float64 `json:"commission"`
 	}
-	if err := m.callBridge(ctx, http.MethodGet, metatraderPathSessions+sessionID+"/positions", nil, &rows); err != nil {
+	if err := m.sessionGet(ctx, "/positions", &rows); err != nil {
 		return nil, err
 	}
 	scale, err := m.amountScale(ctx)
@@ -327,15 +318,10 @@ func (m *MetaTrader) GetPositions(ctx context.Context) ([]*Position, error) {
 }
 
 func (m *MetaTrader) GetTrades(ctx context.Context, start, end time.Time) ([]*Trade, error) {
-	sessionID, err := m.ensureSession(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	until := mtDealsUntil(end, time.Now())
 	from := strconv.FormatInt(start.Unix(), 10)
 	to := strconv.FormatInt(until.Unix(), 10)
-	path := metatraderPathSessions + sessionID + "/history-deals?from=" + url.QueryEscape(from) + "&to=" + url.QueryEscape(to)
+	path := "/history-deals?from=" + url.QueryEscape(from) + "&to=" + url.QueryEscape(to)
 
 	var rows []struct {
 		Ticket      int64   `json:"ticket"`
@@ -350,7 +336,7 @@ func (m *MetaTrader) GetTrades(ctx context.Context, start, end time.Time) ([]*Tr
 		CloseTime   string  `json:"close_time"`
 		Kind        string  `json:"kind"`
 	}
-	if err := m.callBridge(ctx, http.MethodGet, path, nil, &rows); err != nil {
+	if err := m.sessionGet(ctx, path, &rows); err != nil {
 		return nil, err
 	}
 	scale, err := m.amountScale(ctx)
@@ -426,6 +412,37 @@ func (m *MetaTrader) ensureSession(ctx context.Context) (string, error) {
 	m.sessionID = resp.SessionID
 	m.mu.Unlock()
 	return resp.SessionID, nil
+}
+
+// mtSessionDeadMarkers are the bridge errors of a session whose broker socket
+// is gone. Each is a transport failure, never an answer about the account, so
+// a new session is the whole remedy. The SANITY-001 re-read waits two minutes
+// on the session it already holds; on 2026-12-16 the broker had closed it by
+// then, the bridge answered "recv account info: response too short: 0", and
+// a real collapse of the account could never be recorded.
+var mtSessionDeadMarkers = []string{
+	"SESSION_NOT_FOUND",
+	"not connected",
+	"response too short",
+	"use of closed network connection",
+	"broken pipe",
+	"connection reset",
+	"EOF",
+}
+
+// mtSessionDead reports a bridge error that a new session cures. Anything
+// else, such as a symbol the broker does not know, is returned as it is.
+func mtSessionDead(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, marker := range mtSessionDeadMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *MetaTrader) callBridge(ctx context.Context, method, path string, body any, out any) error {
@@ -538,14 +555,8 @@ func mathAbs(v float64) float64 {
 
 // GetCashflows returns deposits/withdrawals from MT history-deals with symbol=BALANCE.
 func (m *MetaTrader) GetCashflows(ctx context.Context, since time.Time) ([]*Cashflow, error) {
-	sessionID, err := m.ensureSession(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	until := time.Now().UTC().Add(mtDealClockSlack)
-	path := fmt.Sprintf("/api/v1/sessions/%s/history-deals?from=%d&to=%d",
-		sessionID, since.Unix(), until.Unix())
+	path := fmt.Sprintf("/history-deals?from=%d&to=%d", since.Unix(), until.Unix())
 
 	// Bridge returns a direct array of deals (same format as GetTrades)
 	var deals []struct {
@@ -556,7 +567,7 @@ func (m *MetaTrader) GetCashflows(ctx context.Context, since time.Time) ([]*Cash
 		Kind        string  `json:"kind"`
 	}
 
-	if err := m.callBridge(ctx, "GET", path, nil, &deals); err != nil {
+	if err := m.sessionGet(ctx, path, &deals); err != nil {
 		return nil, err
 	}
 	scale, err := m.amountScale(ctx)
