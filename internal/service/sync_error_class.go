@@ -119,3 +119,61 @@ func syncStatusMarker(sanitized string) string {
 	}
 	return ""
 }
+
+// credentialsRejectedMsg is what sync_statuses says about a connection whose
+// credential the broker refused. A constant, not result.Error: on IBKR the
+// error left on the result is the token gate's "rate limited" from the live
+// read, which is not what is wrong.
+const credentialsRejectedMsg = "the broker refused the stored credentials, please update them"
+
+// credentialRejections are raw connector errors that leave no doubt: the
+// broker was reached, answered, and refused the stored credential in words
+// that mean it will refuse it again tomorrow. Each one is a vendor's own
+// code, matched case-insensitively on the raw text. A pattern that could also
+// mean an outage, a throttle or our own IP (Binance -2015 names key, IP and
+// permissions in one breath; an MT5 bridge "login failed" has been a broker
+// incident) does NOT belong here: a needs_reauth sends the holder an email
+// telling them to replace a credential, and a wrong one teaches them to
+// ignore the next.
+var credentialRejections = []string{
+	// IBKR Flex Web Service v3, in its own words (ibkr.go flexRequest):
+	// "1012 - Token has expired." and "1015 - Token is invalid."
+	"flex request failed: 1012",
+	"flex request failed: 1015",
+	// IG refusing the username/password pair at login (ig.go loginFailure).
+	"error.security.invalid-details",
+	// Alpaca answers 401 only to a key it no longer knows: it has no IP
+	// allowlist that could produce one on our side.
+	"alpaca api error: http 401",
+	// Tastytrade refusing the stored refresh token at sign-in (tastytrade.go).
+	"tastytrade: sign-in refused",
+
+	// API-key venues, each with the code it keeps for a key that no longer
+	// exists or has expired. Their shared "bad key OR bad IP OR missing
+	// permission" codes stay out (see connector/iprestriction.go): Binance
+	// -2015, Bitget 40012/40014, Bybit 10010, OKX 50110, KuCoin 400006.
+	"invalid api-key id",       // binance -2008
+	"api key is invalid",       // bybit 10003
+	"your api key has expired", // bybit 33004
+	"eapi:invalid key",         // kraken (not EAPI:Invalid signature/nonce, which can be ours)
+	"(code 40006)",             // bitget "Invalid ACCESS_KEY", in bitget.go's own format
+	`"label":"invalid_key"`,    // gate
+	"api key info invalid",     // mexc 10072
+	"invalid_credentials",      // deribit 13004, refused client credentials
+	// OKX and KuCoin keys are tried on every region/site before failing, so
+	// "unknown everywhere" means the key is gone, not on another entity.
+	"api key unknown on every okx region",
+	"api key unknown on every kucoin site",
+}
+
+// isCredentialRejection reports whether a RAW sync error is one of
+// credentialRejections. Reads the raw text, never surfaces it.
+func isCredentialRejection(raw string) bool {
+	lower := strings.ToLower(raw)
+	for _, p := range credentialRejections {
+		if strings.Contains(lower, p) {
+			return true
+		}
+	}
+	return false
+}
