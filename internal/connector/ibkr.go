@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -306,6 +307,8 @@ type IBKR struct {
 	// statementWarning names a multi-account report narrowed to one account
 	// (statementReport); kept apart for the same reason as currencyWarning.
 	statementWarning string
+
+	tradesShape *TradesShape
 
 	// accountGuard, when set, vets the accounts every statement is narrowed
 	// to before any figure is read from it; measuredAccounts are the last
@@ -854,6 +857,7 @@ func (i *IBKR) parseBalanceFromReport(report []byte) (*Balance, error) {
 		i.currencyWarning = ""
 	}
 	i.accountCurrency = currency
+	i.tradesShape = flexTradesShape(report)
 	total, _ := strconv.ParseFloat(summary.Total, 64)
 	cash, _ := strconv.ParseFloat(summary.Cash, 64)
 	unrealized, _ := strconv.ParseFloat(summary.UnrealizedPnL, 64)
@@ -1676,6 +1680,58 @@ func accountCurrency(declared string, report []byte) (ccy string, inferred bool)
 // and a statement that does carry the attribute always wins over this.
 const flexDefaultOptionMultiplier = 100
 
+// flexTradeTimeLayout is the Flex default (yyyyMMdd, HHmmss, ; separator) the
+// setup guide asks the query to keep.
+const flexTradeTimeLayout = "20060102;150405"
+
+// TradesShape implements TradesShaper.
+func (i *IBKR) TradesShape() *TradesShape {
+	return i.tradesShape
+}
+
+func flexTradesShape(report []byte) *TradesShape {
+	var flex struct {
+		FlexStatements struct {
+			FlexStatement struct {
+				Trades *struct {
+					Trade []struct {
+						DateTime string `xml:"dateTime,attr"`
+					} `xml:"Trade"`
+				} `xml:"Trades"`
+			} `xml:"FlexStatement"`
+		} `xml:"FlexStatements"`
+	}
+	if err := xml.Unmarshal(report, &flex); err != nil {
+		return nil
+	}
+	trades := flex.FlexStatements.FlexStatement.Trades
+	if trades == nil {
+		return &TradesShape{}
+	}
+	out := &TradesShape{Section: true, Rows: len(trades.Trade)}
+	for _, t := range trades.Trade {
+		if _, err := time.Parse(flexTradeTimeLayout, t.DateTime); err != nil {
+			out.UnreadableTimes++
+			if out.TimeFormat == "" {
+				out.TimeFormat = maskDigits(t.DateTime)
+			}
+		}
+	}
+	return out
+}
+
+func maskDigits(s string) string {
+	if len(s) > 32 {
+		s = s[:32]
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.IsDigit(r) {
+			return 'd'
+		}
+		return r
+	}, s)
+}
+
 func (i *IBKR) parseTradesFromReport(report []byte, start, end time.Time) ([]*Trade, error) {
 	var flex struct {
 		XMLName        xml.Name `xml:"FlexQueryResponse"`
@@ -1718,8 +1774,7 @@ func (i *IBKR) parseTradesFromReport(report []byte, start, end time.Time) ([]*Tr
 		if hasExecution && t.LevelOfDetail != "" && !strings.EqualFold(t.LevelOfDetail, "EXECUTION") {
 			continue
 		}
-		// Parse datetime (format: YYYYMMDD;HHMMSS)
-		ts, err := time.Parse("20060102;150405", t.DateTime)
+		ts, err := time.Parse(flexTradeTimeLayout, t.DateTime)
 		if err != nil {
 			continue
 		}

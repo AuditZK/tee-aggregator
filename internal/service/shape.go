@@ -18,6 +18,7 @@ type BalanceReading struct {
 	ByMarket []*connector.MarketBalance `json:"by_market,omitempty"`
 	Coverage []connector.WalletCoverage `json:"coverage,omitempty"`
 	Warnings []string                   `json:"warnings,omitempty"`
+	Trades   *connector.TradesShape     `json:"trades,omitempty"`
 }
 
 // ErrShapeUnsupported is returned when the connector cannot read what a shape
@@ -120,6 +121,9 @@ func (s *SyncService) ReadBalance(ctx context.Context, userUID, exchange, label 
 	}
 	if cw, ok := conn.(connector.CapabilityWarner); ok {
 		out.Warnings = cw.CapabilityWarnings()
+	}
+	if ts, ok := conn.(connector.TradesShaper); ok {
+		out.Trades = ts.TradesShape()
 	}
 	return out, nil
 }

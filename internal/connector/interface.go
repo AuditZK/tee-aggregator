@@ -125,6 +125,28 @@ type CapabilityWarner interface {
 	CapabilityWarnings() []string
 }
 
+// TradesShape is how the trades section of the last statement read: counts and
+// a format, never a trade.
+type TradesShape struct {
+	// Section is false when the statement carries no trades section at all.
+	Section bool `json:"section"`
+	Rows    int  `json:"rows"`
+	// UnreadableTimes counts rows whose time the connector cannot parse; their
+	// trades are dropped from every count.
+	UnreadableTimes int `json:"unreadable_times"`
+	// TimeFormat is the first unreadable time with every digit masked.
+	TimeFormat string `json:"time_format,omitempty"`
+}
+
+// TradesShaper is implemented by connectors whose trades come from a statement
+// the user configures, where a missing section or another time format reads as
+// zero trades without any error.
+type TradesShaper interface {
+	// TradesShape describes the statement the LAST GetBalance call read; nil
+	// before any.
+	TradesShape() *TradesShape
+}
+
 // Wallet read outcomes. A wallet the connector reached is Read whatever the
 // balance turned out to be — a wallet holding nothing is measured, not missing.
 // Separating the two is the whole point: the breakdown alone cannot, because an
