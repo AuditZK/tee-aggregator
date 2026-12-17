@@ -13,6 +13,17 @@ func TestIsCredentialRejection_VendorRefusals(t *testing.T) {
 		"statement to 2026-12-16: flex request failed: 1015 - Token is invalid.",
 		`fetch ig accounts: ig session HTTP 400: {"errorCode":"error.security.invalid-details"}`,
 		`alpaca API error: HTTP 401: {"message": "unauthorized."}`,
+		"tastytrade: sign-in refused, invalid credentials (401 invalid_grant)",
+		`spot balance: HTTP 401: {"code":-2008,"msg":"Invalid Api-Key ID."}`,
+		"bybit API error: API key is invalid.",
+		"bybit API error: Your api key has expired.",
+		"kraken API error: EAPI:Invalid key",
+		"bitget API error: Invalid ACCESS_KEY (code 40006)",
+		`HTTP 401: {"label":"INVALID_KEY","message":"Invalid key provided"}`,
+		`HTTP 400: {"code":10072,"msg":"Api key info invalid"}`,
+		`HTTP 400: {"jsonrpc":"2.0","error":{"message":"invalid_credentials","code":13004}}`,
+		"okx: API key unknown on every OKX region (www, eea, us): okx API error 50119",
+		"API key unknown on every KuCoin site (global, eu): kucoin 400003",
 	} {
 		if !isCredentialRejection(raw) {
 			t.Errorf("isCredentialRejection(%q) = false, want true", raw)
@@ -32,6 +43,14 @@ func TestIsCredentialRejection_LeavesAmbiguousFailuresAlone(t *testing.T) {
 		`spot balance: HTTP 401: {"code":-2015,"msg":"Invalid API-key, IP, or permissions for action."}`,
 		`mt-bridge status 502: {"success":false,"error":{"code":"PROTOCOL_ERROR","message":"login failed: code=3"}}`,
 		"alpaca API error: HTTP 503: service unavailable",
+		"kraken API error: EAPI:Invalid signature",
+		"kraken API error: EAPI:Invalid nonce",
+		"bitget API error: invalid ip (code 40018)",
+		"bitget API error: Incorrect permissions (code 40014)",
+		"bybit API error: unmatched IP, please check your API key's bound IP addresses.",
+		`HTTP 401: {"label":"FORBIDDEN","message":"IP not in whitelist"}`,
+		"okx API error 50119: API key doesn't exist", // one region only: may live on another
+		"coinbase: HTTP 401: Unauthorized",
 		"dial tcp: no such host",
 	} {
 		if isCredentialRejection(raw) {

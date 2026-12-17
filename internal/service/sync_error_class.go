@@ -145,6 +145,25 @@ var credentialRejections = []string{
 	// Alpaca answers 401 only to a key it no longer knows: it has no IP
 	// allowlist that could produce one on our side.
 	"alpaca api error: http 401",
+	// Tastytrade refusing the stored refresh token at sign-in (tastytrade.go).
+	"tastytrade: sign-in refused",
+
+	// API-key venues, each with the code it keeps for a key that no longer
+	// exists or has expired. Their shared "bad key OR bad IP OR missing
+	// permission" codes stay out (see connector/iprestriction.go): Binance
+	// -2015, Bitget 40012/40014, Bybit 10010, OKX 50110, KuCoin 400006.
+	"invalid api-key id",       // binance -2008
+	"api key is invalid",       // bybit 10003
+	"your api key has expired", // bybit 33004
+	"eapi:invalid key",         // kraken (not EAPI:Invalid signature/nonce, which can be ours)
+	"(code 40006)",             // bitget "Invalid ACCESS_KEY", in bitget.go's own format
+	`"label":"invalid_key"`,    // gate
+	"api key info invalid",     // mexc 10072
+	"invalid_credentials",      // deribit 13004, refused client credentials
+	// OKX and KuCoin keys are tried on every region/site before failing, so
+	// "unknown everywhere" means the key is gone, not on another entity.
+	"api key unknown on every okx region",
+	"api key unknown on every kucoin site",
 }
 
 // isCredentialRejection reports whether a RAW sync error is one of
