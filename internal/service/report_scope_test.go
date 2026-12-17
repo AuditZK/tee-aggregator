@@ -46,36 +46,52 @@ func TestVerifiedFromOf(t *testing.T) {
 		name      string
 		snapshots []*repository.Snapshot
 		rebuilt   []string
+		connected map[string]string
 		want      string
 	}{
-		{"nothing rebuilt covers everything", connectionSnapshots(t, "ibkr", all), nil, "2025-01-01"},
-		{"after the last rebuilt day", connectionSnapshots(t, "okx", all), []string{"2025-01-03", "2025-01-09"}, "2025-01-10"},
-		{"every day rebuilt leaves no boundary", connectionSnapshots(t, "okx", all), calendarDays(1, 30), ""},
+		{"nothing rebuilt covers everything", connectionSnapshots(t, "ibkr", all), nil, nil, "2025-01-01"},
+		{"after the last rebuilt day", connectionSnapshots(t, "okx", all), []string{"2025-01-03", "2025-01-09"}, nil, "2025-01-10"},
+		{"every day rebuilt leaves no boundary", connectionSnapshots(t, "okx", all), calendarDays(1, 30), nil, ""},
 		{
 			"a connection back to a series that went on moves it",
 			join(connectionSnapshots(t, "binance", all), connectionSnapshots(t, "okx", withGap)),
-			nil, "2025-01-20",
+			nil, nil, "2025-01-20",
 		},
 		{
 			"the later of a rebuild and a return",
 			join(connectionSnapshots(t, "binance", all), connectionSnapshots(t, "okx", withGap)),
-			[]string{"2025-01-25"}, "2025-01-26",
+			[]string{"2025-01-25"}, nil, "2025-01-26",
 		},
 		{
 			"a short gap moves nothing",
 			join(connectionSnapshots(t, "binance", all), connectionSnapshots(t, "okx", shortGap)),
-			nil, "2025-01-01",
+			nil, nil, "2025-01-01",
 		},
 		{
 			"a gap nothing recorded through moves nothing",
 			join(connectionSnapshots(t, "binance", withGap), connectionSnapshots(t, "okx", withGap)),
-			nil, "2025-01-01",
+			nil, nil, "2025-01-01",
 		},
-		{"a one-account report moves nothing", connectionSnapshots(t, "binance", withGap), nil, "2025-01-01"},
+		{"a one-account report moves nothing", connectionSnapshots(t, "binance", withGap), nil, nil, "2025-01-01"},
 		{
 			"a connection that simply joined later moves nothing",
 			join(connectionSnapshots(t, "binance", all), connectionSnapshots(t, "okx", calendarDays(20, 30))),
-			nil, "2025-01-01",
+			nil, nil, "2025-01-01",
+		},
+		{
+			"a history read back before its connection starts at the connection",
+			connectionSnapshots(t, "ibkr", all), nil,
+			map[string]string{"ibkr/main": "2025-01-15"}, "2025-01-15",
+		},
+		{
+			"a connection with nothing before its day moves nothing",
+			join(connectionSnapshots(t, "binance", all), connectionSnapshots(t, "okx", calendarDays(20, 30))),
+			nil, map[string]string{"okx/main": "2025-01-20", "binance/main": "2025-01-01"}, "2025-01-01",
+		},
+		{
+			"the later of a rebuild and a connection",
+			join(connectionSnapshots(t, "ibkr", all), connectionSnapshots(t, "okx", all)),
+			[]string{"2025-01-09"}, map[string]string{"ibkr/main": "2025-01-05"}, "2025-01-10",
 		},
 	}
 	for _, c := range cases {
@@ -84,7 +100,11 @@ func TestVerifiedFromOf(t *testing.T) {
 			for _, d := range c.rebuilt {
 				rebuilt[scopeDay(t, d)] = struct{}{}
 			}
-			if got := verifiedFromOf(c.snapshots, rebuilt); got != c.want {
+			connected := map[string]time.Time{}
+			for key, d := range c.connected {
+				connected[key] = scopeDay(t, d)
+			}
+			if got := verifiedFromOf(c.snapshots, rebuilt, connected); got != c.want {
 				t.Fatalf("verifiedFrom = %q, want %q", got, c.want)
 			}
 		})

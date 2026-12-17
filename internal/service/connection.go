@@ -766,6 +766,25 @@ func (s *ConnectionService) GetHistoryTarget(ctx context.Context, userUID, excha
 }
 
 // GetExchangeMetadata returns exchange-level metadata for active connections.
+// ConnectionDays maps each of the user's connections, by snapshotConnectionKey,
+// to the UTC day it was created. A label connected again keeps the day of the
+// connection in place.
+func (s *ConnectionService) ConnectionDays(ctx context.Context, userUID string) (map[string]time.Time, error) {
+	starts, err := s.repo.ConnectionStartsByUser(ctx, userUID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]time.Time, len(starts))
+	for _, c := range starts {
+		key := snapshotConnectionKey(c.Exchange, c.Label)
+		day := calendarDay(c.CreatedAt.UTC())
+		if prev, ok := out[key]; !ok || day.After(prev) {
+			out[key] = day
+		}
+	}
+	return out, nil
+}
+
 func (s *ConnectionService) GetExchangeMetadata(ctx context.Context, userUID string) ([]*ExchangeMetadata, error) {
 	details, err := s.repo.GetExchangeDetailsByUser(ctx, userUID)
 	if err != nil {

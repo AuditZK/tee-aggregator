@@ -1395,6 +1395,34 @@ func (r *ConnectionRepo) qcol(snakeName string) string {
 	return `"` + r.colName(snakeName) + `"`
 }
 
+// ConnectionStart is when one of a user's connections was created.
+type ConnectionStart struct {
+	Exchange  string
+	Label     string
+	CreatedAt time.Time
+}
+
+// ConnectionStartsByUser lists when each of the user's connections, paused
+// ones included, was created.
+func (r *ConnectionRepo) ConnectionStartsByUser(ctx context.Context, userUID string) ([]ConnectionStart, error) {
+	r.getCapabilityFlags(ctx) // primes isTSSchema
+	query := `SELECT exchange, label, ` + r.qcol("created_at") + ` FROM exchange_connections WHERE ` + r.qcol("user_uid") + ` = $1`
+	rows, err := r.pool.Query(ctx, query, userUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ConnectionStart
+	for rows.Next() {
+		var c ConnectionStart
+		if err := rows.Scan(&c.Exchange, &c.Label, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 // CountByUser counts the user's connections, paused ones included: the figure a
 // report scoped to a portfolio sets its own count against.
 func (r *ConnectionRepo) CountByUser(ctx context.Context, userUID string) (int, error) {

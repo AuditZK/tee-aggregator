@@ -19,6 +19,10 @@ func (f *fakeReportConnections) GetExchangeMetadata(context.Context, string) ([]
 	return nil, nil
 }
 
+func (f *fakeReportConnections) ConnectionDays(context.Context, string) (map[string]time.Time, error) {
+	return nil, nil
+}
+
 func (f *fakeReportConnections) WalletVenueOwnership(_ context.Context, _ string, scope map[string]struct{}) (map[string]string, time.Time, error) {
 	if f.err != nil {
 		return nil, time.Time{}, f.err
