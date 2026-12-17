@@ -651,6 +651,12 @@ type SyncResult struct {
 	// site, where the words are still there.
 	RateLimited bool `json:"rate_limited,omitempty"`
 
+	// CredentialsRejected marks a failure only the account holder can clear:
+	// the broker answered and refused the stored credential for good. Set
+	// from the RAW error at the failure site (isCredentialRejection), for the
+	// same reason as RateLimited: the sanitized text no longer says why.
+	CredentialsRejected bool `json:"credentials_rejected,omitempty"`
+
 	// CapabilityWarnings carries key-scope gaps the connector discovered
 	// while fetching the balance (connector.CapabilityWarner) — recorded in
 	// sync_statuses.errorMessage under a "warning:" prefix with status still
@@ -1477,6 +1483,7 @@ func (s *SyncService) liveBalance(ctx context.Context, conn connector.Connector,
 	if err != nil {
 		result.Error = egressSyncError("get balance", err)
 		result.RateLimited = isRateLimitError(err.Error())
+		result.CredentialsRejected = isCredentialRejection(err.Error())
 		s.logger.Error(classifySyncError("get balance: "+err.Error()), zap.String("exchange", connMeta.Exchange), zap.String("label", connMeta.Label), zap.String("step", "get_balance"), zap.Duration("elapsed", time.Since(start)), zap.Error(err))
 		return nil, false
 	}
@@ -1818,9 +1825,66 @@ func (s *SyncService) recordSyncStatus(ctx context.Context, conn *repository.Exc
 		return
 	}
 
-	status := "error"
-	errMsg := result.Error
+	status, errMsg := syncStatusRow(result)
+
+	stamp := syncStatusStamp(status, lastAttempt)
+	// On an instant ledger the stamp is where the next read resumes: only a
+	// pass that wrote its row moves it, to the instant that row was read. A
+	// skipped or deferred attempt stamped here sent the retry back to the
+	// previous row's midnight, over hours that row had already booked.
+	if instantLedgerExchanges[normalizeExchange(conn.Exchange)] {
+		switch {
+		case status != "completed":
+			stamp = nil
+		case !result.readAt.IsZero():
+			stamp = &result.readAt
+		}
+	}
+
+	record := &repository.SyncStatus{
+		UserUID:      conn.UserUID,
+		Exchange:     conn.Exchange,
+		Label:        conn.Label,
+		LastSyncTime: stamp,
+		Status:       status,
+		TotalTrades:  result.TradeCount,
+		ErrorMessage: errMsg,
+	}
+	// Only a pass that wrote its row says where that row's read began; any
+	// other stamp is written with a NULL start (sameDayWindowStart).
+	if status == "completed" && result.snapshot != nil && !result.windowStart.IsZero() {
+		ws := result.windowStart.UTC()
+		record.LastWindowStart = &ws
+	}
+
+	if err := s.syncStatus.Upsert(ctx, record); err != nil {
+		s.logger.Warn("failed to persist sync status",
+			zap.String("user_uid", conn.UserUID),
+			zap.String("exchange", conn.Exchange),
+			zap.String("label", conn.Label),
+			zap.Error(err),
+		)
+	}
+}
+
+// syncStatusRow decides the status and errorMessage a sync result is recorded
+// with in sync_statuses. errorMessage carries machine-readable prefixes that
+// analytics mirrors into exchange_status (sync-status-mapping.ts): keep the
+// two vocabularies in step.
+func syncStatusRow(result *SyncResult) (status, errMsg string) {
+	status = "error"
+	errMsg = result.Error
 	switch {
+	case result.CredentialsRejected && !result.Success:
+		// The broker answered and refused the stored credential for good
+		// (an expired Flex token, a revoked key, a changed password). The
+		// sanitized text stays the generic one, because the same words at
+		// connect mean a typo rather than an expiry; the marker alone tells
+		// analytics this connection waits on its holder (needs_reauth), which
+		// is what the frontend emails them about. Ahead of the deferral
+		// cases: on IBKR the refusal comes with a "cooling down" on the live
+		// read, and no retry clears an expired token.
+		errMsg = "reauth_required: " + credentialsRejectedMsg
 	case result.Skipped:
 		// Surfaced as non-"completed" so a stale-statement skip is visible in
 		// sync_statuses instead of the silent success that hid the
@@ -1862,45 +1926,7 @@ func (s *SyncService) recordSyncStatus(ctx context.Context, conn *repository.Exc
 			errMsg = "warning: " + strings.Join(result.CapabilityWarnings, ",")
 		}
 	}
-
-	stamp := syncStatusStamp(status, lastAttempt)
-	// On an instant ledger the stamp is where the next read resumes: only a
-	// pass that wrote its row moves it, to the instant that row was read. A
-	// skipped or deferred attempt stamped here sent the retry back to the
-	// previous row's midnight, over hours that row had already booked.
-	if instantLedgerExchanges[normalizeExchange(conn.Exchange)] {
-		switch {
-		case status != "completed":
-			stamp = nil
-		case !result.readAt.IsZero():
-			stamp = &result.readAt
-		}
-	}
-
-	record := &repository.SyncStatus{
-		UserUID:      conn.UserUID,
-		Exchange:     conn.Exchange,
-		Label:        conn.Label,
-		LastSyncTime: stamp,
-		Status:       status,
-		TotalTrades:  result.TradeCount,
-		ErrorMessage: errMsg,
-	}
-	// Only a pass that wrote its row says where that row's read began; any
-	// other stamp is written with a NULL start (sameDayWindowStart).
-	if status == "completed" && result.snapshot != nil && !result.windowStart.IsZero() {
-		ws := result.windowStart.UTC()
-		record.LastWindowStart = &ws
-	}
-
-	if err := s.syncStatus.Upsert(ctx, record); err != nil {
-		s.logger.Warn("failed to persist sync status",
-			zap.String("user_uid", conn.UserUID),
-			zap.String("exchange", conn.Exchange),
-			zap.String("label", conn.Label),
-			zap.Error(err),
-		)
-	}
+	return status, errMsg
 }
 
 // reconcileCapitalFlow returns the snapshot's deposits/withdrawals. For eligible
@@ -2910,6 +2936,13 @@ func noteReconstructionFailure(result *SyncResult, err error) {
 		return
 	}
 	result.CapabilityWarnings = append(result.CapabilityWarnings, "history_reconstruction_failed")
+	// On IBKR the reconstruction spends the token's Flex slot first, so an
+	// expired token is refused HERE in its own words and the live balance
+	// that follows only sees the token gate's "cooling down". Missed here, the
+	// connection read as rate limited every night, forever.
+	if isCredentialRejection(err.Error()) {
+		result.CredentialsRejected = true
+	}
 }
 
 // persistHistoricalSnapshots is the upsert loop shared between the
