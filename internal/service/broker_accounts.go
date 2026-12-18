@@ -21,6 +21,10 @@ var ErrBrokerAccountsChanged = errors.New("broker_accounts_changed: the statemen
 // one of its accounts is already measured by another connection of the user.
 var ErrBrokerAccountMeasured = errors.New("broker_account_already_connected: an account in this statement is already measured by another connection")
 
+// ErrLabelHoldsOtherAccount refuses a connection whose label already carries
+// the history of other broker accounts: the two series would read as one.
+var ErrLabelHoldsOtherAccount = errors.New("label_holds_other_account: this label already holds the history of another broker account")
+
 // brokerAccountGuardTimeout bounds the database reads behind one guard check.
 const brokerAccountGuardTimeout = 10 * time.Second
 
@@ -90,19 +94,38 @@ func (s *ConnectionService) GuardBrokerAccounts(ctx context.Context, userUID, ex
 	}
 	switch {
 	case stored == current:
-		return nil
+		if past {
+			return nil
+		}
+		return s.repo.RememberLabelAccounts(ctx, userUID, exchange, label, current)
 	case past && (stored == "" || pinCovers(stored, current)):
 		return nil
 	case stored == "":
+		if err := s.checkLabelAccounts(ctx, userUID, exchange, label, current); err != nil {
+			return err
+		}
 		if err := s.checkBrokerAccountsFree(ctx, userUID, exchange, label, current); err != nil {
 			return err
 		}
 		if err := s.repo.SetBrokerAccounts(ctx, conn.ID, current); err != nil {
 			return fmt.Errorf("pin accounts: %w", err)
 		}
-		return nil
+		return s.repo.RememberLabelAccounts(ctx, userUID, exchange, label, current)
 	}
 	return ErrBrokerAccountsChanged
+}
+
+// checkLabelAccounts refuses accounts other than the ones the label's history
+// was measured on, which a deleted connection leaves behind with its rows.
+func (s *ConnectionService) checkLabelAccounts(ctx context.Context, userUID, exchange, label, pinned string) error {
+	known, err := s.repo.LabelAccounts(ctx, userUID, exchange, label)
+	if err != nil {
+		return err
+	}
+	if known != "" && known != pinned {
+		return ErrLabelHoldsOtherAccount
+	}
+	return nil
 }
 
 // checkBrokerAccountsFree refuses accounts another active connection of the
@@ -133,6 +156,9 @@ func (s *ConnectionService) brokerAccountsAtConnect(ctx context.Context, conn co
 		return "", nil
 	}
 	pinned := pinBrokerAccounts(userUID, accounts)
+	if err := s.checkLabelAccounts(ctx, userUID, exchange, label, pinned); err != nil {
+		return "", err
+	}
 	if err := s.checkBrokerAccountsFree(ctx, userUID, exchange, label, pinned); err != nil {
 		return "", err
 	}
@@ -150,7 +176,10 @@ func (s *ConnectionService) UnpinBrokerAccounts(ctx context.Context, userUID, ex
 	if err != nil {
 		return fmt.Errorf("look up connection: %w", err)
 	}
-	return s.repo.SetBrokerAccounts(ctx, conn.ID, "")
+	if err := s.repo.SetBrokerAccounts(ctx, conn.ID, ""); err != nil {
+		return err
+	}
+	return s.repo.ForgetLabelAccounts(ctx, userUID, exchange, label)
 }
 
 // awaitsRepin reports whether the connection's pin is cleared, as

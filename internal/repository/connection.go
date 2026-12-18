@@ -84,6 +84,7 @@ type ConnectionRepo struct {
 	hasRebuildRequestedAtCol bool
 	hasRebuildFromCol        bool
 	hasBrokerAccountsCol     bool
+	hasLabelAccountsTable    bool
 	hasOwnershipCols         bool
 	isTSSchema               bool // true = TS Prisma camelCase columns
 }
@@ -991,6 +992,13 @@ func (r *ConnectionRepo) getCapabilityFlags(ctx context.Context) (hasCredentials
 	rebuildRequestedCol := probe(r.colName("rebuild_requested_at"))
 	rebuildFromCol := probe(r.colName("rebuild_from"))
 	brokerAccountsCol := probe(r.colName("broker_accounts"))
+	labelAccountsTable := func() bool {
+		exists, err := r.columnExists(ctx, "label_broker_accounts", "accounts")
+		if err != nil {
+			probeFailed = true
+		}
+		return exists
+	}()
 	ownershipCols := probe(r.colName("ownership_proved_at")) && probe(r.colName("ownership_method"))
 
 	r.hasCredentialsHashCol = credHashCol
@@ -1002,6 +1010,7 @@ func (r *ConnectionRepo) getCapabilityFlags(ctx context.Context) (hasCredentials
 	r.hasRebuildRequestedAtCol = rebuildRequestedCol
 	r.hasRebuildFromCol = rebuildFromCol
 	r.hasBrokerAccountsCol = brokerAccountsCol
+	r.hasLabelAccountsTable = labelAccountsTable
 	r.hasOwnershipCols = ownershipCols
 	r.capabilitiesLoaded = !probeFailed
 
@@ -1357,6 +1366,73 @@ func (r *ConnectionRepo) SetBrokerAccounts(ctx context.Context, connID, pinned s
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
+	}
+	return nil
+}
+
+// HasLabelAccountsTable reports whether the schema includes
+// label_broker_accounts (migration 025). Without it a label is free to be
+// connected again over any account.
+func (r *ConnectionRepo) HasLabelAccountsTable(ctx context.Context) bool {
+	r.getCapabilityFlags(ctx)
+	r.capMu.Lock()
+	defer r.capMu.Unlock()
+	return r.hasLabelAccountsTable
+}
+
+func labelAccountsKey(exchange, label string) (string, string) {
+	return strings.ToLower(strings.TrimSpace(exchange)), strings.TrimSpace(label)
+}
+
+// LabelAccounts reads the account fingerprints a label's history was measured
+// on: empty when none is recorded. The record outlives the connection.
+func (r *ConnectionRepo) LabelAccounts(ctx context.Context, userUID, exchange, label string) (string, error) {
+	if !r.HasLabelAccountsTable(ctx) {
+		return "", nil
+	}
+	exchange, label = labelAccountsKey(exchange, label)
+	var accounts string
+	err := r.pool.QueryRow(ctx,
+		`SELECT accounts FROM label_broker_accounts WHERE user_uid = $1 AND exchange = $2 AND label = $3`,
+		userUID, exchange, label).Scan(&accounts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read label accounts: %w", err)
+	}
+	return accounts, nil
+}
+
+// RememberLabelAccounts records the accounts a label is measured on, replacing
+// an earlier record. No-op when the table is absent.
+func (r *ConnectionRepo) RememberLabelAccounts(ctx context.Context, userUID, exchange, label, accounts string) error {
+	if accounts == "" || !r.HasLabelAccountsTable(ctx) {
+		return nil
+	}
+	exchange, label = labelAccountsKey(exchange, label)
+	_, err := r.pool.Exec(ctx,
+		`INSERT INTO label_broker_accounts (user_uid, exchange, label, accounts) VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (user_uid, exchange, label) DO UPDATE SET accounts = EXCLUDED.accounts, updated_at = now()
+		 WHERE label_broker_accounts.accounts IS DISTINCT FROM EXCLUDED.accounts`,
+		userUID, exchange, label, accounts)
+	if err != nil {
+		return fmt.Errorf("remember label accounts: %w", err)
+	}
+	return nil
+}
+
+// ForgetLabelAccounts drops a label's record, so the next statement decides
+// the accounts again.
+func (r *ConnectionRepo) ForgetLabelAccounts(ctx context.Context, userUID, exchange, label string) error {
+	if !r.HasLabelAccountsTable(ctx) {
+		return nil
+	}
+	exchange, label = labelAccountsKey(exchange, label)
+	if _, err := r.pool.Exec(ctx,
+		`DELETE FROM label_broker_accounts WHERE user_uid = $1 AND exchange = $2 AND label = $3`,
+		userUID, exchange, label); err != nil {
+		return fmt.Errorf("forget label accounts: %w", err)
 	}
 	return nil
 }
