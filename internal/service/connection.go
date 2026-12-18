@@ -304,7 +304,11 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 		return err
 	}
 	if pinnedAccounts != "" {
-		if err := s.repo.SetBrokerAccounts(ctx, conn.ID, pinnedAccounts); err != nil && s.logger != nil {
+		err := s.repo.SetBrokerAccounts(ctx, conn.ID, pinnedAccounts)
+		if err == nil {
+			err = s.repo.RememberLabelAccounts(ctx, req.UserUID, normalizedExchange, normalizedLabel, pinnedAccounts)
+		}
+		if err != nil && s.logger != nil {
 			// The first statement pins it instead.
 			s.logger.Warn("pin broker accounts at connect failed",
 				zap.String("user_uid", req.UserUID),

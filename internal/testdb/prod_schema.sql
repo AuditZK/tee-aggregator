@@ -233,3 +233,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS portfolio_members_live
 
 CREATE INDEX IF NOT EXISTS portfolio_members_portfolio
     ON portfolio_members (portfolio_id);
+
+CREATE TABLE IF NOT EXISTS label_broker_accounts (
+    user_uid   TEXT NOT NULL REFERENCES users (uid) ON UPDATE CASCADE ON DELETE CASCADE,
+    exchange   TEXT NOT NULL,
+    label      TEXT NOT NULL,
+    accounts   TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_uid, exchange, label)
+);

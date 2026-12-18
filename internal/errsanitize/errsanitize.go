@@ -47,6 +47,9 @@ const (
 	// MsgBrokerAccountMeasured is an account another connection already
 	// measures: counted in both, it would count twice.
 	MsgBrokerAccountMeasured = "an account in this broker report is already connected, untick it in the report or add the others to the existing connection"
+	// MsgLabelHoldsOtherAccount is a name whose stored history was measured
+	// on another account: connected under it, the two would read as one.
+	MsgLabelHoldsOtherAccount = "this connection name already holds the history of another account, choose another name"
 )
 
 type category struct {
@@ -69,6 +72,7 @@ var categories = []category{
 	// connection twice, and the holder fixes it in the broker's query.
 	{"broker_accounts_changed", MsgBrokerAccountsChanged},
 	{"broker_account_already_connected", MsgBrokerAccountMeasured},
+	{"label_holds_other_account", MsgLabelHoldsOtherAccount},
 	// Rate limiting first: "cTrader token refresh rate-limited (429)" is a
 	// throttle, not a dead authorization, and the reauth patterns below would
 	// otherwise claim it.
