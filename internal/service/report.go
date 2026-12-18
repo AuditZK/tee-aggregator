@@ -47,6 +47,7 @@ type ReportService struct {
 // reportConnections is what a report reads about the connections behind it.
 type reportConnections interface {
 	GetExchangeMetadata(ctx context.Context, userUID string) ([]*ExchangeMetadata, error)
+	ConnectionDays(ctx context.Context, userUID string) (map[string]time.Time, error)
 	WalletVenueOwnership(ctx context.Context, userUID string, scope map[string]struct{}) (map[string]string, time.Time, error)
 }
 
@@ -287,6 +288,15 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 		return nil, fmt.Errorf("resolve external-rebuilder day set: %w", err)
 	}
 
+	var connectedOn map[string]time.Time
+	if s.connSvc != nil {
+		if connectedOn, err = s.connSvc.ConnectionDays(ctx, req.UserUID); err != nil {
+			// SEC-09, as above: a verified-from date earlier than the connection
+			// would claim AuditZK watched days it only read back.
+			return nil, fmt.Errorf("resolve connection days: %w", err)
+		}
+	}
+
 	snapshots = filterSnapshotsByExcludedExchanges(snapshots, req.ExcludedExchanges)
 
 	if req.Portfolio != nil {
@@ -398,7 +408,7 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 		ExchangeDetails:  s.buildExchangeDetails(ctx, req.UserUID, exchanges, scope),
 		DailyReturns:     toSigningDailyReturns(dailyReturns, snapshots, externalRebuilderDays),
 		MonthlyReturns:   toSigningMonthlyReturns(monthlyReturns),
-		VerifiedFrom:     verifiedFromOf(snapshots, externalRebuilderDays),
+		VerifiedFrom:     verifiedFromOf(snapshots, externalRebuilderDays, connectedOn),
 	}
 	if req.Portfolio != nil {
 		input.Portfolio = portfolioComposition(req.Portfolio)

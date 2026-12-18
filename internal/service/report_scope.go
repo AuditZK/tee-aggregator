@@ -76,16 +76,17 @@ func (s *ReportService) portfolioRebuilderDays(ctx context.Context, req *Generat
 	return days, nil
 }
 
-// verifiedFromOf is the first day past the last one rebuilt outside the enclave
-// and past the last time a connection came back to a series that went on without
-// it. Empty when no such day exists.
+// verifiedFromOf is the first day past the last one rebuilt outside the enclave,
+// past the day of each connection whose history starts before it (read back from
+// the venue, in the enclave or not), and past the last time a connection came
+// back to a series that went on without it. Empty when no such day exists.
 //
 // Silent past staleConnectionDays, a connection leaves the TWR at its last value
 // and rejoins as a new one, so what it lost meanwhile never reaches the return:
 // that is what pausing a losing account would buy. A gap nothing else recorded
 // through is not that, as in a platform outage or a one-account report. Same rule
 // as the analytics (services/verified-history.ts).
-func verifiedFromOf(snapshots []*repository.Snapshot, rebuilderDays map[time.Time]struct{}) string {
+func verifiedFromOf(snapshots []*repository.Snapshot, rebuilderDays map[time.Time]struct{}, connectedOn map[string]time.Time) string {
 	daysOfConnection := make(map[string]map[string]struct{})
 	recorded := make(map[string]struct{})
 	for _, snap := range snapshots {
@@ -105,12 +106,17 @@ func verifiedFromOf(snapshots []*repository.Snapshot, rebuilderDays map[time.Tim
 			boundary = next
 		}
 	}
-	for _, days := range daysOfConnection {
+	for key, days := range daysOfConnection {
 		sorted := make([]string, 0, len(days))
 		for day := range days {
 			sorted = append(sorted, day)
 		}
 		sort.Strings(sorted)
+		if on, ok := connectedOn[key]; ok {
+			if connected := on.Format(dateFormat); sorted[0] < connected && connected > boundary {
+				boundary = connected
+			}
+		}
 		for i := 1; i < len(sorted); i++ {
 			if sorted[i] > boundary && wentOnWithout(sorted[i-1], sorted[i], recorded) {
 				boundary = sorted[i]
