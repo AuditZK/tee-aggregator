@@ -2914,6 +2914,10 @@ func (s *SyncService) checkAgainstStoredDays(ctx context.Context, connMeta *repo
 		}
 	}
 
+	if source == sourceExternalRebuilder && !opts.window.isSet() {
+		mine = withoutConfirmedConnectDay(snapshots, mine, connMeta.CreatedAt)
+	}
+
 	day, measured, bad := contradictedDayOf(snapshots, mine, liveHoldsPreviousStatement(connMeta.Exchange))
 	if !bad {
 		return snapshots, nil
@@ -3411,6 +3415,40 @@ func (s *SyncService) applyInceptionDeposit(ctx context.Context, connMeta *repos
 // rebuilder's own gate carried sat far above both, which is why it published a
 // day off by a fifth.
 const reproductionTolerance = 0.001
+
+// withoutConfirmedConnectDay drops the connect day from the stored days when the
+// next midnight's live row confirms its rebuilt close. The row of that day was
+// read mid-day, so an account that moved since contradicts every rebuild. Both
+// rows booking a flow keeps it a witness: the midnight row resumed at the
+// connect-time read, and a full day written beside it books the evening twice.
+func withoutConfirmedConnectDay(rebuilt, stored []*repository.Snapshot, createdAt time.Time) []*repository.Snapshot {
+	if createdAt.IsZero() {
+		return stored
+	}
+	connected := calendarDay(createdAt.UTC())
+	on := func(days []*repository.Snapshot, day time.Time) *repository.Snapshot {
+		i := slices.IndexFunc(days, func(sn *repository.Snapshot) bool { return calendarDay(sn.Timestamp.UTC()).Equal(day) })
+		if i < 0 {
+			return nil
+		}
+		return days[i]
+	}
+	closing, midnight := on(rebuilt, connected), on(stored, connected.AddDate(0, 0, 1))
+	if closing == nil || midnight == nil || midnight.IsHistorical || midnight.FromExternalRebuilder || midnight.TotalEquity <= 0 {
+		return stored
+	}
+	if math.Abs(closing.TotalEquity-midnight.TotalEquity)/midnight.TotalEquity > liveDayCutTolerance {
+		return stored
+	}
+	if booksFlow(closing) && booksFlow(midnight) {
+		return stored
+	}
+	return slices.DeleteFunc(slices.Clone(stored), func(sn *repository.Snapshot) bool {
+		return calendarDay(sn.Timestamp.UTC()).Equal(connected)
+	})
+}
+
+func booksFlow(sn *repository.Snapshot) bool { return sn.Deposits != 0 || sn.Withdrawals != 0 }
 
 // contradictedDay reports the first day a reconstruction disagrees with a day
 // we measured directly, and by how much.

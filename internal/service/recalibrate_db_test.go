@@ -22,6 +22,7 @@ const rebuilderToken = "synthetic-internal-token"
 type fakeRebuilder struct {
 	fail     bool
 	dates    []time.Time // days answered; nil answers the three before today
+	deposits map[time.Time]float64
 	calls    atomic.Int32
 	override atomic.Value
 	since    atomic.Value
@@ -57,6 +58,7 @@ func (f *fakeRebuilder) serve(t *testing.T) *httptest.Server {
 				"date":            d,
 				"totalEquity":     1000 - float64(i),
 				"realizedBalance": 1000 - float64(i),
+				"deposits":        f.deposits[d],
 			})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -243,39 +245,28 @@ func TestDBRecalibrationAsksForTheStoredMonth(t *testing.T) {
 // the rebuild every night and the import never ended.
 func TestDBRecalibrationFinalizesWhenNothingPredatesTheConnection(t *testing.T) {
 	yesterday := startOfTodayUTC().AddDate(0, 0, -1)
-	for _, tc := range []struct {
-		name      string
-		dates     []time.Time
-		finalized bool
-	}{
-		{"only the connect day", []time.Time{yesterday}, true},
-		{"a day before it", []time.Time{yesterday.AddDate(0, 0, -1), yesterday}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newDBHarness(t)
-			h.seedRecalibrationCandidate(t, true)
-			if err := h.snaps.Upsert(h.ctx, &repository.Snapshot{
-				UserUID: dbUser, Exchange: "binance", Label: "main", Timestamp: yesterday,
-				TotalEquity: 1200, RealizedBalance: 1200, Deposits: 1200,
-			}); err != nil {
-				t.Fatal(err)
-			}
-			fake := &fakeRebuilder{dates: tc.dates}
-			h.sync.SetRebuilderClient(rebuilderclient.New(fake.serve(t).URL, rebuilderToken, zap.NewNop()))
+	h := newDBHarness(t)
+	h.seedRecalibrationCandidate(t, true)
+	if err := h.snaps.Upsert(h.ctx, &repository.Snapshot{
+		UserUID: dbUser, Exchange: "binance", Label: "main", Timestamp: yesterday,
+		TotalEquity: 1200, RealizedBalance: 1200, Deposits: 1200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeRebuilder{dates: []time.Time{yesterday}}
+	h.sync.SetRebuilderClient(rebuilderclient.New(fake.serve(t).URL, rebuilderToken, zap.NewNop()))
 
-			h.sync.RecalibrateRebuiltHistories(h.ctx)
+	h.sync.RecalibrateRebuiltHistories(h.ctx)
 
-			if fake.calls.Load() != 1 {
-				t.Fatalf("rebuilder calls = %d, want 1", fake.calls.Load())
-			}
-			if got := h.finalizedAt(t) != nil; got != tc.finalized {
-				t.Errorf("finalized = %v, want %v", got, tc.finalized)
-			}
-			row, err := h.snaps.GetLatestByUserExchangeLabelBefore(h.ctx, dbUser, "binance", "main", startOfTodayUTC())
-			if err != nil || row == nil || row.TotalEquity != 1200 || row.Deposits != 1200 {
-				t.Errorf("connect-day row = %+v (%v), want the live reading untouched", row, err)
-			}
-		})
+	if fake.calls.Load() != 1 {
+		t.Fatalf("rebuilder calls = %d, want 1", fake.calls.Load())
+	}
+	if h.finalizedAt(t) == nil {
+		t.Error("connection not finalized, want the import closed")
+	}
+	row, err := h.snaps.GetLatestByUserExchangeLabelBefore(h.ctx, dbUser, "binance", "main", startOfTodayUTC())
+	if err != nil || row == nil || row.TotalEquity != 1200 || row.Deposits != 1200 {
+		t.Errorf("connect-day row = %+v (%v), want the live reading untouched", row, err)
 	}
 }
 
@@ -306,6 +297,76 @@ func TestDBConnectRebuildFinalizesOnlyWhenNothingPredatesTheConnection(t *testin
 			}
 			if got := h.finalizedAt(t) != nil; got != tc.finalized {
 				t.Errorf("finalized = %v, want %v", got, tc.finalized)
+			}
+		})
+	}
+}
+
+// The rebuilt connect day is a close, the stored one a mid-day reading: the next
+// midnight's live row is what confirms it. Every other measured day still judges.
+func TestDBRecalibrationJudgesTheConnectDayByTheNextMidnight(t *testing.T) {
+	today := startOfTodayUTC()
+	yesterday, before := today.AddDate(0, 0, -1), today.AddDate(0, 0, -2)
+	row := func(day time.Time, equity, deposits float64) *repository.Snapshot {
+		return &repository.Snapshot{
+			UserUID: dbUser, Exchange: "binance", Label: "main", Timestamp: day,
+			TotalEquity: equity, RealizedBalance: equity, Deposits: deposits,
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		stored   []*repository.Snapshot
+		deposits map[time.Time]float64
+		accepted bool
+	}{
+		{"the account moved after the connection", []*repository.Snapshot{row(yesterday, 1200, 1200), row(today, 1000, 0)}, nil, true},
+		{"funded before the connection", []*repository.Snapshot{row(yesterday, 1200, 1200), row(today, 1000, 0)}, map[time.Time]float64{yesterday: 300}, true},
+		{"a flow only the midnight row books", []*repository.Snapshot{row(yesterday, 1200, 1200), row(today, 1000, 200)}, nil, true},
+		{"funded again in the evening, on both rows", []*repository.Snapshot{row(yesterday, 700, 700), row(today, 1000, 300)}, map[time.Time]float64{yesterday: 300}, false},
+		{"another account, off at midnight too", []*repository.Snapshot{row(yesterday, 1200, 1200), row(today, 1250, 0)}, nil, false},
+		{"an older measured day contradicts it", []*repository.Snapshot{row(before, 1500, 0), row(yesterday, 1200, 0), row(today, 1000, 0)}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDBHarness(t)
+			h.seedRecalibrationCandidate(t, true)
+			if err := h.snaps.UpsertBatch(h.ctx, tc.stored); err != nil {
+				t.Fatal(err)
+			}
+			fake := &fakeRebuilder{deposits: tc.deposits}
+			h.sync.SetRebuilderClient(rebuilderclient.New(fake.serve(t).URL, rebuilderToken, zap.NewNop()))
+
+			h.sync.RecalibrateRebuiltHistories(h.ctx)
+
+			if fake.calls.Load() != 1 {
+				t.Fatalf("rebuilder calls = %d, want 1", fake.calls.Load())
+			}
+			if got := h.finalizedAt(t) != nil; got != tc.accepted {
+				t.Errorf("finalized = %v, want %v", got, tc.accepted)
+			}
+			rows, err := h.snaps.GetByUserAndDateRange(h.ctx, dbUser, today.AddDate(0, 0, -7), today)
+			if err != nil {
+				t.Fatal(err)
+			}
+			byDay := map[time.Time]*repository.Snapshot{}
+			for _, s := range rows {
+				byDay[s.Timestamp.UTC()] = s
+			}
+			if !tc.accepted {
+				if len(byDay) != len(tc.stored) {
+					t.Errorf("stored days = %d, want the %d seeded", len(byDay), len(tc.stored))
+				}
+				for _, want := range tc.stored {
+					if got := byDay[want.Timestamp]; got == nil || got.TotalEquity != want.TotalEquity || got.Deposits != want.Deposits {
+						t.Errorf("%s = %+v, want it untouched", want.Timestamp.Format("2006-01-02"), got)
+					}
+				}
+				return
+			}
+			if got := byDay[yesterday]; got == nil || got.TotalEquity != 999 || got.Deposits != tc.deposits[yesterday] || !got.FromExternalRebuilder {
+				t.Errorf("connect day = %+v, want the rebuilt close without the inception deposit", got)
+			}
+			if got, want := byDay[today], tc.stored[len(tc.stored)-1]; got == nil || got.TotalEquity != want.TotalEquity || got.Deposits != want.Deposits {
+				t.Errorf("midnight row = %+v, want it untouched", got)
 			}
 		})
 	}
