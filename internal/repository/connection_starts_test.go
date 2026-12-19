@@ -42,7 +42,7 @@ func TestConnectionStartsByUserListsPausedConnections(t *testing.T) {
 		t.Fatalf("got %d connections, want the live and the paused one", len(starts))
 	}
 	for _, s := range starts {
-		if s.Exchange != "ibkr" || s.CreatedAt.IsZero() {
+		if s.Exchange != "ibkr" || s.Since.IsZero() {
 			t.Errorf("start = %+v", s)
 		}
 	}

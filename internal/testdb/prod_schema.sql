@@ -240,5 +240,7 @@ CREATE TABLE IF NOT EXISTS label_broker_accounts (
     label      TEXT NOT NULL,
     accounts   TEXT NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    watched_since TIMESTAMPTZ,
+    last_read_at  TIMESTAMPTZ,
     PRIMARY KEY (user_uid, exchange, label)
 );

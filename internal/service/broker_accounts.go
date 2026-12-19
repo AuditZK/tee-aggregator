@@ -97,7 +97,7 @@ func (s *ConnectionService) GuardBrokerAccounts(ctx context.Context, userUID, ex
 		if past {
 			return nil
 		}
-		return s.repo.RememberLabelAccounts(ctx, userUID, exchange, label, current)
+		return s.repo.RememberLabelAccounts(ctx, userUID, exchange, label, current, conn.CreatedAt)
 	case past && (stored == "" || pinCovers(stored, current)):
 		return nil
 	case stored == "":
@@ -110,7 +110,7 @@ func (s *ConnectionService) GuardBrokerAccounts(ctx context.Context, userUID, ex
 		if err := s.repo.SetBrokerAccounts(ctx, conn.ID, current); err != nil {
 			return fmt.Errorf("pin accounts: %w", err)
 		}
-		return s.repo.RememberLabelAccounts(ctx, userUID, exchange, label, current)
+		return s.repo.RememberLabelAccounts(ctx, userUID, exchange, label, current, conn.CreatedAt)
 	}
 	return ErrBrokerAccountsChanged
 }
