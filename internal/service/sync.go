@@ -1483,7 +1483,11 @@ func (s *SyncService) liveBalance(ctx context.Context, conn connector.Connector,
 	if err != nil {
 		result.Error = egressSyncError("get balance", err)
 		result.RateLimited = isRateLimitError(err.Error())
-		result.CredentialsRejected = isCredentialRejection(err.Error())
+		// Never cleared here: an expired IBKR token is named by the reconstruction
+		// that ran first, and this read only finds the token cooling down.
+		if isCredentialRejection(err.Error()) {
+			result.CredentialsRejected = true
+		}
 		s.logger.Error(classifySyncError("get balance: "+err.Error()), zap.String("exchange", connMeta.Exchange), zap.String("label", connMeta.Label), zap.String("step", "get_balance"), zap.Duration("elapsed", time.Since(start)), zap.Error(err))
 		return nil, false
 	}
