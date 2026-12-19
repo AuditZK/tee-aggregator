@@ -160,6 +160,7 @@ func resolveActivityWindow(startOfDay, lastSnapshot time.Time) (start time.Time,
 // mid-day: a ledger dated by day (IBKR Flex) stamps a flow at midnight, and a
 // window resuming mid-morning would drop it for good.
 var instantLedgerExchanges = map[string]bool{
+	"alpaca":      true, // filtered on created_at, not on the settlement date
 	"binance":     true,
 	"bitget":      true,
 	"bybit":       true,
@@ -2364,9 +2365,53 @@ func (s *SyncService) reconstructHistory(ctx context.Context, connMeta *reposito
 		zap.Int64("rebuild_duration_ms", res.DurationMs),
 	)
 
+	if !opts.dryRun && !opts.window.isSet() && nothingBeforeConnection(res.Snapshots, connMeta.CreatedAt) {
+		if err := s.finalizeEmptyRebuild(ctx, connMeta); err != nil {
+			s.logger.Warn("history backfill: finalize failed, retried at midnight",
+				zap.String("user_uid", connMeta.UserUID),
+				zap.String("exchange", connMeta.Exchange),
+				zap.Error(err),
+			)
+		}
+		return
+	}
+
 	opts.coveredFrom = res.CoveredFrom
 	firstSync := s.isFirstSync(ctx, connMeta)
 	s.persistHistoricalSnapshots(ctx, connMeta, res.Snapshots, firstSync, sourceExternalRebuilder, opts)
+}
+
+// nothingBeforeConnection reports a rebuild that answered and found no funded
+// day before the one the connection was made on: the live rows already hold
+// the whole account. An empty answer is not one, it may be a failed read.
+func nothingBeforeConnection(days []*connector.HistoricalSnapshot, createdAt time.Time) bool {
+	days = withoutLeadingEmptyDays(days)
+	if len(days) == 0 || createdAt.IsZero() {
+		return false
+	}
+	connected := calendarDay(createdAt.UTC())
+	return !slices.ContainsFunc(days, func(d *connector.HistoricalSnapshot) bool {
+		return calendarDay(d.Date.UTC()).Before(connected)
+	})
+}
+
+// finalizeEmptyRebuild closes a rebuild that has nothing to import. Left open,
+// analytics shows the import as running for a day, and the midnight pass sends
+// the credentials out again for a connect day whose close rarely matches the
+// mid-day reading stored for it.
+func (s *SyncService) finalizeEmptyRebuild(ctx context.Context, connMeta *repository.ExchangeConnection) error {
+	if s.connSvc == nil {
+		return nil
+	}
+	if err := s.connSvc.MarkRebuildFinalized(ctx, connMeta.ID, time.Now().UTC()); err != nil {
+		return fmt.Errorf("mark finalized: %w", err)
+	}
+	s.logger.Info("history rebuild finalized: no day before the connection",
+		zap.String("user_uid", connMeta.UserUID),
+		zap.String("exchange", connMeta.Exchange),
+		zap.String("label", connMeta.Label),
+	)
+	return nil
 }
 
 // externalRebuilderExchanges lists the exchanges the deployed rebuilder
@@ -2663,6 +2708,14 @@ func (s *SyncService) recalibrateOne(ctx context.Context, conn *repository.Excha
 	creds = nil
 	if err != nil {
 		return fmt.Errorf("rebuilder request: %w", err)
+	}
+
+	if nothingBeforeConnection(res.Snapshots, conn.CreatedAt) {
+		if err := s.finalizeEmptyRebuild(ctx, conn); err != nil {
+			return err
+		}
+		s.notifyHistoryRebuilt(ctx, conn.UserUID)
+		return nil
 	}
 
 	// 4. Overwrite the previously-rebuilt snapshots with the recalibrated ones.

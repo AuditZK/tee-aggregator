@@ -12,6 +12,7 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/trackrecord/enclave/internal/connector"
 	"github.com/trackrecord/enclave/internal/rebuilderclient"
 	"github.com/trackrecord/enclave/internal/repository"
 )
@@ -20,6 +21,7 @@ const rebuilderToken = "synthetic-internal-token"
 
 type fakeRebuilder struct {
 	fail     bool
+	dates    []time.Time // days answered; nil answers the three before today
 	calls    atomic.Int32
 	override atomic.Value
 	since    atomic.Value
@@ -45,9 +47,14 @@ func (f *fakeRebuilder) serve(t *testing.T) *httptest.Server {
 		}
 		today := startOfTodayUTC()
 		days := []map[string]any{}
-		for i := 3; i >= 1; i-- {
+		dates := f.dates
+		if dates == nil {
+			dates = []time.Time{today.AddDate(0, 0, -3), today.AddDate(0, 0, -2), today.AddDate(0, 0, -1)}
+		}
+		for _, d := range dates {
+			i := int(today.Sub(d) / (24 * time.Hour))
 			days = append(days, map[string]any{
-				"date":            today.AddDate(0, 0, -i),
+				"date":            d,
 				"totalEquity":     1000 - float64(i),
 				"realizedBalance": 1000 - float64(i),
 			})
@@ -226,6 +233,79 @@ func TestDBRecalibrationAsksForTheStoredMonth(t *testing.T) {
 			}
 			if got, _ := fake.since.Load().(string); got != tc.want {
 				t.Errorf("since = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// An account opened the day it was connected has nothing to import. Its close
+// differs from the mid-day reading stored for that day, so the pass rejected
+// the rebuild every night and the import never ended.
+func TestDBRecalibrationFinalizesWhenNothingPredatesTheConnection(t *testing.T) {
+	yesterday := startOfTodayUTC().AddDate(0, 0, -1)
+	for _, tc := range []struct {
+		name      string
+		dates     []time.Time
+		finalized bool
+	}{
+		{"only the connect day", []time.Time{yesterday}, true},
+		{"a day before it", []time.Time{yesterday.AddDate(0, 0, -1), yesterday}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDBHarness(t)
+			h.seedRecalibrationCandidate(t, true)
+			if err := h.snaps.Upsert(h.ctx, &repository.Snapshot{
+				UserUID: dbUser, Exchange: "binance", Label: "main", Timestamp: yesterday,
+				TotalEquity: 1200, RealizedBalance: 1200, Deposits: 1200,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			fake := &fakeRebuilder{dates: tc.dates}
+			h.sync.SetRebuilderClient(rebuilderclient.New(fake.serve(t).URL, rebuilderToken, zap.NewNop()))
+
+			h.sync.RecalibrateRebuiltHistories(h.ctx)
+
+			if fake.calls.Load() != 1 {
+				t.Fatalf("rebuilder calls = %d, want 1", fake.calls.Load())
+			}
+			if got := h.finalizedAt(t) != nil; got != tc.finalized {
+				t.Errorf("finalized = %v, want %v", got, tc.finalized)
+			}
+			row, err := h.snaps.GetLatestByUserExchangeLabelBefore(h.ctx, dbUser, "binance", "main", startOfTodayUTC())
+			if err != nil || row == nil || row.TotalEquity != 1200 || row.Deposits != 1200 {
+				t.Errorf("connect-day row = %+v (%v), want the live reading untouched", row, err)
+			}
+		})
+	}
+}
+
+func TestDBConnectRebuildFinalizesOnlyWhenNothingPredatesTheConnection(t *testing.T) {
+	today := startOfTodayUTC()
+	for _, tc := range []struct {
+		name      string
+		fail      bool
+		dates     []time.Time
+		finalized bool
+	}{
+		{"only the connect day", false, []time.Time{today}, true},
+		{"older days", false, []time.Time{today.AddDate(0, 0, -1), today}, false},
+		{"empty answer", false, []time.Time{}, false},
+		{"failed rebuild", true, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDBHarness(t)
+			h.seedRecalibrationCandidateCreated(t, true, today.Add(time.Minute))
+			h.plant(dbKey, dbSecret, &scriptedConnector{exchange: "binance", balances: []connector.Balance{{Equity: 1000, Available: 1000}}})
+			fake := &fakeRebuilder{fail: tc.fail, dates: tc.dates}
+			h.sync.SetRebuilderClient(rebuilderclient.New(fake.serve(t).URL, rebuilderToken, zap.NewNop()))
+
+			h.sync.ReconstructHistoryOnConnect(h.ctx, dbUser, "binance", "main")
+
+			if fake.calls.Load() != 1 {
+				t.Fatalf("rebuilder calls = %d, want 1", fake.calls.Load())
+			}
+			if got := h.finalizedAt(t) != nil; got != tc.finalized {
+				t.Errorf("finalized = %v, want %v", got, tc.finalized)
 			}
 		})
 	}
