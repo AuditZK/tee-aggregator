@@ -1,8 +1,15 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"testing"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/trackrecord/enclave/internal/connector"
+	"github.com/trackrecord/enclave/internal/repository"
 )
 
 // The raw errors the connectors produced in prod for credentials their
@@ -76,6 +83,61 @@ func TestSyncStatusRow_ExpiredFlexTokenBeatsTheDeferral(t *testing.T) {
 	}
 	if msg != "reauth_required: "+credentialsRejectedMsg {
 		t.Errorf("errorMessage = %q, want the reauth_required marker", msg)
+	}
+}
+
+// refusingStatements fails the reconstruction and the live read that follows,
+// each with its own error.
+type refusingStatements struct {
+	connector.Connector
+	history, live error
+}
+
+func (c refusingStatements) GetHistoricalSnapshots(context.Context, time.Time) ([]*connector.HistoricalSnapshot, error) {
+	return nil, c.history
+}
+
+func (c refusingStatements) GetBalance(context.Context) (*connector.Balance, error) {
+	return nil, c.live
+}
+
+// The two reads in the order a sync runs them: whichever one hears the refusal,
+// the other must not erase it, and neither may invent one.
+func TestSyncReads_CredentialRefusalSurvivesTheWholeSync(t *testing.T) {
+	expired := errors.New("flex request failed: 1012 - Token has expired.")
+	invalid := errors.New("flex request failed: 1015 - Token is invalid.")
+	notReady := errors.New("transient connector error: flex request failed: 1001 - Statement could not be generated at this time.")
+
+	for name, tc := range map[string]struct {
+		history, live error
+		wantReauth    bool
+	}{
+		"expired, then cooling down":     {expired, connector.ErrFlexTokenBusy, true},
+		"invalid, then cooling down":     {invalid, connector.ErrFlexTokenBusy, true},
+		"refused on both reads":          {expired, expired, true},
+		"refused on the live read only":  {notReady, expired, true},
+		"not ready, then cooling down":   {notReady, connector.ErrFlexTokenBusy, false},
+		"cooling down on both reads":     {connector.ErrFlexTokenBusy, connector.ErrFlexTokenBusy, false},
+		"not ready, then a broken route": {notReady, errors.New("dial tcp: no such host"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &SyncService{logger: zap.NewNop()}
+			meta := &repository.ExchangeConnection{ID: "conn-1", UserUID: "user-1", Exchange: "ibkr", Label: "main"}
+			conn := refusingStatements{history: tc.history, live: tc.live}
+			result := &SyncResult{}
+
+			_, _, _ = s.reconstructIfEverySync(context.Background(), meta, conn, result)
+			if _, ok := s.liveBalance(context.Background(), conn, meta, result, time.Now()); ok {
+				t.Fatal("the live read was expected to fail")
+			}
+			result.RetryArmed = result.rateLimited()
+
+			status, msg := syncStatusRow(result)
+			gotReauth := status == "error" && msg == "reauth_required: "+credentialsRejectedMsg
+			if gotReauth != tc.wantReauth {
+				t.Errorf("row = (%q, %q), want reauth_required: %v", status, msg, tc.wantReauth)
+			}
+		})
 	}
 }
 
