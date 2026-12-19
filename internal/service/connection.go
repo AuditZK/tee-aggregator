@@ -306,7 +306,7 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 	if pinnedAccounts != "" {
 		err := s.repo.SetBrokerAccounts(ctx, conn.ID, pinnedAccounts)
 		if err == nil {
-			err = s.repo.RememberLabelAccounts(ctx, req.UserUID, normalizedExchange, normalizedLabel, pinnedAccounts)
+			err = s.repo.RememberLabelAccounts(ctx, req.UserUID, normalizedExchange, normalizedLabel, pinnedAccounts, conn.CreatedAt)
 		}
 		if err != nil && s.logger != nil {
 			// The first statement pins it instead.
@@ -771,8 +771,9 @@ func (s *ConnectionService) GetHistoryTarget(ctx context.Context, userUID, excha
 
 // GetExchangeMetadata returns exchange-level metadata for active connections.
 // ConnectionDays maps each of the user's connections, by snapshotConnectionKey,
-// to the UTC day it was created. A label connected again keeps the day of the
-// connection in place.
+// to the UTC day it has been watched since. A label connected again starts at
+// the connection in place, unless that one replaced another on the same broker
+// accounts soon enough (repository.ReconnectGrace).
 func (s *ConnectionService) ConnectionDays(ctx context.Context, userUID string) (map[string]time.Time, error) {
 	starts, err := s.repo.ConnectionStartsByUser(ctx, userUID)
 	if err != nil {
@@ -781,7 +782,7 @@ func (s *ConnectionService) ConnectionDays(ctx context.Context, userUID string) 
 	out := make(map[string]time.Time, len(starts))
 	for _, c := range starts {
 		key := snapshotConnectionKey(c.Exchange, c.Label)
-		day := calendarDay(c.CreatedAt.UTC())
+		day := calendarDay(c.Since.UTC())
 		if prev, ok := out[key]; !ok || day.After(prev) {
 			out[key] = day
 		}

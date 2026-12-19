@@ -85,6 +85,7 @@ type ConnectionRepo struct {
 	hasRebuildFromCol        bool
 	hasBrokerAccountsCol     bool
 	hasLabelAccountsTable    bool
+	hasLabelWatchCols        bool
 	hasOwnershipCols         bool
 	isTSSchema               bool // true = TS Prisma camelCase columns
 }
@@ -992,13 +993,15 @@ func (r *ConnectionRepo) getCapabilityFlags(ctx context.Context) (hasCredentials
 	rebuildRequestedCol := probe(r.colName("rebuild_requested_at"))
 	rebuildFromCol := probe(r.colName("rebuild_from"))
 	brokerAccountsCol := probe(r.colName("broker_accounts"))
-	labelAccountsTable := func() bool {
-		exists, err := r.columnExists(ctx, "label_broker_accounts", "accounts")
+	probeLabel := func(column string) bool {
+		exists, err := r.columnExists(ctx, "label_broker_accounts", column)
 		if err != nil {
 			probeFailed = true
 		}
 		return exists
-	}()
+	}
+	labelAccountsTable := probeLabel("accounts")
+	labelWatchCols := probeLabel("watched_since") && probeLabel("last_read_at")
 	ownershipCols := probe(r.colName("ownership_proved_at")) && probe(r.colName("ownership_method"))
 
 	r.hasCredentialsHashCol = credHashCol
@@ -1011,6 +1014,7 @@ func (r *ConnectionRepo) getCapabilityFlags(ctx context.Context) (hasCredentials
 	r.hasRebuildFromCol = rebuildFromCol
 	r.hasBrokerAccountsCol = brokerAccountsCol
 	r.hasLabelAccountsTable = labelAccountsTable
+	r.hasLabelWatchCols = labelWatchCols
 	r.hasOwnershipCols = ownershipCols
 	r.capabilitiesLoaded = !probeFailed
 
@@ -1380,6 +1384,15 @@ func (r *ConnectionRepo) HasLabelAccountsTable(ctx context.Context) bool {
 	return r.hasLabelAccountsTable
 }
 
+// hasLabelWatch reports whether label_broker_accounts also dates what it
+// records (migration 026). Without it a reconnection always starts again.
+func (r *ConnectionRepo) hasLabelWatch(ctx context.Context) bool {
+	r.getCapabilityFlags(ctx)
+	r.capMu.Lock()
+	defer r.capMu.Unlock()
+	return r.hasLabelAccountsTable && r.hasLabelWatchCols
+}
+
 func labelAccountsKey(exchange, label string) (string, string) {
 	return strings.ToLower(strings.TrimSpace(exchange)), strings.TrimSpace(label)
 }
@@ -1404,13 +1417,40 @@ func (r *ConnectionRepo) LabelAccounts(ctx context.Context, userUID, exchange, l
 	return accounts, nil
 }
 
-// RememberLabelAccounts records the accounts a label is measured on, replacing
-// an earlier record. No-op when the table is absent.
-func (r *ConnectionRepo) RememberLabelAccounts(ctx context.Context, userUID, exchange, label, accounts string) error {
+// ReconnectGrace is how long after the last read of an account its connection
+// can be replaced without starting the watched period again.
+const ReconnectGrace = 14 * 24 * time.Hour
+
+// RememberLabelAccounts records the accounts a label was just read on, by the
+// connection created at connectedAt, replacing an earlier record. The label
+// keeps the day it was first watched when that connection reads the same
+// accounts and came within ReconnectGrace of the last read. The gap is taken
+// from the reads, not from the snapshots: a statement fills those back in.
+// No-op when the table is absent.
+func (r *ConnectionRepo) RememberLabelAccounts(ctx context.Context, userUID, exchange, label, accounts string, connectedAt time.Time) error {
 	if accounts == "" || !r.HasLabelAccountsTable(ctx) {
 		return nil
 	}
 	exchange, label = labelAccountsKey(exchange, label)
+	if r.hasLabelWatch(ctx) {
+		_, err := r.pool.Exec(ctx,
+			`INSERT INTO label_broker_accounts AS l (user_uid, exchange, label, accounts, watched_since, last_read_at)
+			 VALUES ($1, $2, $3, $4, $5, now())
+			 ON CONFLICT (user_uid, exchange, label) DO UPDATE SET
+			   watched_since = CASE
+			     WHEN l.accounts = EXCLUDED.accounts
+			      AND EXCLUDED.watched_since <= l.last_read_at + make_interval(secs => $6)
+			     THEN LEAST(l.watched_since, EXCLUDED.watched_since)
+			     ELSE EXCLUDED.watched_since END,
+			   updated_at = CASE WHEN l.accounts = EXCLUDED.accounts THEN l.updated_at ELSE now() END,
+			   accounts = EXCLUDED.accounts,
+			   last_read_at = now()`,
+			userUID, exchange, label, accounts, connectedAt.UTC(), ReconnectGrace.Seconds())
+		if err != nil {
+			return fmt.Errorf("remember label accounts: %w", err)
+		}
+		return nil
+	}
 	_, err := r.pool.Exec(ctx,
 		`INSERT INTO label_broker_accounts (user_uid, exchange, label, accounts) VALUES ($1, $2, $3, $4)
 		 ON CONFLICT (user_uid, exchange, label) DO UPDATE SET accounts = EXCLUDED.accounts, updated_at = now()
@@ -1471,18 +1511,25 @@ func (r *ConnectionRepo) qcol(snakeName string) string {
 	return `"` + r.colName(snakeName) + `"`
 }
 
-// ConnectionStart is when one of a user's connections was created.
+// ConnectionStart is since when one of a user's connections has been watched.
 type ConnectionStart struct {
-	Exchange  string
-	Label     string
-	CreatedAt time.Time
+	Exchange string
+	Label    string
+	Since    time.Time
 }
 
-// ConnectionStartsByUser lists when each of the user's connections, paused
-// ones included, was created.
+// ConnectionStartsByUser lists since when each of the user's connections,
+// paused ones included, has been watched: its creation, or the day kept from
+// the connection it replaced on the same accounts (RememberLabelAccounts).
 func (r *ConnectionRepo) ConnectionStartsByUser(ctx context.Context, userUID string) ([]ConnectionStart, error) {
-	r.getCapabilityFlags(ctx) // primes isTSSchema
-	query := `SELECT exchange, label, ` + r.qcol("created_at") + ` FROM exchange_connections WHERE ` + r.qcol("user_uid") + ` = $1`
+	watched, join := "NULL::timestamptz", ""
+	if r.hasLabelWatch(ctx) && r.HasBrokerAccountsCol(ctx) {
+		watched = "l.watched_since"
+		join = ` LEFT JOIN label_broker_accounts l ON l.user_uid = c.` + r.qcol("user_uid") + `
+			AND l.exchange = LOWER(TRIM(c.exchange)) AND l.label = TRIM(c.label) AND l.accounts = c.` + r.qcol("broker_accounts")
+	}
+	query := `SELECT c.exchange, c.label, c.` + r.qcol("created_at") + `, ` + watched + `
+		FROM exchange_connections c` + join + ` WHERE c.` + r.qcol("user_uid") + ` = $1`
 	rows, err := r.pool.Query(ctx, query, userUID)
 	if err != nil {
 		return nil, err
@@ -1491,8 +1538,12 @@ func (r *ConnectionRepo) ConnectionStartsByUser(ctx context.Context, userUID str
 	var out []ConnectionStart
 	for rows.Next() {
 		var c ConnectionStart
-		if err := rows.Scan(&c.Exchange, &c.Label, &c.CreatedAt); err != nil {
+		var watchedSince *time.Time
+		if err := rows.Scan(&c.Exchange, &c.Label, &c.Since, &watchedSince); err != nil {
 			return nil, err
+		}
+		if watchedSince != nil && watchedSince.Before(c.Since) {
+			c.Since = *watchedSince
 		}
 		out = append(out, c)
 	}
