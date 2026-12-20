@@ -110,6 +110,11 @@ type Snapshot struct {
 	Breakdown       *MarketBreakdown `json:"breakdown,omitempty"`
 	CreatedAt       time.Time        `json:"created_at"`
 
+	// WrittenAt is when the row was last written. Read on the TS schema, which
+	// production runs; on the Go schema, which stamps the first write only, it
+	// is that one.
+	WrittenAt time.Time `json:"-"`
+
 	// IsHistorical marks snapshots reconstructed from broker history (e.g.
 	// IBKR Flex daily summaries: equity only, no per-trade detail). Live
 	// snapshots from the realtime sync window are false. Persisted only on
@@ -295,21 +300,6 @@ func (r *SnapshotRepo) GetByUserAndDateRange(ctx context.Context, userUID string
 	return r.getByUserAndDateRange(ctx, userUID, start, end)
 }
 
-// GetVerifiableByUserAndDateRange returns snapshots eligible for inclusion in
-// a signed report. As of PayloadVersion 1.3 (see internal/signing) this is the
-// FULL set — live + in-enclave-reconstructed + external-rebuilder-reconstructed
-// — and the per-day verifiability is encoded in the signed payload itself via
-// the daily_returns[*].verifiability_class field. Verifiers who require strict
-// in-enclave-only data filter the daily returns at consumption time.
-//
-// Earlier payload versions (≤ 1.2) excluded external-rebuilder snapshots at
-// this layer (SEC-001). That coarse-grained gate is now replaced by per-day
-// labelling so the same signed report can convey both live and rebuilt
-// history with cryptographically attested provenance.
-func (r *SnapshotRepo) GetVerifiableByUserAndDateRange(ctx context.Context, userUID string, start, end time.Time) ([]*Snapshot, error) {
-	return r.getByUserAndDateRange(ctx, userUID, start, end)
-}
-
 // ExternalRebuilderDay is one connection's day holding a snapshot from the
 // external history-rebuilder.
 type ExternalRebuilderDay struct {
@@ -344,8 +334,11 @@ func (r *SnapshotRepo) IsFromExternalRebuilder(ctx context.Context, userUID, exc
 	return rebuilt, err
 }
 
-// GetExternalRebuilderConnectionDays is GetExternalRebuilderDays by connection,
-// for a report that covers only some of them.
+// GetExternalRebuilderConnectionDays returns the UTC days, as stored, on which
+// each of the user's connections holds a snapshot from the external
+// history-rebuilder in [start, end]. Empty on a schema without the column
+// (pre-015), where no such row exists. The days are bucketed in UTC, not in the
+// session timezone (DATA-05).
 func (r *SnapshotRepo) GetExternalRebuilderConnectionDays(ctx context.Context, userUID string, start, end time.Time) ([]ExternalRebuilderDay, error) {
 	if !r.hasFromExternalRebuilderColumn(ctx) {
 		return nil, nil
@@ -376,54 +369,6 @@ func (r *SnapshotRepo) GetExternalRebuilderConnectionDays(ctx context.Context, u
 		days = append(days, d)
 	}
 	return days, rows.Err()
-}
-
-// GetExternalRebuilderDays returns the set of UTC day-keys (00:00:00 of the
-// day) for which the user has at least one snapshot produced by the external
-// history-rebuilder service in [start, end]. The signed-report builder uses
-// this to label each daily return with its verifiability_class without
-// scanning every individual snapshot. On a schema that doesn't have the
-// from_external_rebuilder column (legacy TS/Prisma), the returned map is
-// empty — every day is treated as in-enclave/live, which matches the pre-
-// migration-015 reality.
-func (r *SnapshotRepo) GetExternalRebuilderDays(ctx context.Context, userUID string, start, end time.Time) (map[time.Time]struct{}, error) {
-	out := make(map[time.Time]struct{})
-	if !r.hasFromExternalRebuilderColumn(ctx) {
-		return out, nil
-	}
-	// DATA-05: truncate in UTC, not the Postgres session timezone. `timestamp`
-	// is TIMESTAMPTZ; `date_trunc('day', timestamp)` alone buckets by the
-	// session TZ, so on a non-UTC connection the day keys would not line up with
-	// the midnight-UTC keys the signing layer builds — silently dropping
-	// rebuilder taint. `AT TIME ZONE 'UTC'` pins the bucket to the UTC calendar
-	// day regardless of session settings.
-	// The TS schema names the user column "userUid"; hitting the snake_case
-	// name there is a hard SQL error, not an empty result.
-	userCol := "user_uid"
-	if r.isTSSchema {
-		userCol = `"userUid"`
-	}
-	rows, err := r.pool.Query(ctx, fmt.Sprintf(`
-		SELECT DISTINCT date_trunc('day', timestamp AT TIME ZONE 'UTC') AS day
-		FROM snapshot_data
-		WHERE %s = $1 AND timestamp >= $2 AND timestamp <= $3
-		  AND from_external_rebuilder = TRUE`, userCol),
-		userUID, start, end,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var day time.Time
-		if err := rows.Scan(&day); err != nil {
-			return nil, err
-		}
-		// Rebuild the key as midnight UTC from the calendar components so it
-		// matches the signing layer's keys exactly, whatever location pgx used.
-		out[time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC)] = struct{}{}
-	}
-	return out, rows.Err()
 }
 
 // GetLatestSnapshotChange returns the most recent moment at which one of the
@@ -681,7 +626,7 @@ func (r *SnapshotRepo) getByUserAndDateRangeTS(ctx context.Context, userUID stri
 		SELECT id, "userUid", exchange, label, timestamp,
 			"totalEquity", "realizedBalance", "unrealizedPnL",
 			deposits, withdrawals,
-			breakdown_by_market, "createdAt"%s
+			breakdown_by_market, "createdAt", COALESCE("updatedAt", "createdAt")%s
 		FROM snapshot_data
 		WHERE "userUid" = $1 AND timestamp >= $2 AND timestamp <= $3
 		ORDER BY timestamp`, originCol)
@@ -692,7 +637,7 @@ func (r *SnapshotRepo) getByUserAndDateRangeTS(ctx context.Context, userUID stri
 	}
 	defer rows.Close()
 
-	return r.scanSnapshotsTSOrigin(rows, hasOrigin)
+	return r.scanSnapshotsTSWritten(rows, true, hasOrigin)
 }
 
 // GetLatestByUser returns the most recent snapshot for a user
@@ -1297,6 +1242,7 @@ func (r *SnapshotRepo) scanSnapshots(rows pgx.Rows, hasLabel, hasHist bool) ([]*
 		if err != nil {
 			return nil, err
 		}
+		s.WrittenAt = s.CreatedAt
 
 		if len(breakdownJSON) > 0 {
 			json.Unmarshal(breakdownJSON, &s.Breakdown)
@@ -1320,12 +1266,12 @@ func (r *SnapshotRepo) scanSnapshots(rows pgx.Rows, hasLabel, hasHist bool) ([]*
 // rows predating the global aggregate), the totals fall back to zero, which
 // matches TS behaviour for those same rows.
 func (r *SnapshotRepo) scanSnapshotsTS(rows pgx.Rows) ([]*Snapshot, error) {
-	return r.scanSnapshotsTSOrigin(rows, false)
+	return r.scanSnapshotsTSWritten(rows, false, false)
 }
 
-// scanSnapshotsTSOrigin scans the TS column list, plus from_external_rebuilder
-// as the last column when the query selected it.
-func (r *SnapshotRepo) scanSnapshotsTSOrigin(rows pgx.Rows, withOrigin bool) ([]*Snapshot, error) {
+// scanSnapshotsTSWritten scans the TS column list, plus the write stamp and from_external_rebuilder
+// as the last columns when the query selected them.
+func (r *SnapshotRepo) scanSnapshotsTSWritten(rows pgx.Rows, withWritten, withOrigin bool) ([]*Snapshot, error) {
 	var snapshots []*Snapshot
 
 	for rows.Next() {
@@ -1337,6 +1283,9 @@ func (r *SnapshotRepo) scanSnapshotsTSOrigin(rows pgx.Rows, withOrigin bool) ([]
 			&s.TotalEquity, &s.RealizedBalance, &s.UnrealizedPnL,
 			&s.Deposits, &s.Withdrawals,
 			&breakdownJSON, &s.CreatedAt,
+		}
+		if withWritten {
+			dest = append(dest, &s.WrittenAt)
 		}
 		if withOrigin {
 			dest = append(dest, &s.FromExternalRebuilder)

@@ -185,7 +185,8 @@ func TestPortfolioReportChain_DB(t *testing.T) {
 	if err := json.Unmarshal([]byte(moved.SignedPayload), &payload); err != nil {
 		t.Fatalf("signed payload: %v", err)
 	}
-	if want := day0.AddDate(0, 0, 6).Format("2006-01-02"); payload.VerifiedFrom != want {
+	// Stored on day 5, that row describes day 4.
+	if want := day0.AddDate(0, 0, 5).Format("2006-01-02"); payload.VerifiedFrom != want {
 		t.Errorf("verifiedFrom = %q, want %q", payload.VerifiedFrom, want)
 	}
 
