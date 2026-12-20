@@ -1,0 +1,228 @@
+{
+ "usHolidays": [
+  "2025-01-01",
+  "2025-01-09",
+  "2025-01-20",
+  "2025-02-17",
+  "2025-04-18",
+  "2025-05-26",
+  "2025-06-19",
+  "2025-07-04",
+  "2025-09-01",
+  "2025-11-27",
+  "2025-12-25",
+  "2026-01-01",
+  "2026-01-19",
+  "2026-02-16",
+  "2026-04-03",
+  "2026-05-25",
+  "2026-06-19",
+  "2026-07-03",
+  "2026-09-07",
+  "2026-11-26",
+  "2026-12-25",
+  "2027-01-01",
+  "2027-01-18",
+  "2027-02-15",
+  "2027-03-26",
+  "2027-05-31",
+  "2027-06-18",
+  "2027-07-05",
+  "2027-09-06",
+  "2027-11-25",
+  "2027-12-24",
+  "2022-01-17",
+  "2022-02-21",
+  "2022-04-15",
+  "2022-05-30",
+  "2022-06-20",
+  "2022-07-04",
+  "2022-09-05",
+  "2022-11-24",
+  "2022-12-26"
+ ],
+ "cases": [
+  {
+   "name": "a crypto row holds the day before its date",
+   "rows": [
+    { "exchange": "okx", "date": "2026-12-01", "writtenAt": "2026-12-01T00:02:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 5 },
+    { "exchange": "okx", "date": "2026-12-02", "writtenAt": "2026-12-02T00:02:00Z", "equity": 110, "deposits": 3, "withdrawals": 1, "volume": 7 }
+   ],
+   "expect": [
+    { "date": "2026-11-30", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 5 },
+    { "date": "2026-12-01", "equity": 110, "deposits": 3, "withdrawals": 1, "volume": 7 }
+   ]
+  },
+  {
+   "name": "a row rebuilt later follows the same rule",
+   "rows": [
+    { "exchange": "bybit", "date": "2026-11-01", "writtenAt": "2026-11-20T09:00:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ],
+   "expect": [
+    { "date": "2026-10-31", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ]
+  },
+  {
+   "name": "MT5 keeps its Sunday evening move",
+   "rows": [
+    { "exchange": "mt5", "date": "2026-12-05", "writtenAt": "2026-12-05T00:02:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "mt5", "date": "2026-12-06", "writtenAt": "2026-12-06T00:02:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "mt5", "date": "2026-12-07", "writtenAt": "2026-12-07T00:02:00Z", "equity": 101, "deposits": 0, "withdrawals": 0, "volume": 2 }
+   ],
+   "expect": [
+    { "date": "2026-12-04", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-05", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-06", "equity": 101, "deposits": 0, "withdrawals": 0, "volume": 2 }
+   ]
+  },
+  {
+   "name": "an IBKR statement keeps its own date",
+   "rows": [
+    { "exchange": "ibkr", "date": "2026-12-03", "writtenAt": "2026-12-04T00:05:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 4 },
+    { "exchange": "ibkr", "date": "2026-12-04", "writtenAt": "2026-12-05T00:05:00Z", "equity": 105, "deposits": 2, "withdrawals": 0, "volume": 6 }
+   ],
+   "expect": [
+    { "date": "2026-12-03", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 4 },
+    { "date": "2026-12-04", "equity": 105, "deposits": 2, "withdrawals": 0, "volume": 6 }
+   ]
+  },
+  {
+   "name": "an IBKR live row holds the last business day and yields to its statement",
+   "rows": [
+    { "exchange": "ibkr", "date": "2026-12-03", "writtenAt": "2026-12-04T00:05:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 4 },
+    { "exchange": "ibkr", "date": "2026-12-04", "writtenAt": "2026-12-04T00:05:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 4 }
+   ],
+   "expect": [
+    { "date": "2026-12-03", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 4 }
+   ]
+  },
+  {
+   "name": "an IBKR live row with no statement yet takes its place",
+   "rows": [
+    { "exchange": "ibkr", "date": "2026-12-02", "writtenAt": "2026-12-03T00:05:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "ibkr", "date": "2026-12-04", "writtenAt": "2026-12-04T00:05:00Z", "equity": 107, "deposits": 0, "withdrawals": 0, "volume": 4 }
+   ],
+   "expect": [
+    { "date": "2026-12-02", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-03", "equity": 107, "deposits": 0, "withdrawals": 0, "volume": 4 }
+   ]
+  },
+  {
+   "name": "IBKR weekend rows stay as flat days",
+   "rows": [
+    { "exchange": "ibkr", "date": "2026-12-04", "writtenAt": "2026-12-05T00:05:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 4 },
+    { "exchange": "ibkr", "date": "2026-12-05", "writtenAt": "2026-12-05T00:05:00Z", "equity": 99, "deposits": 0, "withdrawals": 0, "volume": 4 },
+    { "exchange": "ibkr", "date": "2026-12-06", "writtenAt": "2026-12-06T00:05:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "ibkr", "date": "2026-12-07", "writtenAt": "2026-12-08T00:05:00Z", "equity": 103, "deposits": 0, "withdrawals": 0, "volume": 1 }
+   ],
+   "expect": [
+    { "date": "2026-12-04", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 4 },
+    { "date": "2026-12-05", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-06", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-07", "equity": 103, "deposits": 0, "withdrawals": 0, "volume": 1 }
+   ]
+  },
+  {
+   "name": "an IBKR weekend that is not over states nothing past Friday",
+   "rows": [
+    { "exchange": "ibkr", "date": "2026-12-04", "writtenAt": "2026-12-05T00:05:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 4 },
+    { "exchange": "ibkr", "date": "2026-12-05", "writtenAt": "2026-12-05T00:05:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ],
+   "expect": [
+    { "date": "2026-12-04", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 4 }
+   ]
+  },
+  {
+   "name": "a flow only the IBKR live row carries is kept with its equity",
+   "rows": [
+    { "exchange": "ibkr", "date": "2026-12-03", "writtenAt": "2026-12-04T00:05:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "ibkr", "date": "2026-12-04", "writtenAt": "2026-12-04T00:05:00Z", "equity": 150, "deposits": 50, "withdrawals": 0, "volume": 0 }
+   ],
+   "expect": [
+    { "date": "2026-12-03", "equity": 150, "deposits": 50, "withdrawals": 0, "volume": 0 }
+   ]
+  },
+  {
+   "name": "a flow the IBKR live row repeats is counted once",
+   "rows": [
+    { "exchange": "ibkr", "date": "2026-12-03", "writtenAt": "2026-12-04T00:05:00Z", "equity": 150, "deposits": 50, "withdrawals": 0, "volume": 0 },
+    { "exchange": "ibkr", "date": "2026-12-04", "writtenAt": "2026-12-04T00:05:00Z", "equity": 150, "deposits": 50, "withdrawals": 0, "volume": 0 }
+   ],
+   "expect": [
+    { "date": "2026-12-03", "equity": 150, "deposits": 50, "withdrawals": 0, "volume": 0 }
+   ]
+  },
+  {
+   "name": "an IBKR history made of live rows only",
+   "rows": [
+    { "exchange": "ibkr", "date": "2026-12-04", "writtenAt": "2026-12-04T00:05:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "ibkr", "date": "2026-12-05", "writtenAt": "2026-12-05T00:05:00Z", "equity": 101, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "ibkr", "date": "2026-12-06", "writtenAt": "2026-12-06T00:05:00Z", "equity": 102, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "ibkr", "date": "2026-12-07", "writtenAt": "2026-12-07T00:05:00Z", "equity": 102, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "ibkr", "date": "2026-12-08", "writtenAt": "2026-12-08T00:05:00Z", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ],
+   "expect": [
+    { "date": "2026-12-03", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-04", "equity": 102, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-06", "equity": 102, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-07", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ]
+  },
+  {
+   "name": "an Alpaca weekend move belongs to Friday",
+   "rows": [
+    { "exchange": "alpaca", "date": "2026-12-04", "writtenAt": "2026-12-04T00:02:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 1 },
+    { "exchange": "alpaca", "date": "2026-12-05", "writtenAt": "2026-12-05T00:02:00Z", "equity": 110, "deposits": 0, "withdrawals": 0, "volume": 2 },
+    { "exchange": "alpaca", "date": "2026-12-06", "writtenAt": "2026-12-06T00:02:00Z", "equity": 116, "deposits": 5, "withdrawals": 0, "volume": 0 },
+    { "exchange": "alpaca", "date": "2026-12-07", "writtenAt": "2026-12-07T00:02:00Z", "equity": 115, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "alpaca", "date": "2026-12-08", "writtenAt": "2026-12-08T00:02:00Z", "equity": 120, "deposits": 0, "withdrawals": 0, "volume": 3 }
+   ],
+   "expect": [
+    { "date": "2026-12-03", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 1 },
+    { "date": "2026-12-04", "equity": 115, "deposits": 5, "withdrawals": 0, "volume": 2 },
+    { "date": "2026-12-05", "equity": 115, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-06", "equity": 115, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-07", "equity": 120, "deposits": 0, "withdrawals": 0, "volume": 3 }
+   ]
+  },
+  {
+   "name": "an Alpaca move on a US holiday belongs to the session before",
+   "rows": [
+    { "exchange": "alpaca", "date": "2026-11-26", "writtenAt": "2026-11-26T00:02:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 1 },
+    { "exchange": "alpaca", "date": "2026-11-27", "writtenAt": "2026-11-27T00:02:00Z", "equity": 101, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "alpaca", "date": "2026-11-28", "writtenAt": "2026-11-28T00:02:00Z", "equity": 103, "deposits": 0, "withdrawals": 0, "volume": 2 }
+   ],
+   "expect": [
+    { "date": "2026-11-25", "equity": 101, "deposits": 0, "withdrawals": 0, "volume": 1 },
+    { "date": "2026-11-26", "equity": 101, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-11-27", "equity": 103, "deposits": 0, "withdrawals": 0, "volume": 2 }
+   ]
+  },
+  {
+   "name": "an Alpaca account without its Friday row gives the date to the next one",
+   "rows": [
+    { "exchange": "alpaca", "date": "2026-12-04", "writtenAt": "2026-12-04T00:02:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "alpaca", "date": "2026-12-06", "writtenAt": "2026-12-06T00:02:00Z", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "alpaca", "date": "2026-12-07", "writtenAt": "2026-12-07T00:02:00Z", "equity": 105, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ],
+   "expect": [
+    { "date": "2026-12-03", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-04", "equity": 105, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-06", "equity": 105, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ]
+  },
+  {
+   "name": "an Alpaca account opened on a weekend moves on its first session",
+   "rows": [
+    { "exchange": "alpaca", "date": "2026-12-06", "writtenAt": "2026-12-06T00:02:00Z", "equity": 100, "deposits": 100, "withdrawals": 0, "volume": 0 },
+    { "exchange": "alpaca", "date": "2026-12-07", "writtenAt": "2026-12-07T00:02:00Z", "equity": 151, "deposits": 50, "withdrawals": 0, "volume": 0 },
+    { "exchange": "alpaca", "date": "2026-12-08", "writtenAt": "2026-12-08T00:02:00Z", "equity": 155, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ],
+   "expect": [
+    { "date": "2026-12-05", "equity": 100, "deposits": 100, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-06", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-07", "equity": 155, "deposits": 50, "withdrawals": 0, "volume": 0 }
+   ]
+  }
+ ]
+}

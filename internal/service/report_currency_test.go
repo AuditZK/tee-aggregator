@@ -22,13 +22,13 @@ func usdRow(exchange, ts string, equity, deposits float64) *repository.Snapshot 
 	return &repository.Snapshot{Exchange: exchange, Timestamp: ymd(ts), TotalEquity: equity, RealizedBalance: equity, Deposits: deposits}
 }
 
-// A row is valued at the rate of the day its equity was measured: the day
-// before its date for a live sync at midnight, its own date for IBKR.
+// A stored row is valued at the rate of the day its equity was measured: the
+// day before its date for a live sync at midnight, its own date for IBKR.
 func TestSnapshotsInCurrencyValuesEachRowAtItsMeasuredDay(t *testing.T) {
 	rates := eurOnly(map[string]float64{"2026-09-01": 1.10, "2026-09-02": 1.20})
 	rows := []*repository.Snapshot{usdRow("bybit", "2026-09-02", 1100, 110), usdRow("ibkr", "2026-09-02", 1200, 0)}
 
-	out, err := snapshotsInCurrency(rows, rates, "EUR", ymd("2026-09-03"))
+	out, err := snapshotsInCurrency(onMeasuredDays(rows), rates, "EUR", ymd("2026-09-03"))
 	if err != nil {
 		t.Fatalf("convert: %v", err)
 	}
@@ -64,18 +64,18 @@ func TestSnapshotsInCurrencyGivesNativeRowsBackExactly(t *testing.T) {
 func TestSnapshotsInCurrencyDropsRecentDaysWithoutARate(t *testing.T) {
 	rates := eurOnly(map[string]float64{"2026-09-01": 1.1, "2026-09-02": 1.1})
 	rows := []*repository.Snapshot{
-		usdRow("bybit", "2026-09-02", 100, 0),
 		usdRow("bybit", "2026-09-03", 100, 0),
-		usdRow("ibkr", "2026-09-03", 100, 0),
 		usdRow("bybit", "2026-09-04", 100, 0),
+		usdRow("ibkr", "2026-09-03", 100, 0),
+		usdRow("bybit", "2026-09-05", 100, 0),
 	}
 
-	out, err := snapshotsInCurrency(rows, rates, "EUR", ymd("2026-09-05"))
+	out, err := snapshotsInCurrency(onMeasuredDays(rows), rates, "EUR", ymd("2026-09-05"))
 	if err != nil {
 		t.Fatalf("convert: %v", err)
 	}
 	if len(out) != 1 || !out[0].Timestamp.Equal(ymd("2026-09-02")) {
-		t.Fatalf("kept %d rows, want only 09-02 (09-03 has an IBKR row without a rate)", len(out))
+		t.Fatalf("kept %d rows, want only 09-02 (no rate on 09-03)", len(out))
 	}
 }
 
@@ -85,7 +85,7 @@ func TestSnapshotsInCurrencyRefusesAnOldHole(t *testing.T) {
 	rates := eurOnly(map[string]float64{"2026-08-01": 1.1, "2026-08-03": 1.1})
 	rows := []*repository.Snapshot{usdRow("bybit", "2026-08-02", 100, 0), usdRow("bybit", "2026-08-03", 100, 0), usdRow("bybit", "2026-08-04", 100, 0)}
 
-	_, err := snapshotsInCurrency(rows, rates, "EUR", ymd("2026-09-20"))
+	_, err := snapshotsInCurrency(onMeasuredDays(rows), rates, "EUR", ymd("2026-09-20"))
 	if err == nil || !strings.Contains(err.Error(), "no final exchange rate") {
 		t.Fatalf("err = %v, want a missing-rate refusal", err)
 	}
@@ -98,7 +98,7 @@ func TestReturnsInCurrencyCarryTheRateMove(t *testing.T) {
 	rates := eurOnly(map[string]float64{"2026-09-01": 1.10, "2026-09-02": 1.20})
 	rows := []*repository.Snapshot{usdRow("bybit", "2026-09-02", 1000, 0), usdRow("bybit", "2026-09-03", 1100, 0)}
 
-	out, err := snapshotsInCurrency(rows, rates, "EUR", ymd("2026-09-04"))
+	out, err := snapshotsInCurrency(onMeasuredDays(rows), rates, "EUR", ymd("2026-09-04"))
 	if err != nil {
 		t.Fatalf("convert: %v", err)
 	}
@@ -135,11 +135,12 @@ func TestReportRateWindowStartsAtTheEarliestMeasuredDay(t *testing.T) {
 		usdRow("bybit", "2026-09-02", 1100, 110),
 		usdRow("bybit", "2026-09-05", 1100, 0),
 	}
-	from, to := reportRateWindow(rows, time.Time{}, time.Time{})
-	if !from.Equal(ymd("2026-09-01")) || !to.Equal(ymd("2026-09-05")) {
-		t.Fatalf("window = %s..%s, want 2026-09-01..2026-09-05", dayKey(from), dayKey(to))
+	days := onMeasuredDays(rows)
+	from, to := reportRateWindow(days, time.Time{}, time.Time{})
+	if !from.Equal(ymd("2026-09-01")) || !to.Equal(ymd("2026-09-04")) {
+		t.Fatalf("window = %s..%s, want 2026-09-01..2026-09-04", dayKey(from), dayKey(to))
 	}
-	from, to = reportRateWindow(rows, ymd("2026-08-20"), ymd("2026-09-10"))
+	from, to = reportRateWindow(days, ymd("2026-08-20"), ymd("2026-09-10"))
 	if !from.Equal(ymd("2026-08-20")) || !to.Equal(ymd("2026-09-10")) {
 		t.Fatalf("window = %s..%s, want the requested 2026-08-20..2026-09-10", dayKey(from), dayKey(to))
 	}

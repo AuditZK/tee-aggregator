@@ -1025,7 +1025,7 @@ func (h *Handler) GetSnapshots(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	snapshots, err := h.snapshotRepo.GetByUserAndDateRange(r.Context(), userUID, start, end)
+	snapshots, err := service.MeasuredSnapshots(r.Context(), h.snapshotRepo, userUID, start, end)
 	if err != nil {
 		h.logger.Error("snapshot fetch failed", zap.String("user_uid", userUID), zap.Error(err))
 		writeJSON(w, http.StatusInternalServerError, map[string]any{

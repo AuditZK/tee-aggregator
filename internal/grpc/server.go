@@ -612,7 +612,7 @@ func (s *Server) GetSnapshotTimeSeries(ctx context.Context, req *pb.SnapshotTime
 		end = time.Now()
 	}
 
-	snapshots, err := s.snapshotRepo.GetByUserAndDateRange(ctx, userUID, start, end)
+	snapshots, err := service.MeasuredSnapshots(ctx, s.snapshotRepo, userUID, start, end)
 	if err != nil {
 		return nil, status.Error(codes.Internal, s.sanitizeErrorForClient(err))
 	}
@@ -1023,7 +1023,7 @@ func (s *Server) resolveReportPeriod(
 		return time.Time{}, time.Time{}, fmt.Errorf("end_date must be after start_date")
 	}
 
-	snapshots, err := s.snapshotRepo.GetByUserAndDateRange(ctx, userUID, rangeStart, rangeEnd)
+	snapshots, err := service.MeasuredSnapshots(ctx, s.snapshotRepo, userUID, rangeStart, rangeEnd)
 	if err != nil {
 		return time.Time{}, time.Time{}, err
 	}

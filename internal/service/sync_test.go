@@ -598,8 +598,8 @@ func TestBuildHistoricalSnapshots_EmptyInput(t *testing.T) {
 }
 
 // SEC-001: snapshots reconstructed by the external rebuilder must be stamped
-// FromExternalRebuilder=true so GetVerifiableByUserAndDateRange keeps them out
-// of signed reports. In-enclave (IBKR Flex) history stays false.
+// FromExternalRebuilder=true so a report labels them
+// as such. In-enclave (IBKR Flex) history stays false.
 func TestBuildHistoricalSnapshots_StampsExternalRebuilderOrigin(t *testing.T) {
 	today := time.Date(2026, 5, 8, 0, 0, 0, 0, time.UTC)
 	connMeta := &repository.ExchangeConnection{UserUID: "user_42", Exchange: "hyperliquid", Label: "main"}

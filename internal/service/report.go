@@ -272,16 +272,16 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 	// time. The previous SEC-001 coarse gate was replaced by per-day
 	// labelling so that user-facing PDFs and signed reports stay byte-for-
 	// byte consistent on the equity curve.
-	snapshots, err := s.snapshotRepo.GetVerifiableByUserAndDateRange(ctx, req.UserUID, req.StartDate, req.EndDate)
+	//
+	// Rows are read past both ends of the period: they are stored on another
+	// day than the one they describe (measured_days.go).
+	snapshots, err := storedDaysUntil(ctx, s.snapshotRepo, req.UserUID, req.EndDate)
 	if err != nil {
 		return nil, fmt.Errorf("fetch snapshots: %w", err)
 	}
 
-	// Days that include at least one external-rebuilder snapshot — used to
-	// label the verifiabilityClass of each daily return (1.3+ payload).
-	externalRebuilderDays, err := s.snapshotRepo.GetExternalRebuilderDays(ctx, req.UserUID, req.StartDate, req.EndDate)
-	if err != nil {
-		// SEC-09: fail closed. Proceeding with an empty set would label
+	if err := s.markExternalRebuilds(ctx, req, snapshots); err != nil {
+		// SEC-09: fail closed. Proceeding without the marks would label
 		// rebuilder-tainted days as live/in-enclave — over-declaring
 		// verifiability on a signed report. Refuse to sign rather than emit a
 		// report whose provenance labels under-report the rebuilder taint.
@@ -300,28 +300,22 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 	snapshots = filterSnapshotsByExcludedExchanges(snapshots, req.ExcludedExchanges)
 
 	if req.Portfolio != nil {
+		// Stays are compared with the moment a row was recorded, so before it
+		// is dated by the day it describes.
 		snapshots = snapshotsInPortfolio(snapshots, req.Portfolio.Stays)
-		if externalRebuilderDays, err = s.portfolioRebuilderDays(ctx, req); err != nil {
-			// SEC-09, as above: no labels nothing backs.
-			return nil, fmt.Errorf("resolve portfolio external-rebuilder day set: %w", err)
-		}
 	}
+	snapshots = reportDays(onMeasuredDays(snapshots), req.StartDate, req.EndDate)
 
 	if len(snapshots) < 2 {
 		return nil, fmt.Errorf("insufficient data: need at least 2 snapshots, got %d", len(snapshots))
 	}
-
-	// Sort by timestamp
-	sort.Slice(snapshots, func(i, j int) bool {
-		return snapshots[i].Timestamp.Before(snapshots[j].Timestamp)
-	})
 
 	// 1b. A report in another currency is computed in it: every amount is
 	// valued at its day's rate before any return is taken.
 	ccy := reportCurrency(req.BaseCurrency)
 	var fx fxRates
 	if ccy != "USD" {
-		if fx, err = s.loadReportRates(ctx, ccy, snapshots, req.StartDate, req.EndDate); err != nil {
+		if fx, err = s.loadReportRates(ctx, ccy, snapshots, benchmarkStart(req.StartDate), req.EndDate); err != nil {
 			return nil, err
 		}
 		if snapshots, err = snapshotsInCurrency(snapshots, fx, ccy, time.Now().UTC()); err != nil {
@@ -344,7 +338,7 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 	// non-fatal: the series stays at zero, as before.
 	var benchmarkSeries map[string]float64
 	if req.Benchmark != "" && s.benchmarkSvc != nil && len(dailyReturns) > 0 {
-		series, err := s.benchmarkSvc.DailyReturnsByDateIn(ctx, req.Benchmark, req.StartDate, req.EndDate, fx, ccy)
+		series, err := s.benchmarkSvc.DailyReturnsByDateIn(ctx, req.Benchmark, benchmarkStart(req.StartDate), req.EndDate, fx, ccy)
 		if err != nil {
 			if s.logger != nil {
 				s.logger.Warn("benchmark series fetch failed, continuing without", zap.Error(err))
@@ -383,12 +377,21 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 	}
 	sort.Strings(exchanges)
 
+	// The day a period opens on is its starting point, not one of its days.
+	periodStart := metrics.PeriodStart
+	inPeriod := snapshots
+	if first := truncDay(req.StartDate); periodStart.Before(first) {
+		periodStart = first
+		inPeriod = fromDay(snapshots, first)
+	}
+	externalRebuilderDays := externallyRebuiltDays(inPeriod)
+
 	// 6. Build report input
 	input := &signing.ReportInput{
 		UserUID:          req.UserUID,
 		ReportName:       req.ReportName,
 		RiskFreeRate:     req.RiskFreeRate,
-		PeriodStart:      metrics.PeriodStart,
+		PeriodStart:      periodStart,
 		PeriodEnd:        metrics.PeriodEnd,
 		TotalReturn:      metrics.TotalReturn,
 		AnnualizedReturn: metrics.AnnualizedReturn,
@@ -408,7 +411,7 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 		ExchangeDetails:  s.buildExchangeDetails(ctx, req.UserUID, exchanges, scope),
 		DailyReturns:     toSigningDailyReturns(dailyReturns, snapshots, externalRebuilderDays),
 		MonthlyReturns:   toSigningMonthlyReturns(monthlyReturns),
-		VerifiedFrom:     verifiedFromOf(snapshots, externalRebuilderDays, connectedOn),
+		VerifiedFrom:     verifiedFromOf(inPeriod, externalRebuilderDays, connectedOn),
 	}
 	if req.Portfolio != nil {
 		input.Portfolio = portfolioComposition(req.Portfolio)
@@ -527,7 +530,7 @@ func (s *ReportService) checkReportCache(ctx context.Context, req *GenerateRepor
 	}
 
 	if s.snapshotRepo != nil {
-		latestChange, err := s.snapshotRepo.GetLatestSnapshotChange(ctx, req.UserUID, req.StartDate, req.EndDate)
+		latestChange, err := s.snapshotRepo.GetLatestSnapshotChange(ctx, req.UserUID, req.StartDate.Add(-measuredDayReach), req.EndDate.Add(measuredDayReach))
 		if err != nil {
 			if s.logger != nil {
 				s.logger.Warn("snapshot freshness lookup failed", zap.Error(err))
@@ -587,7 +590,7 @@ func (s *ReportService) cachedOwnershipCurrent(ctx context.Context, req *Generat
 	if !signing.PayloadSignsOwnership(report.PayloadVersion) || s.connSvc == nil || s.snapshotRepo == nil {
 		return false
 	}
-	keys, err := s.snapshotRepo.GetConnectionKeysInRange(ctx, req.UserUID, req.StartDate, req.EndDate)
+	keys, err := s.snapshotRepo.GetConnectionKeysInRange(ctx, req.UserUID, req.StartDate.Add(-measuredDayReach), req.EndDate.Add(measuredDayReach))
 	if err != nil {
 		if s.logger != nil {
 			s.logger.Warn("report scope lookup failed", zap.Error(err))

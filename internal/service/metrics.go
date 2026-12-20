@@ -92,7 +92,7 @@ func (s *MetricsService) CalculateWithFilters(
 	exchange string,
 	excludedConnectionKeys map[string]struct{},
 ) (*PerformanceMetrics, error) {
-	snapshots, err := s.snapshotRepo.GetByUserAndDateRange(ctx, userUID, start, end)
+	snapshots, err := MeasuredSnapshots(ctx, s.snapshotRepo, userUID, start, end)
 	if err != nil {
 		return nil, err
 	}

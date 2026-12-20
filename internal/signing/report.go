@@ -23,7 +23,7 @@ import (
 
 const (
 	SignatureAlgorithm = "ECDSA-P256-SHA256"
-	EnclaveVersion     = "1.1.7-go"
+	EnclaveVersion     = "1.1.8-go"
 
 	// AnnualizationDays is the one year length every annualised figure the
 	// enclave produces is computed on: volatility, Sharpe, Sortino and the

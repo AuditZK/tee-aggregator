@@ -58,22 +58,50 @@ func snapshotsInPortfolio(snapshots []*repository.Snapshot, stays []repository.P
 	return kept
 }
 
-// portfolioRebuilderDays narrows the days rebuilt outside the enclave to the
-// connections of the portfolio. The per-user set would label a member's day with
-// the provenance of an account that is not in this report.
-func (s *ReportService) portfolioRebuilderDays(ctx context.Context, req *GenerateReportRequest) (map[time.Time]struct{}, error) {
-	rows, err := s.snapshotRepo.GetExternalRebuilderConnectionDays(ctx, req.UserUID, req.StartDate, req.EndDate)
+// markExternalRebuilds flags the rows written by the external history-rebuilder:
+// not every schema reads the flag with the row. Rows still carry their stored
+// date, the one the flags are read by.
+func (s *ReportService) markExternalRebuilds(ctx context.Context, req *GenerateReportRequest, rows []*repository.Snapshot) error {
+	rebuilt, err := s.snapshotRepo.GetExternalRebuilderConnectionDays(ctx, req.UserUID, time.Unix(0, 0).UTC(), req.EndDate.UTC().Add(measuredDayReach))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	byConnection := staysByConnection(req.Portfolio.Stays)
-	days := make(map[time.Time]struct{})
-	for _, r := range rows {
-		if inStays(byConnection[snapshotConnectionKey(r.Exchange, r.Label)], r.Day) {
-			days[r.Day] = struct{}{}
+	type row struct {
+		connection string
+		day        time.Time
+	}
+	marked := make(map[row]bool, len(rebuilt))
+	for _, r := range rebuilt {
+		marked[row{snapshotConnectionKey(r.Exchange, r.Label), r.Day}] = true
+	}
+	for _, sn := range rows {
+		if marked[row{snapshotConnectionKey(sn.Exchange, sn.Label), truncDay(sn.Timestamp)}] {
+			sn.FromExternalRebuilder = true
 		}
 	}
-	return days, nil
+	return nil
+}
+
+// externallyRebuiltDays are the days of a report holding a row rebuilt outside the enclave.
+func externallyRebuiltDays(snapshots []*repository.Snapshot) map[time.Time]struct{} {
+	days := make(map[time.Time]struct{})
+	for _, sn := range snapshots {
+		if sn.FromExternalRebuilder {
+			days[truncDay(sn.Timestamp)] = struct{}{}
+		}
+	}
+	return days
+}
+
+// fromDay keeps the snapshots of day and after.
+func fromDay(snapshots []*repository.Snapshot, day time.Time) []*repository.Snapshot {
+	kept := make([]*repository.Snapshot, 0, len(snapshots))
+	for _, sn := range snapshots {
+		if !sn.Timestamp.Before(day) {
+			kept = append(kept, sn)
+		}
+	}
+	return kept
 }
 
 // verifiedFromOf is the first day past the last one rebuilt outside the enclave,

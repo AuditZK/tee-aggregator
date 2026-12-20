@@ -63,6 +63,16 @@ func NewBenchmarkService(baseURL, internalToken string) *BenchmarkService {
 	}
 }
 
+// benchmarkStart is where the closes of a report starting on day are read from:
+// the return of its first session needs the close of the one before, which a
+// run of closed days can push back.
+func benchmarkStart(day time.Time) time.Time {
+	if day.IsZero() {
+		return day
+	}
+	return day.Add(-measuredDayReach)
+}
+
 // DailyReturnsByDate fetches the benchmark's daily return series from the
 // central benchmark-service, keyed by date ("YYYY-MM-DD", the day the return
 // realizes on). Returns are decimals, the same unit as the report's daily
