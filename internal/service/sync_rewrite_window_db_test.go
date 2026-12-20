@@ -39,7 +39,7 @@ func seedMidDayRow(t *testing.T, h *dbHarness, exchange string, x time.Time) (de
 func TestDBSameDayRewriteDoesNotRebookTheMidDayRowsFlows(t *testing.T) {
 	today := startOfTodayUTC()
 	for _, gap := range []int{1, 3} {
-		for _, exchange := range []string{"binance", "bybit", "okx"} {
+		for _, exchange := range []string{"alpaca", "binance", "bybit", "okx"} {
 			t.Run(fmt.Sprintf("%s/X=D-%d", exchange, gap), func(t *testing.T) {
 				h := newDBHarness(t)
 				h.seedConnection(t, exchange, "main", dbKey, dbSecret)

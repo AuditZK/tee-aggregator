@@ -160,6 +160,7 @@ func resolveActivityWindow(startOfDay, lastSnapshot time.Time) (start time.Time,
 // mid-day: a ledger dated by day (IBKR Flex) stamps a flow at midnight, and a
 // window resuming mid-morning would drop it for good.
 var instantLedgerExchanges = map[string]bool{
+	"alpaca":      true, // filtered on created_at, not on the settlement date
 	"binance":     true,
 	"bitget":      true,
 	"bybit":       true,
@@ -2364,9 +2365,53 @@ func (s *SyncService) reconstructHistory(ctx context.Context, connMeta *reposito
 		zap.Int64("rebuild_duration_ms", res.DurationMs),
 	)
 
+	if !opts.dryRun && !opts.window.isSet() && nothingBeforeConnection(res.Snapshots, connMeta.CreatedAt) {
+		if err := s.finalizeEmptyRebuild(ctx, connMeta); err != nil {
+			s.logger.Warn("history backfill: finalize failed, retried at midnight",
+				zap.String("user_uid", connMeta.UserUID),
+				zap.String("exchange", connMeta.Exchange),
+				zap.Error(err),
+			)
+		}
+		return
+	}
+
 	opts.coveredFrom = res.CoveredFrom
 	firstSync := s.isFirstSync(ctx, connMeta)
 	s.persistHistoricalSnapshots(ctx, connMeta, res.Snapshots, firstSync, sourceExternalRebuilder, opts)
+}
+
+// nothingBeforeConnection reports a rebuild that answered and found no funded
+// day before the one the connection was made on: the live rows already hold
+// the whole account. An empty answer is not one, it may be a failed read.
+func nothingBeforeConnection(days []*connector.HistoricalSnapshot, createdAt time.Time) bool {
+	days = withoutLeadingEmptyDays(days)
+	if len(days) == 0 || createdAt.IsZero() {
+		return false
+	}
+	connected := calendarDay(createdAt.UTC())
+	return !slices.ContainsFunc(days, func(d *connector.HistoricalSnapshot) bool {
+		return calendarDay(d.Date.UTC()).Before(connected)
+	})
+}
+
+// finalizeEmptyRebuild closes a rebuild that has nothing to import. Left open,
+// analytics shows the import as running for a day, and the midnight pass sends
+// the credentials out again for a connect day whose close rarely matches the
+// mid-day reading stored for it.
+func (s *SyncService) finalizeEmptyRebuild(ctx context.Context, connMeta *repository.ExchangeConnection) error {
+	if s.connSvc == nil {
+		return nil
+	}
+	if err := s.connSvc.MarkRebuildFinalized(ctx, connMeta.ID, time.Now().UTC()); err != nil {
+		return fmt.Errorf("mark finalized: %w", err)
+	}
+	s.logger.Info("history rebuild finalized: no day before the connection",
+		zap.String("user_uid", connMeta.UserUID),
+		zap.String("exchange", connMeta.Exchange),
+		zap.String("label", connMeta.Label),
+	)
+	return nil
 }
 
 // externalRebuilderExchanges lists the exchanges the deployed rebuilder
@@ -2665,6 +2710,14 @@ func (s *SyncService) recalibrateOne(ctx context.Context, conn *repository.Excha
 		return fmt.Errorf("rebuilder request: %w", err)
 	}
 
+	if nothingBeforeConnection(res.Snapshots, conn.CreatedAt) {
+		if err := s.finalizeEmptyRebuild(ctx, conn); err != nil {
+			return err
+		}
+		s.notifyHistoryRebuilt(ctx, conn.UserUID)
+		return nil
+	}
+
 	// 4. Overwrite the previously-rebuilt snapshots with the recalibrated ones.
 	// persistHistoricalSnapshots is upsert — re-writing the same date keys
 	// just updates equity/breakdown in place. firstSync=false because we
@@ -2859,6 +2912,10 @@ func (s *SyncService) checkAgainstStoredDays(ctx context.Context, connMeta *repo
 			)
 			return snapshots, nil
 		}
+	}
+
+	if source == sourceExternalRebuilder && !opts.window.isSet() {
+		mine = withoutConfirmedConnectDay(snapshots, mine, connMeta.CreatedAt)
 	}
 
 	day, measured, bad := contradictedDayOf(snapshots, mine, liveHoldsPreviousStatement(connMeta.Exchange))
@@ -3358,6 +3415,40 @@ func (s *SyncService) applyInceptionDeposit(ctx context.Context, connMeta *repos
 // rebuilder's own gate carried sat far above both, which is why it published a
 // day off by a fifth.
 const reproductionTolerance = 0.001
+
+// withoutConfirmedConnectDay drops the connect day from the stored days when the
+// next midnight's live row confirms its rebuilt close. The row of that day was
+// read mid-day, so an account that moved since contradicts every rebuild. Both
+// rows booking a flow keeps it a witness: the midnight row resumed at the
+// connect-time read, and a full day written beside it books the evening twice.
+func withoutConfirmedConnectDay(rebuilt, stored []*repository.Snapshot, createdAt time.Time) []*repository.Snapshot {
+	if createdAt.IsZero() {
+		return stored
+	}
+	connected := calendarDay(createdAt.UTC())
+	on := func(days []*repository.Snapshot, day time.Time) *repository.Snapshot {
+		i := slices.IndexFunc(days, func(sn *repository.Snapshot) bool { return calendarDay(sn.Timestamp.UTC()).Equal(day) })
+		if i < 0 {
+			return nil
+		}
+		return days[i]
+	}
+	closing, midnight := on(rebuilt, connected), on(stored, connected.AddDate(0, 0, 1))
+	if closing == nil || midnight == nil || midnight.IsHistorical || midnight.FromExternalRebuilder || midnight.TotalEquity <= 0 {
+		return stored
+	}
+	if math.Abs(closing.TotalEquity-midnight.TotalEquity)/midnight.TotalEquity > liveDayCutTolerance {
+		return stored
+	}
+	if booksFlow(closing) && booksFlow(midnight) {
+		return stored
+	}
+	return slices.DeleteFunc(slices.Clone(stored), func(sn *repository.Snapshot) bool {
+		return calendarDay(sn.Timestamp.UTC()).Equal(connected)
+	})
+}
+
+func booksFlow(sn *repository.Snapshot) bool { return sn.Deposits != 0 || sn.Withdrawals != 0 }
 
 // contradictedDay reports the first day a reconstruction disagrees with a day
 // we measured directly, and by how much.

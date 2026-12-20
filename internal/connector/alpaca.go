@@ -203,7 +203,10 @@ func (a *Alpaca) GetTrades(ctx context.Context, start, end time.Time) ([]*Trade,
 	for _, t := range resp {
 		price, _ := strconv.ParseFloat(t.Price, 64)
 		qty, _ := strconv.ParseFloat(t.Qty, 64)
-		ts, _ := time.Parse(time.RFC3339, t.TransactionTime)
+		ts, terr := time.Parse(time.RFC3339, t.TransactionTime)
+		if terr == nil && ts.Before(start) {
+			continue
+		}
 
 		trades = append(trades, &Trade{
 			ID:          t.ID,
@@ -255,6 +258,11 @@ func (a *Alpaca) GetCashflows(ctx context.Context, since time.Time) ([]*Cashflow
 		if !ok {
 			return nil
 		}
+		// An entry without created_at is kept: its day alone cannot say it
+		// precedes a window that opens mid-day.
+		if act.CreatedAt != "" && ts.Before(since) {
+			return nil
+		}
 		return &Cashflow{Amount: amount, Currency: "USD", Timestamp: ts}
 	})
 	if err != nil {
@@ -288,6 +296,7 @@ type alpacaActivity struct {
 	ID              string `json:"id"`
 	ActivityType    string `json:"activity_type"`
 	Date            string `json:"date"`
+	CreatedAt       string `json:"created_at"`
 	TransactionTime string `json:"transaction_time"`
 	NetAmount       string `json:"net_amount"`
 	Symbol          string `json:"symbol"`
@@ -296,9 +305,11 @@ type alpacaActivity struct {
 	Price           string `json:"price"`
 }
 
+// alpacaActivityTime prefers created_at, the instant the venue's after filter
+// compares; date is only the settlement day.
 func alpacaActivityTime(act alpacaActivity) (time.Time, bool) {
-	if act.TransactionTime != "" {
-		if ts, err := time.Parse(time.RFC3339, act.TransactionTime); err == nil {
+	for _, instant := range []string{act.TransactionTime, act.CreatedAt} {
+		if ts, err := time.Parse(time.RFC3339, instant); err == nil {
 			return ts.UTC(), true
 		}
 	}
