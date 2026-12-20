@@ -268,7 +268,7 @@ func TestSignedReportTellsLiveIBKRRowsFromStatements_DB(t *testing.T) {
 	for _, d := range signDays(t, client, "2026-01-07", "2026-01-12").DailyReturns {
 		got += fmt.Sprintf("%s %.4f ", d.Date, d.NetReturn)
 	}
-	if want := "2026-01-08 0.0100 2026-01-12 0.0198 "; got != want {
+	if want := "2026-01-08 0.0100 2026-01-10 0.0000 2026-01-11 0.0000 2026-01-12 0.0198 "; got != want {
 		t.Fatalf("days = %q, want %q", got, want)
 	}
 }
@@ -286,5 +286,80 @@ func TestCachedReportFollowsTheRowsOfItsLastDays_DB(t *testing.T) {
 	last := len(after.DailyReturns) - 1
 	if near(before.DailyReturns[last].NetReturn, after.DailyReturns[last].NetReturn) {
 		t.Fatal("served the report signed before its last session was revised")
+	}
+}
+
+// Every annualised figure is stated on a 365-day year, so a year of statements
+// must hold 365 days, and the index 365 days beside it. Each figure is computed
+// again here from the signed days alone, as a reader would.
+func TestAYearOfSessionsIsSignedAs365Days_DB(t *testing.T) {
+	client, snaps, exec := measuredChain(t)
+	equity, first, last := 10000.0, utc("2025-12-19"), utc("2026-02-05")
+	for day := first; !day.After(last); day = day.AddDate(0, 0, 1) {
+		if closedIn(day) {
+			continue
+		}
+		equity *= 1 + 0.01*math.Sin(float64(day.YearDay()))
+		store(t, snaps, "ibkr", day, equity, false)
+	}
+	exec(`UPDATE snapshot_data SET "updatedAt" = '2026-02-20 09:00'::timestamp`)
+
+	rep, err := client.GenerateSignedReport(context.Background(), &pb.ReportRequest{
+		UserUid: measuredUID, StartDate: "2025-12-19", EndDate: "2026-02-05", Benchmark: "SPY", IncludeRiskMetrics: true,
+	})
+	if err != nil || !rep.Success {
+		t.Fatalf("report: err=%v resp.Error=%q", err, rep.GetError())
+	}
+	var signed struct {
+		Metrics struct {
+			Volatility, SharpeRatio, AnnualizationDays float64
+			BenchmarkMetrics                           struct{ Alpha, TrackingError, InformationRatio float64 }
+		} `json:"metrics"`
+		DailyReturns []struct {
+			Date                       string
+			NetReturn, BenchmarkReturn float64
+		} `json:"dailyReturns"`
+	}
+	if err := json.Unmarshal([]byte(rep.SignedPayload), &signed); err != nil {
+		t.Fatalf("signed payload: %v", err)
+	}
+
+	if want := int(last.Sub(first).Hours() / 24); len(signed.DailyReturns) != want {
+		t.Fatalf("%d signed days, want the %d of the calendar", len(signed.DailyReturns), want)
+	}
+	var account, index, active []float64
+	for _, d := range signed.DailyReturns {
+		if closedIn(utc(d.Date)) && (d.NetReturn != 0 || d.BenchmarkReturn != 0) {
+			t.Errorf("%s: the exchange is closed, moved %v, benchmark %v", d.Date, d.NetReturn, d.BenchmarkReturn)
+		}
+		account, index, active = append(account, d.NetReturn), append(index, d.BenchmarkReturn), append(active, d.NetReturn-d.BenchmarkReturn)
+	}
+	avg := func(v []float64) (m float64) {
+		for _, x := range v {
+			m += x / float64(len(v))
+		}
+		return m
+	}
+	cov := func(a, b []float64) (c float64) {
+		for i := range a {
+			c += (a[i] - avg(a)) * (b[i] - avg(b)) / float64(len(a)-1)
+		}
+		return c
+	}
+	beta, year := cov(account, index)/cov(index, index), signed.Metrics.AnnualizationDays
+	for _, c := range []struct {
+		name      string
+		got, want float64
+	}{
+		{"year", year, 365},
+		{"volatility", signed.Metrics.Volatility, math.Sqrt(cov(account, account) * year)},
+		{"sharpe", signed.Metrics.SharpeRatio, avg(account) / math.Sqrt(cov(account, account)) * math.Sqrt(year)},
+		{"alpha", signed.Metrics.BenchmarkMetrics.Alpha, (avg(account) - beta*avg(index)) * year},
+		{"tracking error", signed.Metrics.BenchmarkMetrics.TrackingError, math.Sqrt(cov(active, active) * year)},
+		{"information ratio", signed.Metrics.BenchmarkMetrics.InformationRatio, avg(active) / math.Sqrt(cov(active, active)) * math.Sqrt(year)},
+	} {
+		if c.want == 0 || !near(c.got, c.want) {
+			t.Errorf("%s = %v, want %v from the signed days", c.name, c.got, c.want)
+		}
 	}
 }

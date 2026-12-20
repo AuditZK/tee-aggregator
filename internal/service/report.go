@@ -440,16 +440,9 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 	}
 
 	// 9. Optional benchmark metrics — computed over the date-aligned series
-	// fetched in 2b (only days where both portfolio and benchmark have data).
+	// fetched in 2b, closed days included (alignWithIndex).
 	if benchmarkSeries != nil {
-		alignedPortfolio := make([]float64, 0, len(dailyReturns))
-		alignedBenchmark := make([]float64, 0, len(dailyReturns))
-		for _, dr := range dailyReturns {
-			if br, ok := benchmarkSeries[dr.date]; ok {
-				alignedPortfolio = append(alignedPortfolio, dr.netReturn)
-				alignedBenchmark = append(alignedBenchmark, br)
-			}
-		}
+		alignedPortfolio, alignedBenchmark := alignWithIndex(dailyReturns, benchmarkSeries)
 		bm, err := s.benchmarkSvc.CalculateFromSeries(alignedPortfolio, alignedBenchmark, req.Benchmark)
 		if err != nil {
 			if s.logger != nil {

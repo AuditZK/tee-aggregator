@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
@@ -159,5 +160,22 @@ func TestBenchmark_SharesTheSingleAnnualizationBasis(t *testing.T) {
 	// bench is flat zero, so the excess series IS the portfolio series.
 	if want := stddev(excess) * math.Sqrt(daysPerYear); math.Abs(m.TrackingError-want) > 1e-12 {
 		t.Fatalf("tracking error = %v, want stddev·√daysPerYear = %v", m.TrackingError, want)
+	}
+}
+
+// An index day without a close is a closed market: it returned 0 while the
+// account may have moved. Days outside what the index covers are not compared.
+func TestAlignWithIndexCountsClosedDays(t *testing.T) {
+	days := []dailyReturn{{date: "2026-12-03", netReturn: 0.9}, {date: "2026-12-04", netReturn: 0.01}, {date: "2026-12-05", netReturn: 0.02},
+		{date: "2026-12-06", netReturn: 0.03}, {date: "2026-12-07", netReturn: 0.04}, {date: "2026-12-08", netReturn: 0.9}}
+	p, b := alignWithIndex(days, map[string]float64{"2026-12-04": 0.1, "2026-12-07": 0.2})
+	if want := []float64{0.01, 0.02, 0.03, 0.04}; !reflect.DeepEqual(p, want) {
+		t.Errorf("account = %v, want %v", p, want)
+	}
+	if want := []float64{0.1, 0, 0, 0.2}; !reflect.DeepEqual(b, want) {
+		t.Errorf("index = %v, want %v", b, want)
+	}
+	if p, b := alignWithIndex(days, nil); len(p)+len(b) != 0 {
+		t.Errorf("no index, yet aligned %v %v", p, b)
 	}
 }

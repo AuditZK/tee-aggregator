@@ -164,6 +164,7 @@
    "expect": [
     { "date": "2026-12-03", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
     { "date": "2026-12-04", "equity": 102, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-05", "equity": 102, "deposits": 0, "withdrawals": 0, "volume": 0 },
     { "date": "2026-12-06", "equity": 102, "deposits": 0, "withdrawals": 0, "volume": 0 },
     { "date": "2026-12-07", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 }
    ]
@@ -208,6 +209,7 @@
    "expect": [
     { "date": "2026-12-03", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
     { "date": "2026-12-04", "equity": 105, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-05", "equity": 105, "deposits": 0, "withdrawals": 0, "volume": 0 },
     { "date": "2026-12-06", "equity": 105, "deposits": 0, "withdrawals": 0, "volume": 0 }
    ]
   },
@@ -222,6 +224,97 @@
     { "date": "2026-12-05", "equity": 100, "deposits": 100, "withdrawals": 0, "volume": 0 },
     { "date": "2026-12-06", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
     { "date": "2026-12-07", "equity": 155, "deposits": 50, "withdrawals": 0, "volume": 0 }
+   ]
+  },
+  {
+   "name": "an IBKR weekend without a row is two flat days",
+   "rows": [
+    { "exchange": "ibkr", "date": "2026-12-04", "writtenAt": "2026-12-20T09:00:00Z", "equity": 100, "deposits": 5, "withdrawals": 0, "volume": 4 },
+    { "exchange": "ibkr", "date": "2026-12-07", "writtenAt": "2026-12-20T09:00:00Z", "equity": 103, "deposits": 0, "withdrawals": 0, "volume": 1 }
+   ],
+   "expect": [
+    { "date": "2026-12-04", "equity": 100, "deposits": 5, "withdrawals": 0, "volume": 4 },
+    { "date": "2026-12-05", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-06", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-07", "equity": 103, "deposits": 0, "withdrawals": 0, "volume": 1 }
+   ]
+  },
+  {
+   "name": "an IBKR holiday beside a weekend is flat too",
+   "rows": [
+    { "exchange": "ibkr", "date": "2026-04-02", "writtenAt": "2026-12-20T09:00:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "ibkr", "date": "2026-04-06", "writtenAt": "2026-12-20T09:00:00Z", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ],
+   "expect": [
+    { "date": "2026-04-02", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-04-03", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-04-04", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-04-05", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-04-06", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ]
+  },
+  {
+   "name": "an IBKR session without a statement is not made up",
+   "rows": [
+    { "exchange": "ibkr", "date": "2026-12-04", "writtenAt": "2026-12-20T09:00:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "ibkr", "date": "2026-12-08", "writtenAt": "2026-12-20T09:00:00Z", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "ibkr", "date": "2026-12-10", "writtenAt": "2026-12-20T09:00:00Z", "equity": 105, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ],
+   "expect": [
+    { "date": "2026-12-04", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-05", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-06", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-08", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-10", "equity": 105, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ]
+  },
+  {
+   "name": "an IBKR silence longer than a closure stays a gap",
+   "rows": [
+    { "exchange": "ibkr", "date": "2026-12-04", "writtenAt": "2026-12-20T09:00:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "ibkr", "date": "2026-12-09", "writtenAt": "2026-12-20T09:00:00Z", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ],
+   "expect": [
+    { "date": "2026-12-04", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-09", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ]
+  },
+  {
+   "name": "an Alpaca weekend without a row is two flat days",
+   "rows": [
+    { "exchange": "alpaca", "date": "2026-12-05", "writtenAt": "2026-12-20T09:00:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 3 },
+    { "exchange": "alpaca", "date": "2026-12-08", "writtenAt": "2026-12-20T09:00:00Z", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 2 }
+   ],
+   "expect": [
+    { "date": "2026-12-04", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 3 },
+    { "date": "2026-12-05", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-06", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-07", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 2 }
+   ]
+  },
+  {
+   "name": "an Alpaca Sunday without a row follows the revised session",
+   "rows": [
+    { "exchange": "alpaca", "date": "2026-12-05", "writtenAt": "2026-12-20T09:00:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "alpaca", "date": "2026-12-06", "writtenAt": "2026-12-20T09:00:00Z", "equity": 101, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "alpaca", "date": "2026-12-08", "writtenAt": "2026-12-20T09:00:00Z", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ],
+   "expect": [
+    { "date": "2026-12-04", "equity": 101, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-05", "equity": 101, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-06", "equity": 101, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-07", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ]
+  },
+  {
+   "name": "a missed sync on a venue open at weekends stays a gap",
+   "rows": [
+    { "exchange": "okx", "date": "2026-12-05", "writtenAt": "2026-12-20T09:00:00Z", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "exchange": "okx", "date": "2026-12-08", "writtenAt": "2026-12-20T09:00:00Z", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 }
+   ],
+   "expect": [
+    { "date": "2026-12-04", "equity": 100, "deposits": 0, "withdrawals": 0, "volume": 0 },
+    { "date": "2026-12-07", "equity": 104, "deposits": 0, "withdrawals": 0, "volume": 0 }
    ]
   }
  ]

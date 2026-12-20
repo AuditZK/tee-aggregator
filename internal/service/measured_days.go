@@ -276,7 +276,7 @@ func onMeasuredDays(rows []*repository.Snapshot) []*repository.Snapshot {
 		sortByDay(stored)
 		exchange := strings.ToLower(strings.TrimSpace(stored[0].Exchange))
 		if exchange == "ibkr" {
-			out = append(out, ibkrDays(stored)...)
+			out = append(out, withClosedDays(ibkrDays(stored))...)
 			continue
 		}
 		days := make([]*repository.Snapshot, len(stored))
@@ -284,11 +284,40 @@ func onMeasuredDays(rows []*repository.Snapshot) []*repository.Snapshot {
 			days[i] = onDay(truncDay(sn.Timestamp).Add(-dayLength), sn)
 		}
 		if exchange == "alpaca" {
-			days = alpacaDays(days)
+			days = withClosedDays(alpacaDays(days))
 		}
 		out = append(out, days...)
 	}
 	sortByDay(out)
+	return out
+}
+
+// longestClosure is the widest distance between two sessions of a US exchange:
+// a weekend with a holiday beside it.
+const longestClosure = 4 * dayLength
+
+// withClosedDays adds the days the exchange was closed and no row was stored
+// for, as days where nothing moved. A history read back from statements has
+// none, when the live sync writes one every day: on 260 days a year instead of
+// 365, the volatility and the Sharpe ratio come out too high. A session without
+// a row, or a longer silence, is missing data and stays missing.
+func withClosedDays(days []*repository.Snapshot) []*repository.Snapshot {
+	sortByDay(days)
+	out := make([]*repository.Snapshot, 0, len(days))
+	for i, sn := range days {
+		if i > 0 && sn.Timestamp.Sub(days[i-1].Timestamp) <= longestClosure {
+			for day := days[i-1].Timestamp.Add(dayLength); day.Before(sn.Timestamp); day = day.Add(dayLength) {
+				if !isUSMarketClosed(day) {
+					continue
+				}
+				still := onDay(day, days[i-1])
+				dropFlows(still)
+				dropActivity(still)
+				out = append(out, still)
+			}
+		}
+		out = append(out, sn)
+	}
 	return out
 }
 
