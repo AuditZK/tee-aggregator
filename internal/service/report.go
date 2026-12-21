@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -140,6 +142,12 @@ func marketsOf(b *repository.MarketBreakdown) []*repository.MarketMetrics {
 	}
 }
 
+// sortedKeys fixes the order floats are summed in: the last digit depends on it,
+// and the signature covers every digit.
+func sortedKeys[V any](m map[string]V) []string {
+	return slices.Sorted(maps.Keys(m))
+}
+
 // activityOf reads a day's activity off the snapshots of the connections that
 // reported that day. A connection forward-filled through a silent day has no
 // snapshot to read, so the day is stated over the ones that did report.
@@ -169,7 +177,8 @@ func activityOf(snaps map[string]*repository.Snapshot) dayActivity {
 	fees := 0.0
 	funding := 0.0
 
-	for _, snap := range snaps {
+	for _, ex := range sortedKeys(snaps) {
+		snap := snaps[ex]
 		equity += snap.TotalEquity
 		markets := marketsOf(snap.Breakdown)
 		stated := false
@@ -816,8 +825,9 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 
 		// Calculate total previous equity (forward-fill for missing exchanges)
 		totalPrevEquity := 0.0
-		for _, lastEq := range knownExchanges {
-			totalPrevEquity += lastEq
+		carried := sortedKeys(knownExchanges)
+		for _, ex := range carried {
+			totalPrevEquity += knownExchanges[ex]
 		}
 
 		// Calculate current total, handling new exchanges as virtual deposits
@@ -831,7 +841,8 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 		// against it (isBalanceReconciled): their money is in the equity.
 		ledgerDeposits := 0.0
 
-		for ex, lastEq := range knownExchanges {
+		for _, ex := range carried {
+			lastEq := knownExchanges[ex]
 			if snap, exists := dg.exchanges[ex]; exists {
 				// Exchange has data today
 				adjustedEquity := snap.TotalEquity - snap.Deposits + snap.Withdrawals
@@ -860,7 +871,8 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 		}
 
 		// Check for new connection keys appearing today.
-		for ex, snap := range dg.exchanges {
+		for _, ex := range sortedKeys(dg.exchanges) {
+			snap := dg.exchanges[ex]
 			if _, known := knownExchanges[ex]; !known {
 				// New connection - treat as virtual deposit.
 				virtualDeposits += snap.TotalEquity
