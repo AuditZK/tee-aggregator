@@ -3,9 +3,9 @@
 **Trusted Computing Base for Confidential Trading Data Aggregation**
 
 [![License: ASAL](https://img.shields.io/badge/License-ASAL%20v1.0-blue.svg)](LICENSE)
-[![TCB](https://img.shields.io/badge/TCB-~27k%20LOC-green.svg)]()
-[![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)]()
-[![AMD SEV-SNP](https://img.shields.io/badge/AMD-SEV--SNP-red.svg)]()
+![TCB](https://img.shields.io/badge/TCB-~27k%20LOC-green.svg)
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)](go.mod)
+![AMD SEV-SNP](https://img.shields.io/badge/AMD-SEV--SNP-red.svg)
 
 ## Overview
 
@@ -437,7 +437,6 @@ All gRPC responses contain **only aggregated data**. Individual trade prices, ti
 
 - **GDPR Article 32**: Technical measures to protect personal data
 - **FIPS 140-2 Level 1**: AES-256-GCM via Go `crypto/aes` + `crypto/cipher`
-- **SOC 2 Type II**: Audit controls for data processing (in progress)
 
 ## References
 
@@ -457,4 +456,4 @@ This code is published for transparency and audit purposes. Third-party deployme
 
 - **Security**: security@auditzk.com
 - **Support**: support@auditzk.com
-- **GitHub Issues**: https://github.com/AuditZK/zero-knowledge-aggregator-go/issues
+- **GitHub Issues**: https://github.com/AuditZK/tee-aggregator/issues
