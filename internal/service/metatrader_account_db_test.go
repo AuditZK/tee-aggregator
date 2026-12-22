@@ -42,25 +42,12 @@ type mt5Bridge struct {
 
 func (b *mt5Bridge) equity() float64 { return b.balance + b.credit + b.floating + b.swap }
 
-func (b *mt5Bridge) between(from, to int64, f func(ticket int, d mt5Deal) map[string]any) []map[string]any {
+func (b *mt5Bridge) between(from, to int64) []map[string]any {
 	out := []map[string]any{}
 	for i, d := range b.deals {
 		if ts := d.at.Unix(); ts >= from && ts <= to {
-			out = append(out, f(1000+i, d))
+			out = append(out, ledgerDeal(1000+i, d))
 		}
-	}
-	return out
-}
-
-// liveDeal is a deal as /history-deals states it.
-func liveDeal(ticket int, d mt5Deal) map[string]any {
-	out := map[string]any{
-		"ticket": ticket, "kind": d.kind, "side": d.side, "realized_pnl": d.profit,
-		"commission": d.commission, "swap": d.swap, "close_time": d.at.Format(time.RFC3339),
-	}
-	if d.lots > 0 {
-		out["symbol"], out["size"], out["open_price"], out["close_price"] = "EURUSD", d.lots, d.price, d.price
-		out["contract_size"], out["rate_profit"] = 100000, 1
 	}
 	return out
 }
@@ -85,6 +72,32 @@ func ledgerDeal(ticket int, d mt5Deal) map[string]any {
 		if d.closes {
 			out["entry"] = 1
 		}
+	}
+	return out
+}
+
+// bars quotes the pair while the currency market is open. The price of a given
+// midnight holds around it, so an hour more or less on the server clock marks
+// the position the same.
+func (b *mt5Bridge) bars(t *testing.T, from, to int64) []map[string]any {
+	t.Helper()
+	newYork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Errorf("New York time: %v", err)
+	}
+	out := []map[string]any{}
+	for at := time.Unix(from+3599, 0).UTC().Truncate(time.Hour); at.Unix() <= to; at = at.Add(time.Hour) {
+		midnight := at.Round(24 * time.Hour)
+		price, given := b.midnight[midnight]
+		if !given || at.Sub(midnight).Abs() > 3*time.Hour {
+			ny := at.In(newYork)
+			switch day, hour := ny.Weekday(), ny.Hour(); {
+			case day == time.Saturday, day == time.Friday && hour >= 17, day == time.Sunday && hour < 17:
+				continue
+			}
+			price = 1.1
+		}
+		out = append(out, map[string]any{"time": at.Unix(), "open": price, "close": price})
 	}
 	return out
 }
@@ -132,24 +145,12 @@ func (b *mt5Bridge) connect(t *testing.T) connector.Connector {
 			}
 		case strings.HasSuffix(path, "/positions"):
 			data = []map[string]any{{"ticket": b.openPosition, "symbol": "EURUSD", "side": "long", "size": b.openLots, "unrealized_pnl": b.floating, "swap": b.swap}}
-		case strings.HasSuffix(path, "/history-deals"):
-			data = b.between(from, to, liveDeal)
 		case strings.HasSuffix(path, "/deals"):
-			data = map[string]any{"deals": b.between(from, to, ledgerDeal)}
+			data = map[string]any{"deals": b.between(from, to)}
 		case strings.HasSuffix(path, "/symbols"):
 			data = []map[string]any{{"name": "EURUSD", "base_currency": "EUR", "profit_currency": "USD", "contract_size": 100000, "swap_weekdays": [7]float64{1, 1, 1, 1, 1, 1, 1}}}
 		case strings.HasSuffix(path, "/rates"):
-			// The price holds around each midnight, so an hour more or less on
-			// the server clock marks the position the same.
-			bars := []map[string]any{}
-			for day, price := range b.midnight {
-				for h := -3; h <= 3; h++ {
-					if at := day.Add(time.Duration(h) * time.Hour).Unix(); at >= from && at <= to {
-						bars = append(bars, map[string]any{"time": at, "open": price, "close": price})
-					}
-				}
-			}
-			data = bars
+			data = b.bars(t, from, to)
 		case strings.HasSuffix(path, "/margin"):
 			data = b.margins(t, r)
 		default:
@@ -280,5 +281,29 @@ func TestDBMetaTraderAccountFromRebuildToReport(t *testing.T) {
 	if last := rows[len(rows)-1]; last.TotalEquity != 18179 || last.Deposits != 3000 || last.Breakdown.Global.AvailableMargin != 17179 {
 		t.Errorf("today: equity %v, deposits %v, free margin %v, want 18179, 3000 and 17179",
 			last.TotalEquity, last.Deposits, last.Breakdown.Global.AvailableMargin)
+	}
+
+	// A recount fills the live days seeded without their activity, leaves the
+	// one the sync wrote as it is, and touches nothing but activity.
+	if _, err := h.sync.RecountActivity(h.ctx, dbUser, "mt5", "main", day(-8, 0), today, true); err != nil {
+		t.Fatalf("recount: %v", err)
+	}
+	recounted := h.markedRows(t)
+	for _, w := range []struct {
+		day                  int
+		trades               int
+		volume, fee, funding float64
+	}{
+		{-8, 0, 0, 0, 0}, {-7, 2, 220100, 6, 0}, {-3, 1, 110500, 3, 21}, {-2, 0, 0, 0, 0}, {-1, 2, 110500, 3, 0}, {0, 1, 110000, 3, 25},
+	} {
+		is, was := recounted[day(w.day, 0)], stored[day(w.day, 0)]
+		g := is.Breakdown.Global
+		if g.Trades != w.trades || !near(g.Volume, w.volume, 1e-6) || !near(g.TradingFees, w.fee, 1e-9) || !near(g.FundingFees, w.funding, 1e-9) {
+			t.Errorf("day %d recounted to %d trades, volume %v, fees %v, funding %v, want %+v", w.day, g.Trades, g.Volume, g.TradingFees, g.FundingFees, w)
+		}
+		if is.TotalEquity != was.TotalEquity || is.Deposits != was.Deposits || is.Withdrawals != was.Withdrawals ||
+			g.AvailableMargin != was.Breakdown.Global.AvailableMargin || isLiveMeasurement(is) != isLiveMeasurement(was) {
+			t.Errorf("day %d: the recount moved more than its activity: %+v, was %+v", w.day, is, was)
+		}
 	}
 }

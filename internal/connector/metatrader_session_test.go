@@ -48,9 +48,11 @@ func (b *deadSessionBridge) handler(w http.ResponseWriter, r *http.Request) {
 	var data any
 	switch endpoint {
 	case "account-info":
-		data = map[string]any{"balance": 0.26, "equity": 0.26, "currency": "USC"}
-	case "positions", "history-deals":
+		data = map[string]any{"balance": 0.26, "equity": 0.26, "currency": "USC", "server_offset_seconds": 7200}
+	case "positions":
 		data = []any{}
+	case "deals":
+		data = map[string]any{"deals": []any{}}
 	case "margin":
 		data = []map[string]any{{"margin_free": 1, "margin_known": true}}
 	default:

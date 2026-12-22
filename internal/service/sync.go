@@ -167,7 +167,7 @@ var instantLedgerExchanges = map[string]bool{
 	"hyperliquid": true,
 	"ig":          true,
 	"ig_demo":     true,
-	"mt5":         true, // the connector reads deals the bridge dates ahead of the clock (mtDealClockSlack)
+	"mt5":         true,
 	"okx":         true,
 	"polymarket":  true,
 	"predictfun":  true,

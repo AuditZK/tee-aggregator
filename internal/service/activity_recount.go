@@ -103,6 +103,7 @@ func (s *SyncService) RecountActivity(ctx context.Context, userUID, exchange, la
 		return nil, err
 	}
 
+	ctx = connector.WithExactDates(ctx)
 	since := reflowSince(rows, from)
 	// A venue asked past its horizon answers with nothing, which would empty
 	// the day rather than fix it.

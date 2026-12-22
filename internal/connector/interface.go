@@ -541,6 +541,22 @@ func TradeMarketWanted(ctx context.Context, market string) bool {
 	return false
 }
 
+type exactDatesKey struct{}
+
+// WithExactDates marks the reads made with the returned context as the source
+// of stored days about to be rewritten: a connector that could only guess when
+// its activity happened fails instead.
+func WithExactDates(ctx context.Context) context.Context {
+	return context.WithValue(ctx, exactDatesKey{}, true)
+}
+
+// ExactDatesWanted reports whether a read made with ctx must fail rather than
+// date its activity on a guess.
+func ExactDatesWanted(ctx context.Context) bool {
+	wanted, _ := ctx.Value(exactDatesKey{}).(bool)
+	return wanted
+}
+
 // BalanceDegradationReporter is implemented by connectors whose balance read
 // can fall back to a coarser reading. BalanceDegradations hands out, once,
 // the causes the last GetBalance fell back for, worded without account

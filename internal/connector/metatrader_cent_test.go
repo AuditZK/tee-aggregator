@@ -36,21 +36,21 @@ func TestMTAccountUnit(t *testing.T) {
 // A cent account states its amounts in hundredths of its base currency: read
 // as dollars they were a hundred times the account.
 func TestMetaTraderCentAccountLiveReadsInDollars(t *testing.T) {
-	closeTime := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	made := time.Now().Add(-time.Hour).Unix()
 	bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var data any
 		switch {
 		case r.URL.Path == "/api/v1/connect":
 			data = map[string]any{"session_id": "s1"}
 		case strings.HasSuffix(r.URL.Path, "/account-info"):
-			data = map[string]any{"balance": 250000.0, "credit": 0.0, "unrealized_pnl": -1500.0, "equity": 248500.0, "currency": "USC"}
+			data = map[string]any{"balance": 250000.0, "credit": 0.0, "unrealized_pnl": -1500.0, "equity": 248500.0, "currency": "USC", "server_offset_seconds": 0}
 		case strings.HasSuffix(r.URL.Path, "/positions"):
 			data = []map[string]any{{"symbol": "EURUSD", "side": "long", "size": 0.5, "unrealized_pnl": -1400.0, "swap": -100.0}}
-		case strings.HasSuffix(r.URL.Path, "/history-deals"):
-			data = []map[string]any{
-				{"symbol": "BALANCE", "kind": "balance", "side": "deposit", "realized_pnl": 200000.0, "close_time": closeTime},
-				{"ticket": 7, "symbol": "EURUSD", "kind": "trade", "side": "sell", "size": 0.5, "close_price": 1.1, "realized_pnl": 3000.0, "commission": -700.0, "swap": -120.0, "contract_size": 1000.0, "rate_profit": 100.0, "close_time": closeTime},
-			}
+		case strings.HasSuffix(r.URL.Path, "/deals"):
+			data = map[string]any{"deals": []mtDeal{
+				{Type: mtDealBalance, Profit: 200000, Time: made},
+				{Ticket: 7, Type: mtDealSell, Entry: mtEntryOut, Symbol: "EURUSD", Volume: 0.5, Price: 1.1, Profit: 3000, Commission: -700, Swap: -120, ContractSize: 1000, RateProfit: 100, Time: made},
+			}}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -92,15 +92,15 @@ func TestMetaTraderCentAccountLiveReadsInDollars(t *testing.T) {
 
 // Fees and flows are labelled with the currency the account is held in.
 func TestMetaTraderLabelsAmountsWithTheAccountCurrency(t *testing.T) {
-	closeTime := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	made := time.Now().Add(-time.Hour).Unix()
 	for account, want := range map[string]string{"EUR": "EUR", "EUC": "EUR", "USD": "USD", "": "USD"} {
 		bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			var data any = map[string]any{"session_id": "s1", "currency": account}
-			if strings.HasSuffix(r.URL.Path, "/history-deals") {
-				data = []map[string]any{
-					{"symbol": "BALANCE", "kind": "balance", "side": "deposit", "realized_pnl": 100.0, "close_time": closeTime},
-					{"ticket": 7, "symbol": "EURUSD", "kind": "trade", "side": "sell", "size": 0.5, "close_price": 1.1, "close_time": closeTime},
-				}
+			var data any = map[string]any{"session_id": "s1", "currency": account, "server_offset_seconds": 0}
+			if strings.HasSuffix(r.URL.Path, "/deals") {
+				data = map[string]any{"deals": []mtDeal{
+					{Type: mtDealBalance, Profit: 100, Time: made},
+					{Ticket: 7, Type: mtDealSell, Symbol: "EURUSD", Volume: 0.5, Price: 1.1, Time: made},
+				}}
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": data})
 		}))

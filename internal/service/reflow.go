@@ -63,7 +63,7 @@ func (s *SyncService) ReflowCashflows(ctx context.Context, userUID, exchange, la
 	if err != nil {
 		return nil, err
 	}
-	flows, err := fetcher.GetCashflows(ctx, reflowSince(rows, from))
+	flows, err := fetcher.GetCashflows(connector.WithExactDates(ctx), reflowSince(rows, from))
 	if err != nil {
 		return nil, fmt.Errorf("read cashflows: %w", err)
 	}

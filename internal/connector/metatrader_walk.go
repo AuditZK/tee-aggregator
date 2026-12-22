@@ -48,9 +48,38 @@ type mtDeal struct {
 
 func (d *mtDeal) isTrade() bool { return d.Type == mtDealBuy || d.Type == mtDealSell }
 
+// isCapital reports a deposit, a withdrawal or a credit movement. Credit
+// counts: it is in the equity, so a grant left out of the flows would read as
+// a gain. A charge, a correction, interest or a dividend is neither capital
+// nor a trade and stays in the return.
+func (d *mtDeal) isCapital() bool {
+	return d.Type == mtDealBalance || d.Type == mtDealCredit || d.Type == mtDealBonus
+}
+
 // cash is what the deal moved on the balance, or on the credit for a credit
 // deal.
 func (d *mtDeal) cash() float64 { return d.Profit + d.Commission + d.Swap + d.Fee }
+
+// financing is what the deal moved on the balance beside a trade's result and
+// commission, and beside capital: swap, charges, interest, dividends, tax.
+func (d *mtDeal) financing() float64 {
+	switch {
+	case d.isTrade():
+		return d.Swap
+	case d.isCapital():
+		return 0
+	}
+	return d.cash()
+}
+
+// notional is the value traded in the account currency, or price times lots
+// for a deal that does not state its contract or its rate.
+func (d *mtDeal) notional() float64 {
+	if v := d.Price * d.Volume * d.ContractSize * d.RateProfit; v != 0 {
+		return v
+	}
+	return d.Price * d.Volume
+}
 
 func (d *mtDeal) positionKey() string {
 	if d.PositionID != 0 {
@@ -256,6 +285,17 @@ func mtChooseClock(offsetNow int64, now time.Time, barTimes []int64) (clock mtCl
 	return fallback, weeks, best, false
 }
 
+// mtClocksChanged reports whether the US or the EU changed their clocks
+// between from and now.
+func mtClocksChanged(from, now time.Time) bool {
+	for t := from; t.Before(now); t = t.Add(24 * time.Hour) {
+		if usDST(t) != usDST(now) || euDST(t) != euDST(now) {
+			return true
+		}
+	}
+	return false
+}
+
 // mtOpenPosition is a position held at a midnight.
 type mtOpenPosition struct {
 	key       string
@@ -387,7 +427,7 @@ func mtWalkDeals(deals []*mtDeal, balanceNow, creditNow float64, types mtCreditT
 				mtApplyTrade(positions, d)
 			default:
 				balance += d.cash()
-				st.funding -= d.cash()
+				st.funding -= d.financing()
 			}
 		}
 		st.balance, st.credit = balance, credit
@@ -409,14 +449,11 @@ func (st *mtDayState) addFlow(amount float64) {
 }
 
 func (st *mtDayState) addTrade(d *mtDeal) {
-	notional := mtNotional(d.Price, d.Volume, d.ContractSize, d.RateProfit)
-	if notional == 0 {
-		notional = d.Price * d.Volume
-	}
+	notional := d.notional()
 	st.trades++
 	st.volume += notional
 	st.fees -= d.Commission + d.Fee
-	st.funding -= d.Swap
+	st.funding -= d.financing()
 	if d.Type == mtDealBuy {
 		st.longTrades++
 		st.longVolume += notional
