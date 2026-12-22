@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -74,9 +75,9 @@ func (d *Deribit) GetBalance(ctx context.Context) (*Balance, error) {
 	)
 
 	// CONN-14: an account always answers on at least one currency, so four
-	// failures are a failed read and not an empty wallet. Counting the
-	// answers is what separates them — the bare `continue` below published a
-	// zero equity with a nil error on an auth failure or a 429 burst.
+	// refusals are a failed read and not an empty wallet. Only a currency
+	// Deribit refuses as a parameter is skipped; any other failure fails the
+	// read, since the equity would be written without that currency.
 	answered := 0
 	var firstErr error
 	noteErr := func(err error) {
@@ -89,10 +90,13 @@ func (d *Deribit) GetBalance(ctx context.Context) (*Balance, error) {
 		body, err := d.privateGET(ctx, deribitPathAccountSummary, url.Values{
 			"currency": {ccy},
 		})
-		if err != nil {
-			// Currency sub-account may not exist.
+		switch {
+		case err == nil:
+		case errors.Is(err, errDeribitInvalidParams):
 			noteErr(err)
 			continue
+		default:
+			return nil, fmt.Errorf("read deribit %s account summary: %w", ccy, err)
 		}
 
 		var resp struct {
@@ -103,8 +107,7 @@ func (d *Deribit) GetBalance(ctx context.Context) (*Balance, error) {
 			} `json:"result"`
 		}
 		if err := json.Unmarshal(body, &resp); err != nil {
-			noteErr(fmt.Errorf("parse %s account summary: %w", ccy, err))
-			continue
+			return nil, fmt.Errorf("%w: parse deribit %s account summary: %w", ErrTransient, ccy, err)
 		}
 		answered++
 
@@ -407,19 +410,40 @@ func (d *Deribit) privateGET(ctx context.Context, path string, params url.Values
 		req.Header.Set("Authorization", "Bearer "+token)
 		return req, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-
 	var envelope struct {
 		Error any `json:"error"`
 	}
 	_ = json.Unmarshal(body, &envelope)
+	if err != nil {
+		if deribitErrorCode(envelope.Error) == deribitCodeInvalidParams {
+			return nil, fmt.Errorf("%w: %w", errDeribitInvalidParams, err)
+		}
+		return nil, err
+	}
 	if envelope.Error != nil {
-		return nil, fmt.Errorf("deribit API error: %s", vendorErrorDetail(fmt.Sprintf("%v", envelope.Error)))
+		err := fmt.Errorf("deribit API error: %s", vendorErrorDetail(fmt.Sprintf("%v", envelope.Error)))
+		if deribitErrorCode(envelope.Error) == deribitCodeInvalidParams {
+			return nil, fmt.Errorf("%w: %w", errDeribitInvalidParams, err)
+		}
+		return nil, err
 	}
 
 	return body, nil
+}
+
+// deribitCodeInvalidParams is the JSON-RPC code Deribit answers for a
+// parameter it does not accept, such as a currency the account cannot hold.
+const deribitCodeInvalidParams = -32602
+
+var errDeribitInvalidParams = errors.New("deribit refused the request parameters")
+
+func deribitErrorCode(e any) int {
+	m, ok := e.(map[string]any)
+	if !ok {
+		return 0
+	}
+	code, _ := m["code"].(float64)
+	return int(code)
 }
 
 func (d *Deribit) publicGET(ctx context.Context, path string, params url.Values) ([]byte, error) {

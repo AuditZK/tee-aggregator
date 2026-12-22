@@ -531,7 +531,8 @@ type polymarketStats struct {
 
 func (p *Polymarket) fetchStats(ctx context.Context) (*polymarketStats, error) {
 	var stats *polymarketStats
-	if _, err := p.get(ctx, "/user-stats", url.Values{"user": {p.wallet}}, &stats); err != nil {
+	_, err := p.get(ctx, "/user-stats", url.Values{"user": {p.wallet}}, &stats)
+	if err != nil && !errors.Is(err, errPolymarketNullData) {
 		return nil, err
 	}
 	if stats == nil {
@@ -699,6 +700,10 @@ func walkPolymarket[T any](ctx context.Context, p *Polymarket, path string, q ur
 	return false, nil
 }
 
+// errPolymarketNullData is a response whose data is null: an empty list comes
+// as [], so only /user-stats, for an address without an account, may answer it.
+var errPolymarketNullData = errors.New("polymarket response data is null")
+
 // get decodes the data of one response into out and returns the next cursor.
 // The address is the credential here, so errors never carry the request URL.
 func (p *Polymarket) get(ctx context.Context, path string, q url.Values, out any) (string, error) {
@@ -737,10 +742,14 @@ func (p *Polymarket) get(ctx context.Context, path string, q url.Values, out any
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return "", fmt.Errorf("decode polymarket response %s: %w", path, err)
 	}
-	if len(envelope.Data) > 0 {
-		if err := json.Unmarshal(envelope.Data, out); err != nil {
-			return "", fmt.Errorf("decode polymarket %s data: %w", path, err)
-		}
+	switch string(envelope.Data) {
+	case "":
+		return "", fmt.Errorf("%w: polymarket response %s carries no data", ErrTransient, path)
+	case "null":
+		return "", fmt.Errorf("%w: %w on %s", ErrTransient, errPolymarketNullData, path)
+	}
+	if err := json.Unmarshal(envelope.Data, out); err != nil {
+		return "", fmt.Errorf("decode polymarket %s data: %w", path, err)
 	}
 	if envelope.Pagination != nil && envelope.Pagination.NextCursor != nil {
 		return *envelope.Pagination.NextCursor, nil

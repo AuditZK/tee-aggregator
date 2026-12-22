@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -18,7 +19,14 @@ const bingxAPI = "https://open-api.bingx.com"
 type BingX struct {
 	base CryptoBase
 	demo bool
+
+	// balanceNotes carries the wallets the last GetBalance could not read.
+	balanceNotes noteList
 }
+
+// CapabilityWarnings implements CapabilityWarner with the wallets the last
+// GetBalance could not read.
+func (b *BingX) CapabilityWarnings() []string { return b.balanceNotes.get() }
 
 // NewBingX creates a new BingX connector. A demo connection reads the VST
 // perpetual account, which BingX serves from its own host for the same key.
@@ -131,6 +139,21 @@ func (b *BingX) demoTrades(ctx context.Context) (bool, error) {
 
 func (b *BingX) Exchange() string { return "bingx" }
 
+// bingxCodePermissionDenied is BingX's answer to a key created without the
+// permission the endpoint needs.
+const bingxCodePermissionDenied = 100004
+
+const (
+	bingxMarkerSpotPermission = "spot_permission_missing"
+	bingxMarkerSpotUnreadable = "spot_unreadable"
+)
+
+// bingxBusy is a BingX business code worth retrying: rate limit, internal
+// error, server busy, service unavailable.
+func bingxBusy(code int) bool {
+	return code == 100410 || code == 100500 || code == 100503 || code == 80012
+}
+
 func (b *BingX) signedGET(ctx context.Context, path, params string) ([]byte, error) {
 	return b.base.signedQueryGET(ctx, "X-BX-APIKEY", path, params)
 }
@@ -157,6 +180,7 @@ func parseBingXAmount(field, raw string) (float64, error) {
 }
 
 func (b *BingX) GetBalance(ctx context.Context) (*Balance, error) {
+	b.balanceNotes.set(nil)
 	// Swap (perpetual futures) balance
 	body, err := b.signedGET(ctx, "/openApi/swap/v2/user/balance", "")
 	if err != nil {
@@ -203,48 +227,61 @@ func (b *BingX) GetBalance(ctx context.Context) (*Balance, error) {
 		return &Balance{Equity: equity, Available: available, UnrealizedPnL: unrealized, Currency: "USDT"}, nil
 	}
 
-	// Spot balance (best effort on the fetch; strict on the valuation).
 	// CONN-12: the old loop summed only USDT/USDC/USD and silently dropped
 	// every other holding, so a spot bag of BTC counted as nothing.
 	spotBody, err := b.signedGET(ctx, "/openApi/spot/v1/account/balance", "")
-	if err == nil {
-		var spotResp struct {
-			Data struct {
-				Balances []struct {
-					Asset  string `json:"asset"`
-					Free   string `json:"free"`
-					Locked string `json:"locked"`
-				} `json:"balances"`
-			} `json:"data"`
+	var spotResp struct {
+		Code int `json:"code"`
+		Data struct {
+			Balances []struct {
+				Asset  string `json:"asset"`
+				Free   string `json:"free"`
+				Locked string `json:"locked"`
+			} `json:"balances"`
+		} `json:"data"`
+	}
+	perr := json.Unmarshal(spotBody, &spotResp)
+	switch {
+	case perr == nil && !errors.Is(err, ErrTransient) && spotResp.Code == bingxCodePermissionDenied:
+		b.balanceNotes.set([]string{bingxMarkerSpotPermission})
+		return &Balance{Equity: equity, Available: available, UnrealizedPnL: unrealized, Currency: "USDT"}, nil
+	case err != nil:
+		return nil, fmt.Errorf("read bingx spot balance: %w", err)
+	case perr != nil:
+		return nil, fmt.Errorf("%w: parse bingx spot balance: %w", ErrTransient, perr)
+	case bingxBusy(spotResp.Code):
+		return nil, fmt.Errorf("%w: read bingx spot balance: bingx code %d", ErrTransient, spotResp.Code)
+	case spotResp.Code != 0:
+		// The perpetual read passed with the same key, so an unlisted code is a
+		// spot-only gap: keep the perpetual figures and surface it.
+		b.balanceNotes.set([]string{bingxMarkerSpotUnreadable})
+		return &Balance{Equity: equity, Available: available, UnrealizedPnL: unrealized, Currency: "USDT"}, nil
+	}
+	var holdings []SpotHolding
+	hasNonStable := false
+	for _, bal := range spotResp.Data.Balances {
+		free, _ := strconv.ParseFloat(bal.Free, 64)
+		locked, _ := strconv.ParseFloat(bal.Locked, 64)
+		total := free + locked
+		if total <= 0 {
+			continue
 		}
-		if json.Unmarshal(spotBody, &spotResp) == nil {
-			var holdings []SpotHolding
-			hasNonStable := false
-			for _, bal := range spotResp.Data.Balances {
-				free, _ := strconv.ParseFloat(bal.Free, 64)
-				locked, _ := strconv.ParseFloat(bal.Locked, 64)
-				total := free + locked
-				if total <= 0 {
-					continue
-				}
-				holdings = append(holdings, SpotHolding{Asset: bal.Asset, Amount: total})
-				if IsStablecoinUSD(bal.Asset) {
-					available += free
-				} else {
-					hasNonStable = true
-				}
-			}
-			priceMap := map[string]float64{}
-			if hasNonStable {
-				pm, perr := b.fetchPriceMap(ctx)
-				if perr != nil {
-					return nil, fmt.Errorf("%w: bingx spot tickers: %v", ErrSpotPricingUnavailable, perr)
-				}
-				priceMap = pm
-			}
-			equity += ValueSpotHoldingsUSD(holdings, priceMap)
+		holdings = append(holdings, SpotHolding{Asset: bal.Asset, Amount: total})
+		if IsStablecoinUSD(bal.Asset) {
+			available += free
+		} else {
+			hasNonStable = true
 		}
 	}
+	priceMap := map[string]float64{}
+	if hasNonStable {
+		pm, perr := b.fetchPriceMap(ctx)
+		if perr != nil {
+			return nil, fmt.Errorf("%w: bingx spot tickers: %v", ErrSpotPricingUnavailable, perr)
+		}
+		priceMap = pm
+	}
+	equity += ValueSpotHoldingsUSD(holdings, priceMap)
 
 	return &Balance{
 		Equity:        equity,

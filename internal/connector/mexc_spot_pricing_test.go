@@ -22,6 +22,8 @@ func mexcTestServer(t *testing.T, tickersDown bool) *httptest.Server {
 					{"asset": "BTC", "free": "1.5", "locked": "0"},
 				},
 			})
+		case mexcPathFuturesAssets:
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "code": 0, "data": []any{}})
 		case "/api/v3/ticker/price":
 			if tickersDown {
 				http.Error(w, "down", http.StatusServiceUnavailable)
@@ -44,7 +46,7 @@ func TestMEXCGetBalance_PriceMapDownFailsTransient(t *testing.T) {
 	defer srv.Close()
 
 	m := NewMEXC(&Credentials{APIKey: "k", APISecret: "s"})
-	m.base.BaseURL = srv.URL
+	m.base.BaseURL, m.futuresURL = srv.URL, srv.URL
 
 	if _, err := m.GetBalance(context.Background()); err == nil {
 		t.Fatal("want an error when BTC is held and the ticker map is down — not a stables-only equity")
@@ -63,7 +65,7 @@ func TestMEXCGetBalance_ValuesHoldingsFromPriceMap(t *testing.T) {
 	defer srv.Close()
 
 	m := NewMEXC(&Credentials{APIKey: "k", APISecret: "s"})
-	m.base.BaseURL = srv.URL
+	m.base.BaseURL, m.futuresURL = srv.URL, srv.URL
 
 	bal, err := m.GetBalance(context.Background())
 	if err != nil {
@@ -102,7 +104,7 @@ func TestMEXCGetCashflows_ConvertsToUSD(t *testing.T) {
 	defer srv.Close()
 
 	m := NewMEXC(&Credentials{APIKey: "k", APISecret: "s"})
-	m.base.BaseURL = srv.URL
+	m.base.BaseURL, m.futuresURL = srv.URL, srv.URL
 
 	flows, err := m.GetCashflows(context.Background(), insert.Add(-24*time.Hour))
 	if err != nil {

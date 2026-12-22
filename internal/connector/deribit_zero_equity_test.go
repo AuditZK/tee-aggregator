@@ -15,6 +15,8 @@ import (
 // base is a const, so intercepting the transport is the only seam.
 type deribitStub struct {
 	summaryStatus map[string]int // currency -> HTTP status (0 or 200 = serve body)
+	summaryCode   map[string]int // currency -> JSON-RPC error code, defaults to the HTTP status
+	summaryDown   map[string]bool
 	summary       map[string]float64
 	tickerStatus  int
 }
@@ -35,8 +37,15 @@ func (s deribitStub) RoundTrip(req *http.Request) (*http.Response, error) {
 		return reply(200, map[string]any{"result": map[string]any{"access_token": "tok", "expires_in": 3600}})
 	case "/api/v2/private/get_account_summary":
 		ccy := req.URL.Query().Get("currency")
+		if s.summaryDown[ccy] {
+			return nil, errors.New("connection reset")
+		}
 		if code := s.summaryStatus[ccy]; code != 0 && code != 200 {
-			return reply(code, map[string]any{"error": map[string]any{"code": code, "message": "unavailable"}})
+			rpc := code
+			if c, ok := s.summaryCode[ccy]; ok {
+				rpc = c
+			}
+			return reply(code, map[string]any{"error": map[string]any{"code": rpc, "message": "unavailable"}})
 		}
 		eq := s.summary[ccy]
 		return reply(200, map[string]any{"result": map[string]any{
