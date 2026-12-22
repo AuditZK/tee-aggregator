@@ -71,8 +71,8 @@ func fiatToConvert(currency string) (string, bool) {
 
 // trustsCashflowCurrency reports whether a connector's Cashflow.Currency is
 // the real currency of the flow. IBKR's is (with BASE_SUMMARY for rows in
-// the base currency); cTrader and MetaTrader label every flow "USD"
-// whatever the account, so their flows are taken in the account currency.
+// the base currency); cTrader labels every flow "USD" whatever the account,
+// so its flows are taken in the account currency, as every other broker's.
 func trustsCashflowCurrency(exchange string) bool {
 	return strings.EqualFold(exchange, "ibkr")
 }
@@ -492,6 +492,7 @@ func convertHistoricalRow(h *connector.HistoricalSnapshot, currency string, trus
 	}
 	h.TotalEquity *= rate
 	h.RealizedBalance *= rate
+	h.AvailableMargin *= rate
 	for _, mb := range h.Breakdown {
 		if mb != nil {
 			mb.Equity *= rate
@@ -570,6 +571,7 @@ func restateHistory(rows []*connector.HistoricalSnapshot, stored string) (int, s
 		}
 		h.TotalEquity /= rate
 		h.RealizedBalance /= rate
+		h.AvailableMargin /= rate
 		for _, mb := range h.Breakdown {
 			if mb != nil {
 				mb.Equity /= rate

@@ -27,6 +27,9 @@ type fakeMTAccount struct {
 	deals           []mtDeal
 	specs           []mtSymbolSpec
 	bars            map[string][]map[string]any
+	// margins is nil for a bridge that has no margin route.
+	margins      *fakeMTMargins
+	marginStatus int
 }
 
 func utc(month time.Month, day, hour int) time.Time {
@@ -96,6 +99,12 @@ func (a *fakeMTAccount) serve(t *testing.T) *MetaTrader {
 				}
 			}
 			data = kept
+		case strings.HasSuffix(r.URL.Path, "/margin") && a.marginStatus != 0:
+			w.WriteHeader(a.marginStatus)
+			_, _ = w.Write([]byte(`{"success":false,"error":{"code":"INTERNAL_ERROR","message":"cmd 18 refused: code=1"}}`))
+			return
+		case strings.HasSuffix(r.URL.Path, "/margin") && r.Method == http.MethodPost && a.margins != nil:
+			data = a.margins.answer(t, r)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -119,7 +128,7 @@ func (a *fakeMTAccount) serve(t *testing.T) *MetaTrader {
 func syntheticMTAccount() *fakeMTAccount {
 	offset := 3 * 3600
 	a := &fakeMTAccount{
-		balance: 9980, credit: 1200, offset: &offset,
+		balance: 9980, credit: 1200, offset: &offset, margins: &fakeMTMargins{},
 		positions: []map[string]any{{"ticket": 701, "swap": -6.0}},
 		specs: []mtSymbolSpec{
 			{Name: "EURUSD", BaseCurrency: "EUR", ProfitCurrency: "USD", ContractSize: 100000, SwapWeekdays: mtDefaultSwapWeekdays},
@@ -129,17 +138,17 @@ func syntheticMTAccount() *fakeMTAccount {
 	}
 	a.deal(utc(3, 2, 10), mtDeal{Type: mtDealBalance, Profit: 10000})
 	a.deal(utc(3, 2, 11), mtDeal{Type: mtDealCredit, Profit: 1000})
-	a.deal(utc(3, 3, 9), mtDeal{Type: mtDealBuy, Entry: mtEntryIn, Symbol: "EURUSD", PositionID: 501, Price: 1.1, Volume: 1, Commission: -3.5, ContractSize: 100000, RateProfit: 1})
+	a.deal(utc(3, 3, 9), mtDeal{Type: mtDealBuy, Entry: mtEntryIn, Symbol: "EURUSD", PositionID: 501, Price: 1.1, Volume: 1, Commission: -3.5, ContractSize: 100000, RateProfit: 1, RateMargin: 1.1})
 	a.deal(utc(3, 5, 15), mtDeal{Type: mtDealSell, Entry: mtEntryOut, Symbol: "EURUSD", PositionID: 501, Price: 1.11, Volume: 1, Profit: 1000, Swap: -8, Commission: -3.5, ContractSize: 100000, RateProfit: 1})
 	a.deal(utc(3, 6, 10), mtDeal{Type: mtDealBonus, Profit: 500})
 	a.deal(utc(3, 9, 12), mtDeal{Type: mtDealCredit, Profit: -300})
 	a.deal(utc(3, 10, 8), mtDeal{Type: mtDealBalance, Profit: -2000})
 	a.deal(utc(3, 11, 8), mtDeal{Type: 4, Profit: -5})
-	a.deal(utc(3, 12, 10), mtDeal{Type: mtDealBuy, Entry: mtEntryIn, Symbol: "XAUUSD", PositionID: 601, Price: 2000, Volume: 1, ContractSize: 100, RateProfit: 1})
-	a.deal(utc(3, 12, 11), mtDeal{Type: mtDealSell, Entry: mtEntryIn, Symbol: "XAUUSD", PositionID: 602, Price: 2010, Volume: 1, ContractSize: 100, RateProfit: 1})
+	a.deal(utc(3, 12, 10), mtDeal{Type: mtDealBuy, Entry: mtEntryIn, Symbol: "XAUUSD", PositionID: 601, Price: 2000, Volume: 1, ContractSize: 100, RateProfit: 1, RateMargin: 1})
+	a.deal(utc(3, 12, 11), mtDeal{Type: mtDealSell, Entry: mtEntryIn, Symbol: "XAUUSD", PositionID: 602, Price: 2010, Volume: 1, ContractSize: 100, RateProfit: 1, RateMargin: 1})
 	a.deal(utc(3, 13, 9), mtDeal{Type: mtDealSell, Entry: mtEntryOutBy, Symbol: "XAUUSD", PositionID: 601, Price: 2010, Volume: 1, Profit: 1000, ContractSize: 100, RateProfit: 1})
 	a.deal(utc(3, 13, 9), mtDeal{Type: mtDealBuy, Entry: mtEntryOutBy, Symbol: "XAUUSD", PositionID: 602, Price: 2000, Volume: 1, ContractSize: 100, RateProfit: 1})
-	a.deal(utc(3, 16, 10), mtDeal{Type: mtDealSell, Entry: mtEntryIn, Symbol: "USDJPY", PositionID: 701, Price: 150, Volume: 0.5, ContractSize: 100000, RateProfit: 1.0 / 150})
+	a.deal(utc(3, 16, 10), mtDeal{Type: mtDealSell, Entry: mtEntryIn, Symbol: "USDJPY", PositionID: 701, Price: 150, Volume: 0.5, ContractSize: 100000, RateProfit: 1.0 / 150, RateMargin: 1})
 
 	a.bar("EURUSD", utc(3, 4, 0), 1.105, 1.106)
 	a.bar("EURUSD", utc(3, 5, 0), 1.108, 1.109)
@@ -227,6 +236,58 @@ func TestMetaTraderHistoryWalksTheDeals(t *testing.T) {
 	}
 }
 
+// The volume is the value traded in the account currency, and a rebuilt day
+// states its costs as the live sync does: commissions as trading fees, swap
+// and charges as funding, positive when paid.
+func TestMetaTraderHistoryStatesNotionalAndCosts(t *testing.T) {
+	days, err := syntheticMTAccount().serve(t).GetHistoricalSnapshots(context.Background(), time.Time{})
+	if err != nil {
+		t.Fatalf("GetHistoricalSnapshots: %v", err)
+	}
+	for _, want := range []struct {
+		day                    int
+		volume, long, short    float64
+		tradingFees, financing float64
+		note                   string
+	}{
+		{3, 0, 0, 0, 0, 0, "a deposit and a credit grant"},
+		{4, 110000, 110000, 0, 3.5, 0, "one lot bought at 1.1"},
+		{6, 111000, 0, 111000, 3.5, 8, "sold at 1.11, its swap charged"},
+		{12, 0, 0, 0, 0, 5, "a charge without a trade"},
+		{13, 401000, 200000, 201000, 0, 0, "a hedged pair of a hundred ounces a side"},
+		{17, 50000, 0, 50000, 0, 0, "half a lot of dollars sold for yen"},
+	} {
+		d := mtDay(t, days, 3, want.day)
+		if !near(d.TotalVolume, want.volume) || !near(d.LongVolume, want.long) || !near(d.ShortVolume, want.short) {
+			t.Errorf("03-%02d (%s): volume %v long %v short %v, want %v, %v, %v", want.day, want.note, d.TotalVolume, d.LongVolume, d.ShortVolume, want.volume, want.long, want.short)
+		}
+		if !near(d.TotalFees, want.tradingFees) || !near(d.FundingFees, want.financing) {
+			t.Errorf("03-%02d (%s): trading fees %v funding %v, want %v and %v", want.day, want.note, d.TotalFees, d.FundingFees, want.tradingFees, want.financing)
+		}
+	}
+}
+
+func TestMTWalkDealsSignsWhatIsPaidBack(t *testing.T) {
+	at := func(hour int) time.Time { return utc(3, 2, hour) }
+	deals := []*mtDeal{
+		{Ticket: 1, at: at(8), Type: mtDealBalance, Profit: 1000},
+		{Ticket: 2, at: at(9), Type: mtDealBuy, Entry: mtEntryIn, Symbol: "EURUSD", PositionID: 1, Price: 1.2, Volume: 0.1, Commission: 0.5},
+		{Ticket: 3, at: at(10), Type: mtDealSell, Entry: mtEntryOut, Symbol: "EURUSD", PositionID: 1, Price: 1.3, Volume: 0.1, Swap: 2, Fee: -0.1},
+		{Ticket: 4, at: at(11), Type: 12, Profit: 3},
+	}
+	days := mtWalkDeals(deals, 1005.4, 0, mtCreditTypes{}, utc(3, 3, 0))
+	if len(days) != 1 {
+		t.Fatalf("%d days, want 1", len(days))
+	}
+	st := days[0]
+	if !near(st.fees, -0.4) || !near(st.funding, -5) {
+		t.Errorf("fees %v funding %v, want a rebate of 0.4 and 5 received", st.fees, st.funding)
+	}
+	if !near(st.volume, 0.25) {
+		t.Errorf("volume %v, want lots times price for deals that state no contract", st.volume)
+	}
+}
+
 func TestMetaTraderHistorySinceKeepsTheWalkWhole(t *testing.T) {
 	m := syntheticMTAccount().serve(t)
 	days, err := m.GetHistoricalSnapshots(context.Background(), utc(3, 13, 15))
@@ -303,11 +364,14 @@ func TestMTAcceptDealsPrefersCreditOnly(t *testing.T) {
 func TestMTApplyTradeReversesAndNets(t *testing.T) {
 	positions := map[string]*mtOpenPosition{}
 	in := func(dealType, entry int, price, volume float64) {
-		mtApplyTrade(positions, &mtDeal{Type: dealType, Entry: entry, Symbol: "EURUSD", PositionID: 9, Price: price, Volume: volume})
+		mtApplyTrade(positions, &mtDeal{Type: dealType, Entry: entry, Symbol: "EURUSD", PositionID: 9, Price: price, Volume: volume, RateMargin: price})
 	}
 	in(mtDealBuy, mtEntryIn, 1.10, 0.3)
 	in(mtDealBuy, mtEntryIn, 1.20, 0.1)
 	p := positions["9"]
+	if p != nil && math.Abs(p.rateMargin-1.125) > 1e-12 {
+		t.Errorf("margin rate %v, want the average of the two buys", p.rateMargin)
+	}
 	if p == nil || p.side != 1 || math.Abs(p.lots()-0.4) > 1e-12 || math.Abs(p.openPrice-1.125) > 1e-12 {
 		t.Fatalf("after two buys: %+v", p)
 	}

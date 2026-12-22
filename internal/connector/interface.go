@@ -350,6 +350,11 @@ type HistoricalSnapshot struct {
 	ShortVolume     float64                   `json:"short_volume"`
 	Breakdown       map[string]*MarketBalance `json:"breakdown,omitempty"` // per-asset breakdown (stocks, options, futures, etc.)
 
+	// AvailableMargin is the free margin of the account as a whole, for a
+	// provider that splits nothing by market. Zero when it states none; the
+	// markets of Breakdown carry their own.
+	AvailableMargin float64 `json:"available_margin,omitempty"`
+
 	// MarginHeld is the initial margin the positions held at the end of the
 	// day (USD), as the external rebuilder replayed it (Binance Portfolio
 	// Margin). Not persisted: the rebuilt row's free margin already carries
@@ -417,6 +422,8 @@ type Trade struct {
 	// USDNotional is the dollar value traded, for a venue that states it. A
 	// CFD book is quoted in a dozen currencies, and summing Price*Quantity
 	// across it added a yen notional to a dollar total at 150 times its size.
+	// MetaTrader states it in the account currency, as every other amount of
+	// the account.
 	USDNotional float64   `json:"usd_notional,omitempty"`
 	Fee         float64   `json:"fee"`
 	FeeCurrency string    `json:"fee_currency"`

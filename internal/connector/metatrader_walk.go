@@ -36,6 +36,7 @@ type mtDeal struct {
 	Volume       float64 `json:"volume"`
 	Profit       float64 `json:"profit"`
 	RateProfit   float64 `json:"rate_profit"`
+	RateMargin   float64 `json:"rate_margin"`
 	Commission   float64 `json:"commission"`
 	Swap         float64 `json:"swap"`
 	Fee          float64 `json:"fee"`
@@ -264,9 +265,19 @@ type mtOpenPosition struct {
 	openPrice float64
 	contract  float64
 	rate      float64
+	// rateMargin converts the symbol's margin currency to the account's, as
+	// the deals that opened the position stated it.
+	rateMargin float64
+	// profit and swap are what it is worth at the midnight, once marked.
+	profit, swap float64
 }
 
 func (p *mtOpenPosition) lots() float64 { return float64(p.units) / mtLotUnit }
+
+// average weighs what the position holds and what is added to it by volume.
+func (p *mtOpenPosition) average(held, added float64, units int64) float64 {
+	return (held*float64(p.units) + added*float64(units)) / float64(p.units+units)
+}
 
 // mtDayState is the account at the midnight opening day, with the activity of
 // the day before.
@@ -280,8 +291,22 @@ type mtDayState struct {
 	volume                float64
 	longVolume            float64
 	shortVolume           float64
-	fees                  float64
-	open                  []mtOpenPosition
+	// fees and funding are costs, negative when the account was paid.
+	fees    float64
+	funding float64
+	open    []mtOpenPosition
+	// free is the free margin, 0 when it is not known.
+	free float64
+}
+
+func (st *mtDayState) settled() float64 { return st.balance + st.credit }
+
+func (st *mtDayState) floating() float64 {
+	var total float64
+	for i := range st.open {
+		total += st.open[i].profit + st.open[i].swap
+	}
+	return total
 }
 
 // mtApplyTrade moves a position by one trade deal.
@@ -297,7 +322,7 @@ func mtApplyTrade(positions map[string]*mtOpenPosition, d *mtDeal) {
 	open := func(units int64) {
 		positions[key] = &mtOpenPosition{
 			key: key, symbol: d.Symbol, side: side, units: units,
-			openPrice: d.Price, contract: d.ContractSize, rate: d.RateProfit,
+			openPrice: d.Price, contract: d.ContractSize, rate: d.RateProfit, rateMargin: d.RateMargin,
 		}
 	}
 
@@ -307,7 +332,8 @@ func mtApplyTrade(positions map[string]*mtOpenPosition, d *mtDeal) {
 			open(units)
 			return
 		}
-		p.openPrice = (p.openPrice*float64(p.units) + d.Price*float64(units)) / float64(p.units+units)
+		p.openPrice = p.average(p.openPrice, d.Price, units)
+		p.rateMargin = p.average(p.rateMargin, d.RateMargin, units)
 		p.units += units
 		p.rate = d.RateProfit
 	case mtEntryOut, mtEntryOutBy:
@@ -361,6 +387,7 @@ func mtWalkDeals(deals []*mtDeal, balanceNow, creditNow float64, types mtCreditT
 				mtApplyTrade(positions, d)
 			default:
 				balance += d.cash()
+				st.funding -= d.cash()
 			}
 		}
 		st.balance, st.credit = balance, credit
@@ -382,10 +409,14 @@ func (st *mtDayState) addFlow(amount float64) {
 }
 
 func (st *mtDayState) addTrade(d *mtDeal) {
-	notional := d.Price * d.Volume
+	notional := mtNotional(d.Price, d.Volume, d.ContractSize, d.RateProfit)
+	if notional == 0 {
+		notional = d.Price * d.Volume
+	}
 	st.trades++
 	st.volume += notional
-	st.fees += math.Abs(d.Commission+d.Fee) + math.Abs(d.Swap)
+	st.fees -= d.Commission + d.Fee
+	st.funding -= d.Swap
 	if d.Type == mtDealBuy {
 		st.longTrades++
 		st.longVolume += notional
@@ -565,21 +596,20 @@ func (v *mtValuer) rate(p *mtOpenPosition, at time.Time) float64 {
 	return p.rate
 }
 
-// floating is the unrealized profit and accrued swap of the positions held at
-// the state's midnight, in the account currency.
-func (v *mtValuer) floating(st *mtDayState) float64 {
+// mark states the unrealized profit and the accrued swap of the positions held
+// at the state's midnight, in the account currency.
+func (v *mtValuer) mark(st *mtDayState) {
 	server := v.clock.toServer(st.day)
-	var total float64
 	for i := range st.open {
 		p := &st.open[i]
 		v.diag.PositionDays++
 		spec := v.specs[p.symbol]
 
 		if life := v.lives[p.key]; life != nil {
-			total += life.accruedAt(st.day, server, spec.swapWeekdays())
+			p.swap = life.accruedAt(st.day, server, spec.swapWeekdays())
 		}
 
-		mark, ok := mtMarkAt(v.bars[p.symbol], st.day)
+		price, ok := mtMarkAt(v.bars[p.symbol], st.day)
 		if !ok {
 			v.diag.UnpricedPositionDays++
 			continue
@@ -591,9 +621,8 @@ func (v *mtValuer) floating(st *mtDayState) float64 {
 		if contract == 0 && spec != nil {
 			contract = spec.ContractSize
 		}
-		total += (mark - p.openPrice) * contract * p.lots() * p.side * v.rate(p, st.day)
+		p.profit = (price - p.openPrice) * contract * p.lots() * p.side * v.rate(p, st.day)
 	}
-	return total
 }
 
 // MTHistoryDiagnostics counts what an MT5 reconstruction read and how it
@@ -626,7 +655,10 @@ type MTHistoryDiagnostics struct {
 	UnpricedPositionDays      int `json:"unpriced_position_days"`
 	RateFallbackPositionDays  int `json:"rate_fallback_position_days"`
 	OtherCalcModePositionDays int `json:"other_calc_mode_position_days"`
-	Days                      int `json:"days"`
+	// MarginUnknownDays counts the days with an open position whose free margin
+	// the bridge did not state.
+	MarginUnknownDays int `json:"margin_unknown_days"`
+	Days              int `json:"days"`
 }
 
 func (d *MTHistoryDiagnostics) countDeals(deals []*mtDeal) {

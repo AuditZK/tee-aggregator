@@ -145,7 +145,7 @@ func TestConvertHistoryRow(t *testing.T) {
 				{Amount: 100, Currency: "GBP", Timestamp: fxDay("2026-09-29")},
 			}},
 		// cTrader-like: dated D, holding the close of D-1, flows summed.
-		{Date: fxDay("2026-10-01"), MeasuredOn: fxDay("2026-09-30"), Currency: "EUR", TotalEquity: 2000, RealizedBalance: 2000, Withdrawals: 100},
+		{Date: fxDay("2026-10-01"), MeasuredOn: fxDay("2026-09-30"), Currency: "EUR", TotalEquity: 2000, RealizedBalance: 2000, AvailableMargin: 1600, Withdrawals: 100},
 	}
 	out, err := convertHistory(rows, true, testRates)
 	if err != nil {
@@ -161,6 +161,7 @@ func TestConvertHistoryRow(t *testing.T) {
 	fxNear(t, "ibkr deposits", ibkr.Deposits, 500*1.10+100*1.30)
 	fxNear(t, "ibkr rate", ibkr.FXRateToUSD, 1.12)
 	fxNear(t, "ctrader equity", ctr.TotalEquity, 2300)
+	fxNear(t, "ctrader free margin", ctr.AvailableMargin, 1840)
 	fxNear(t, "ctrader withdrawals", ctr.Withdrawals, 115)
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -105,6 +106,10 @@ func (m *MetaTrader) GetHistoricalSnapshots(ctx context.Context, since time.Time
 	diag.FirstDeal = deals[0].at.Format(time.DateOnly)
 
 	days := mtWalkDeals(deals, info.Balance, info.Credit, types, truncUTCDay(now))
+	if !since.IsZero() {
+		from := truncUTCDay(since)
+		days = slices.DeleteFunc(days, func(st *mtDayState) bool { return st.day.Before(from) })
+	}
 
 	valuer := &mtValuer{
 		clock:    clock,
@@ -118,27 +123,28 @@ func (m *MetaTrader) GetHistoricalSnapshots(ctx context.Context, since time.Time
 	if err := m.loadMarks(ctx, valuer, days); err != nil {
 		return nil, err
 	}
+	for _, st := range days {
+		valuer.mark(st)
+	}
+	m.loadFreeMargins(ctx, days, diag)
 
-	from := truncUTCDay(since)
 	out := make([]*HistoricalSnapshot, 0, len(days))
 	for _, st := range days {
-		if !since.IsZero() && st.day.Before(from) {
-			continue
-		}
-		settled := st.balance + st.credit
 		out = append(out, &HistoricalSnapshot{
 			Date:            st.day,
-			TotalEquity:     (settled + valuer.floating(st)) * scale,
-			RealizedBalance: settled * scale,
+			TotalEquity:     (st.settled() + st.floating()) * scale,
+			RealizedBalance: st.settled() * scale,
+			AvailableMargin: st.free * scale,
 			Deposits:        st.deposits * scale,
 			Withdrawals:     st.withdrawals * scale,
 			TotalTrades:     st.trades,
-			TotalVolume:     st.volume,
+			TotalVolume:     st.volume * scale,
 			TotalFees:       st.fees * scale,
+			FundingFees:     st.funding * scale,
 			LongTrades:      st.longTrades,
 			ShortTrades:     st.shortTrades,
-			LongVolume:      st.longVolume,
-			ShortVolume:     st.shortVolume,
+			LongVolume:      st.longVolume * scale,
+			ShortVolume:     st.shortVolume * scale,
 			Currency:        unit,
 			MeasuredOn:      st.day.Add(-24 * time.Hour),
 		})
@@ -182,16 +188,20 @@ func (m *MetaTrader) HistoryCoverage() HistoryCoverage {
 	}
 }
 
-// sessionGet reads a session path, opening a new session once when the one
+func (m *MetaTrader) sessionGet(ctx context.Context, path string, out any) error {
+	return m.sessionCall(ctx, http.MethodGet, path, nil, out)
+}
+
+// sessionCall reads a session path, opening a new session once when the one
 // held is dead: the bridge expires a session after minutes idle, and the
 // broker can close the socket under a session the bridge still lists.
-func (m *MetaTrader) sessionGet(ctx context.Context, path string, out any) error {
+func (m *MetaTrader) sessionCall(ctx context.Context, method, path string, body, out any) error {
 	for attempt := 0; ; attempt++ {
 		sessionID, err := m.ensureSession(ctx)
 		if err != nil {
 			return err
 		}
-		err = m.callBridge(ctx, http.MethodGet, metatraderPathSessions+sessionID+path, nil, out)
+		err = m.callBridge(ctx, method, metatraderPathSessions+sessionID+path, body, out)
 		if err == nil || attempt > 0 || !mtSessionDead(err) {
 			return err
 		}

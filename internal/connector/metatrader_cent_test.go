@@ -49,7 +49,7 @@ func TestMetaTraderCentAccountLiveReadsInDollars(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/history-deals"):
 			data = []map[string]any{
 				{"symbol": "BALANCE", "kind": "balance", "side": "deposit", "realized_pnl": 200000.0, "close_time": closeTime},
-				{"ticket": 7, "symbol": "EURUSD", "kind": "trade", "side": "sell", "size": 0.5, "close_price": 1.1, "realized_pnl": 3000.0, "commission": -700.0, "close_time": closeTime},
+				{"ticket": 7, "symbol": "EURUSD", "kind": "trade", "side": "sell", "size": 0.5, "close_price": 1.1, "realized_pnl": 3000.0, "commission": -700.0, "swap": -120.0, "contract_size": 1000.0, "rate_profit": 100.0, "close_time": closeTime},
 			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -75,13 +75,46 @@ func TestMetaTraderCentAccountLiveReadsInDollars(t *testing.T) {
 	}
 
 	flows, err := mt.GetCashflows(ctx, time.Now().Add(-24*time.Hour))
-	if err != nil || len(flows) != 1 || !near(flows[0].Amount, 2000) {
-		t.Errorf("cashflows = %+v (%v), want one deposit of 2000", flows, err)
+	if err != nil || len(flows) != 1 || !near(flows[0].Amount, 2000) || flows[0].Currency != "USD" {
+		t.Errorf("cashflows = %+v (%v), want one deposit of 2000 USD", flows, err)
 	}
 
 	trades, err := mt.GetTrades(ctx, time.Now().Add(-24*time.Hour), time.Now())
-	if err != nil || len(trades) != 1 || !near(trades[0].RealizedPnL, 30) || !near(trades[0].Fee, 7) || trades[0].Quantity != 0.5 {
-		t.Errorf("trades = %+v (%v), want pnl 30, fee 7, quantity 0.5", trades, err)
+	if err != nil || len(trades) != 1 || !near(trades[0].RealizedPnL, 30) || !near(trades[0].Fee, 7) || trades[0].Quantity != 0.5 || !near(trades[0].Notional(), 550) {
+		t.Errorf("trades = %+v (%v), want pnl 30, fee 7, quantity 0.5, notional 550", trades, err)
+	}
+
+	funding, err := mt.GetFundingFees(ctx, nil, time.Now().Add(-24*time.Hour))
+	if err != nil || len(funding) != 1 || !near(funding[0].Amount, -1.2) {
+		t.Errorf("funding = %+v (%v), want a swap of -1.20", funding, err)
+	}
+}
+
+// Fees and flows are labelled with the currency the account is held in.
+func TestMetaTraderLabelsAmountsWithTheAccountCurrency(t *testing.T) {
+	closeTime := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	for account, want := range map[string]string{"EUR": "EUR", "EUC": "EUR", "USD": "USD", "": "USD"} {
+		bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var data any = map[string]any{"session_id": "s1", "currency": account}
+			if strings.HasSuffix(r.URL.Path, "/history-deals") {
+				data = []map[string]any{
+					{"symbol": "BALANCE", "kind": "balance", "side": "deposit", "realized_pnl": 100.0, "close_time": closeTime},
+					{"ticket": 7, "symbol": "EURUSD", "kind": "trade", "side": "sell", "size": 0.5, "close_price": 1.1, "close_time": closeTime},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": data})
+		}))
+		mt := newTestMetaTrader(t, bridge.URL, "Broker-Live")
+		since := time.Now().Add(-24 * time.Hour)
+		flows, ferr := mt.GetCashflows(context.Background(), since)
+		trades, terr := mt.GetTrades(context.Background(), since, time.Now())
+		bridge.Close()
+		if ferr != nil || terr != nil || len(flows) != 1 || len(trades) != 1 {
+			t.Fatalf("%q: flows %v (%v), trades %v (%v)", account, flows, ferr, trades, terr)
+		}
+		if flows[0].Currency != want || trades[0].FeeCurrency != want {
+			t.Errorf("%q: flow in %q, fee in %q, want %q", account, flows[0].Currency, trades[0].FeeCurrency, want)
+		}
 	}
 }
 
@@ -114,14 +147,13 @@ func TestMetaTraderCentAccountHistoryReadsInDollars(t *testing.T) {
 		for _, pair := range [][2]float64{
 			{c.TotalEquity, u.TotalEquity}, {c.RealizedBalance, u.RealizedBalance},
 			{c.Deposits, u.Deposits}, {c.Withdrawals, u.Withdrawals}, {c.TotalFees, u.TotalFees},
+			{c.FundingFees, u.FundingFees}, {c.TotalVolume, u.TotalVolume}, {c.LongVolume, u.LongVolume}, {c.ShortVolume, u.ShortVolume},
+			{c.AvailableMargin, u.AvailableMargin},
 		} {
 			if math.Abs(pair[0]-pair[1]/100) > 1e-9 {
 				t.Errorf("%s: USC row %+v is not the USD row %+v divided by 100", c.Date.Format(time.DateOnly), c, u)
 				break
 			}
-		}
-		if c.TotalVolume != u.TotalVolume {
-			t.Errorf("%s: volume %v, want %v: lots times price carry no account unit", c.Date.Format(time.DateOnly), c.TotalVolume, u.TotalVolume)
 		}
 	}
 }

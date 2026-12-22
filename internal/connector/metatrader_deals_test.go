@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 // fakeMTDealsBridge serves the given deals from /history-deals, filtered by the
 // from/to query the way mt-bridge filters them, and records each "to" asked.
+// It refuses more than 400 days at once, as mt-bridge does.
 func fakeMTDealsBridge(t *testing.T, deals []map[string]any) (*httptest.Server, func() []time.Time) {
 	t.Helper()
 	var mu sync.Mutex
@@ -32,6 +34,11 @@ func fakeMTDealsBridge(t *testing.T, deals []map[string]any) (*httptest.Server, 
 			mu.Lock()
 			asked = append(asked, time.Unix(to, 0))
 			mu.Unlock()
+			if to-from > 400*86400 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"success":false,"error":{"code":"INVALID_QUERY","message":"history window longer than 400 days"}}`))
+				return
+			}
 			kept := []map[string]any{}
 			for _, d := range deals {
 				ts, _ := time.Parse(time.RFC3339, d["close_time"].(string))
@@ -53,9 +60,10 @@ func fakeMTDealsBridge(t *testing.T, deals []map[string]any) (*httptest.Server, 
 	}
 }
 
-// The bridge under-reads a server's UTC offset, so a deal made just before a
-// read can come back dated hours after it. A read ending now still keeps it:
-// the next pass resumes at this read's start and would never see it again.
+// A bridge that guesses a server's UTC offset under-reads it, so a deal made
+// just before a read can come back dated hours after it. A read ending now
+// still keeps it: the next pass resumes at this read's start and would never
+// see it again.
 func TestMetaTraderKeepsDealsDatedAheadOfTheClock(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	ahead := now.Add(2 * time.Hour).Format(time.RFC3339)
@@ -138,5 +146,119 @@ func TestMetaTraderPastTradeRangeKeepsItsEnd(t *testing.T) {
 	}
 	if len(trades) != 1 || trades[0].ID != "1" {
 		t.Errorf("trades = %+v, want only the trade inside the range", trades)
+	}
+}
+
+// A lot is a hundred thousand euros or a hundred ounces: price times lots says
+// nothing of the value traded. The commission is the trade's fee, a cost read
+// positive, and the swap is funding.
+func TestMetaTraderTradesStateTheirNotionalAndCost(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	at := now.Add(-30 * time.Minute).Format(time.RFC3339)
+	bridge, _ := fakeMTDealsBridge(t, []map[string]any{
+		{"ticket": 1, "symbol": "EURUSD", "kind": "trade", "side": "buy", "size": 0.5, "open_price": 1.1, "commission": -3.5, "contract_size": 100000.0, "rate_profit": 1.0, "close_time": at},
+		{"ticket": 2, "symbol": "USDJPY", "kind": "trade", "side": "sell", "size": 0.2, "open_price": 149.0, "close_price": 150.0, "swap": -1.25, "contract_size": 100000.0, "rate_profit": 1.0 / 150, "close_time": at},
+		{"ticket": 3, "symbol": "XAUUSD", "kind": "trade", "side": "buy", "size": 1.0, "open_price": 2000.0, "commission": 0.4, "contract_size": 100.0, "rate_profit": 1.0, "close_time": at},
+		{"ticket": 4, "symbol": "EURUSD", "side": "buy", "size": 0.5, "open_price": 1.1, "commission": -2.0, "swap": -1.0, "close_time": at},
+	})
+	defer bridge.Close()
+
+	trades, err := newTestMetaTrader(t, bridge.URL, "Broker-Live").GetTrades(context.Background(), now.Add(-time.Hour), now)
+	if err != nil {
+		t.Fatalf("trades: %v", err)
+	}
+	if len(trades) != 4 {
+		t.Fatalf("%d trades, want 4", len(trades))
+	}
+	for i, want := range []struct {
+		notional, fee float64
+		note          string
+	}{
+		{55000, 3.5, "commission charged"},
+		{20000, 0, "yen notional in dollars, swap left to the funding"},
+		{200000, -0.4, "rebate"},
+		{0.55, 2, "an older bridge states no contract"},
+	} {
+		if got := trades[i]; !near(got.Notional(), want.notional) || !near(got.Fee, want.fee) || got.FeeCurrency != "USD" {
+			t.Errorf("%s: notional %v fee %v %s, want %v and %v USD", want.note, got.Notional(), got.Fee, got.FeeCurrency, want.notional, want.fee)
+		}
+	}
+}
+
+func TestMetaTraderFundingIsWhatTradesDoNotExplain(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	at := now.Add(-30 * time.Minute)
+	deal := func(ticket int, kind, symbol, side string, profit, commission, swap float64) map[string]any {
+		return map[string]any{"ticket": ticket, "kind": kind, "symbol": symbol, "side": side, "size": 0.1, "open_price": 1.1,
+			"realized_pnl": profit, "commission": commission, "swap": swap, "close_time": at.Format(time.RFC3339)}
+	}
+	early := deal(9, "trade", "EURUSD", "sell", 10, 0, -7)
+	early["close_time"] = now.Add(-3 * time.Hour).Format(time.RFC3339)
+	bridge, _ := fakeMTDealsBridge(t, []map[string]any{
+		early,
+		deal(1, "trade", "EURUSD", "sell", 25, -3.5, -1.25),
+		deal(2, "trade", "GBPUSD", "sell", 5, -1, 0.5),
+		deal(3, "trade", "EURUSD", "buy", 0, -3.5, 0),
+		deal(4, "balance", "BALANCE", "deposit", 1000, 0, 0),
+		deal(5, "credit", "BALANCE", "withdrawal", -50, 0, 0),
+		deal(6, "other", "", "buy", -5, 0, 0),
+		deal(7, "other", "", "buy", 0, -2, 0),
+		deal(8, "other", "", "buy", 3, 0, 0),
+	})
+	defer bridge.Close()
+
+	mt := newTestMetaTrader(t, bridge.URL, "Broker-Live")
+	// The bridge is asked in whole seconds: the deals of the one since falls in
+	// belong to the read before.
+	if fees, err := mt.GetFundingFees(context.Background(), nil, at.Add(time.Millisecond)); err != nil || len(fees) != 0 {
+		t.Errorf("funding since just after the deals = %v (%v), want none", fees, err)
+	}
+
+	fees, err := mt.GetFundingFees(context.Background(), nil, now.Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("funding: %v", err)
+	}
+	var got []float64
+	for _, f := range fees {
+		if !f.Timestamp.Equal(at) {
+			t.Errorf("funding dated %s, want %s", f.Timestamp, at)
+		}
+		got = append(got, f.Amount)
+	}
+	if want := []float64{-1.25, 0.5, -5, -2, 3}; !slices.Equal(got, want) {
+		t.Errorf("funding = %v, want the swaps, the charges and the interest: %v", got, want)
+	}
+	if len(fees) > 0 && fees[0].Symbol != "EURUSD" {
+		t.Errorf("symbol = %q, want EURUSD", fees[0].Symbol)
+	}
+}
+
+// The bridge serves at most 400 days per call: a longer range is read in
+// parts that neither drop nor repeat a deal.
+func TestMetaTraderReadsALongRangeInParts(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	since := now.Add(-900 * 24 * time.Hour)
+	var deals []map[string]any
+	add := func(at time.Time) {
+		deals = append(deals, map[string]any{"ticket": len(deals) + 1, "symbol": "BALANCE", "kind": "balance", "side": "deposit", "realized_pnl": 1.0, "close_time": at.Format(time.RFC3339)})
+	}
+	for at := since; at.Before(now); at = at.Add(12 * time.Hour) {
+		add(at)
+	}
+	for _, seam := range []time.Duration{mtDealsWindow - time.Second, mtDealsWindow, mtDealsWindow + time.Second} {
+		add(since.Add(seam))
+	}
+	bridge, asked := fakeMTDealsBridge(t, deals)
+	defer bridge.Close()
+
+	flows, err := newTestMetaTrader(t, bridge.URL, "Broker-Live").GetCashflows(context.Background(), since)
+	if err != nil {
+		t.Fatalf("cashflows: %v", err)
+	}
+	if len(flows) != len(deals) {
+		t.Errorf("%d flows, want each of the %d deposits once", len(flows), len(deals))
+	}
+	if n := len(asked()); n != 3 {
+		t.Errorf("%d calls, want 3", n)
 	}
 }

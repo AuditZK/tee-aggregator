@@ -51,6 +51,8 @@ func (b *deadSessionBridge) handler(w http.ResponseWriter, r *http.Request) {
 		data = map[string]any{"balance": 0.26, "equity": 0.26, "currency": "USC"}
 	case "positions", "history-deals":
 		data = []any{}
+	case "margin":
+		data = []map[string]any{{"margin_free": 1, "margin_known": true}}
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -108,6 +110,14 @@ func TestMetaTraderSessionReadsAllRecover(t *testing.T) {
 		},
 		"cashflows": func(mt *MetaTrader) error {
 			_, err := mt.GetCashflows(context.Background(), time.Now().Add(-24*time.Hour))
+			return err
+		},
+		"funding": func(mt *MetaTrader) error {
+			_, err := mt.GetFundingFees(context.Background(), nil, time.Now().Add(-24*time.Hour))
+			return err
+		},
+		"margin": func(mt *MetaTrader) error {
+			_, err := mt.askFreeMargins(context.Background(), []*mtDayState{{balance: 1, open: []mtOpenPosition{{symbol: "EURUSD", side: 1, units: mtLotUnit}}}})
 			return err
 		},
 	}
@@ -179,6 +189,10 @@ func TestMTSessionDead(t *testing.T) {
 		{errors.New(`mt-bridge status 500: ` + brokerClosedSocket), true},
 		{errors.New(`mt-bridge [INTERNAL_ERROR]: not connected`), true},
 		{errors.New(`mt-bridge status 500: {"error":{"message":"send account info: write: broken pipe"}}`), true},
+		{errors.New(`mt-bridge status 500: {"error":{"message":"recv cmd 4: read tcp 10.0.0.1:4000->10.0.0.2:443: i/o timeout"}}`), true},
+		{errors.New(`mt-bridge status 500: {"error":{"message":"no answer to cmd 5"}}`), true},
+		{errors.New(`mt-bridge status 500: {"error":{"message":"cmd 18 refused: code=1"}}`), false},
+		{errors.New("mt-bridge status 404: 404 page not found"), false},
 		{errors.New(`mt-bridge status 500: {"error":{"message":"symbol not found"}}`), false},
 		{errors.New(`mt-bridge status 502: {"error":{"code":"PROTOCOL_ERROR","message":"login failed: code=3"}}`), false},
 		{errors.New(`mt-bridge status 401: {"error":{"code":"UNAUTHORIZED"}}`), false},

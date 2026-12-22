@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -27,10 +26,14 @@ const metatraderPathSessions = "/api/v1/sessions/"
 // the same rule.
 var mtServerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$`)
 
-// mtDealClockSlack is how far ahead of the clock the bridge can date a deal: it
-// guesses the server's UTC offset from the latest deal or position, and the
-// guess only comes out low for a server east of UTC.
+// mtDealClockSlack is how far ahead of the clock a deal can come dated. A bridge
+// that does not read the server's UTC offset guesses it from the latest deal or
+// position, and the guess only comes out low for a server east of UTC.
 const mtDealClockSlack = 6 * time.Hour
+
+// mtDealsWindow is the span of deals asked per call. The bridge refuses more
+// than 400 days.
+const mtDealsWindow = 365 * 24 * time.Hour
 
 // mtDealsUntil is where a deal read ending at end stops. A read ending now runs
 // past it by mtDealClockSlack, since no deal dated later was made after now.
@@ -80,6 +83,9 @@ type mtAccountInfo struct {
 	UnrealizedPnL float64 `json:"unrealized_pnl"`
 	Currency      string  `json:"currency"`
 	MarginFree    float64 `json:"margin_free"`
+	// MarginKnown says MarginFree is the free margin the terminal shows. False
+	// when the bridge could not compute it, or predates the field.
+	MarginKnown bool `json:"margin_known"`
 	// Server is the server name the broker reports, not the one typed.
 	Server string `json:"server"`
 	// AccountType is "real" | "demo" | "contest" | "preliminary" | "unknown",
@@ -165,21 +171,21 @@ func mtAccountUnit(currency string) (string, float64) {
 	return c, 1
 }
 
-// amountScale is the factor of mtAccountUnit for this account, read from the
-// account-info frame once per connector.
-func (m *MetaTrader) amountScale(ctx context.Context) (float64, error) {
+// accountUnit is mtAccountUnit for this account, read from the account-info
+// frame once per connector.
+func (m *MetaTrader) accountUnit(ctx context.Context) (string, float64, error) {
 	m.mu.Lock()
 	read, currency := m.accountInfoRead, m.currency
 	m.mu.Unlock()
 	if !read {
 		info, err := m.fetchAccountInfo(ctx)
 		if err != nil {
-			return 0, err
+			return "", 0, err
 		}
 		currency = info.Currency
 	}
-	_, scale := mtAccountUnit(currency)
-	return scale, nil
+	unit, scale := mtAccountUnit(currency)
+	return unit, scale, nil
 }
 
 // DetectIsPaper reports a demo account. The name the holder typed is checked
@@ -268,10 +274,13 @@ func (m *MetaTrader) GetBalance(ctx context.Context) (*Balance, error) {
 
 	currency, scale := mtAccountUnit(info.Currency)
 
-	// Use balance (realized cash) as Available, not margin_free.
-	// margin_free = equity - margin_used and can be deeply negative on leveraged CFD accounts.
+	// The balance stands in for a free margin the bridge does not know.
+	available := info.Balance
+	if info.MarginKnown {
+		available = info.MarginFree
+	}
 	return &Balance{
-		Available:     info.Balance * scale,
+		Available:     available * scale,
 		Equity:        equity * scale,
 		UnrealizedPnL: unreal * scale,
 		Currency:      currency,
@@ -292,7 +301,7 @@ func (m *MetaTrader) GetPositions(ctx context.Context) ([]*Position, error) {
 	if err := m.sessionGet(ctx, "/positions", &rows); err != nil {
 		return nil, err
 	}
-	scale, err := m.amountScale(ctx)
+	_, scale, err := m.accountUnit(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -317,40 +326,80 @@ func (m *MetaTrader) GetPositions(ctx context.Context) ([]*Position, error) {
 	return out, nil
 }
 
+// mtHistoryDeal is a deal as the bridge states it to the live sync, dated on
+// UTC. Commission holds the fee too, and every amount is signed: negative when
+// the account paid.
+type mtHistoryDeal struct {
+	Ticket      int64   `json:"ticket"`
+	Symbol      string  `json:"symbol"`
+	Side        string  `json:"side"`
+	Size        float64 `json:"size"`
+	OpenPrice   float64 `json:"open_price"`
+	ClosePrice  float64 `json:"close_price"`
+	RealizedPnL float64 `json:"realized_pnl"`
+	Commission  float64 `json:"commission"`
+	Swap        float64 `json:"swap"`
+	CloseTime   string  `json:"close_time"`
+	Kind        string  `json:"kind"`
+	// ContractSize and RateProfit are zero from a bridge that predates them.
+	ContractSize float64 `json:"contract_size"`
+	RateProfit   float64 `json:"rate_profit"`
+}
+
+func (d *mtHistoryDeal) at() time.Time {
+	ts, _ := time.Parse(time.RFC3339, d.CloseTime)
+	return ts.UTC()
+}
+
+// financing is what the deal moved on the balance beside a trade's result and
+// commission, and beside capital: swap, charges, interest, dividends, tax.
+func (d *mtHistoryDeal) financing() float64 {
+	switch {
+	case mtIsTradeDeal(d.Kind, d.Symbol):
+		return d.Swap
+	case mtIsCapitalDeal(d.Kind, d.Symbol):
+		return 0
+	}
+	return d.RealizedPnL + d.Commission + d.Swap
+}
+
+// mtNotional is the value traded in the account currency, 0 for a deal that
+// does not state its contract or its rate.
+func mtNotional(price, lots, contract, rate float64) float64 {
+	return price * lots * contract * rate
+}
+
+// historyDeals reads the deals made from..until, both bounds included.
+func (m *MetaTrader) historyDeals(ctx context.Context, from, until time.Time) ([]*mtHistoryDeal, error) {
+	window := int64(mtDealsWindow / time.Second)
+	var out []*mtHistoryDeal
+	for lo, end := max(from.Unix(), 0), until.Unix(); lo <= end; lo += window {
+		var part []*mtHistoryDeal
+		if err := m.sessionGet(ctx, fmt.Sprintf("/history-deals?from=%d&to=%d", lo, min(lo+window-1, end)), &part); err != nil {
+			return nil, err
+		}
+		out = append(out, part...)
+	}
+	return out, nil
+}
+
 func (m *MetaTrader) GetTrades(ctx context.Context, start, end time.Time) ([]*Trade, error) {
 	until := mtDealsUntil(end, time.Now())
-	from := strconv.FormatInt(start.Unix(), 10)
-	to := strconv.FormatInt(until.Unix(), 10)
-	path := "/history-deals?from=" + url.QueryEscape(from) + "&to=" + url.QueryEscape(to)
-
-	var rows []struct {
-		Ticket      int64   `json:"ticket"`
-		Symbol      string  `json:"symbol"`
-		Side        string  `json:"side"`
-		Size        float64 `json:"size"`
-		OpenPrice   float64 `json:"open_price"`
-		ClosePrice  float64 `json:"close_price"`
-		RealizedPnL float64 `json:"realized_pnl"`
-		Commission  float64 `json:"commission"`
-		Swap        float64 `json:"swap"`
-		CloseTime   string  `json:"close_time"`
-		Kind        string  `json:"kind"`
-	}
-	if err := m.sessionGet(ctx, path, &rows); err != nil {
+	deals, err := m.historyDeals(ctx, start, until)
+	if err != nil {
 		return nil, err
 	}
-	scale, err := m.amountScale(ctx)
+	unit, scale, err := m.accountUnit(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	out := make([]*Trade, 0, len(rows))
-	for _, d := range rows {
-		ts, _ := time.Parse(time.RFC3339, d.CloseTime)
+	out := make([]*Trade, 0, len(deals))
+	for _, d := range deals {
+		ts := d.at()
 		if ts.IsZero() {
-			ts = start
+			ts = start.UTC()
 		}
-		// Bridge ignores from/to params — filter client-side
 		if ts.Before(start) || ts.After(until) || !mtIsTradeDeal(d.Kind, d.Symbol) {
 			continue
 		}
@@ -358,22 +407,49 @@ func (m *MetaTrader) GetTrades(ctx context.Context, start, end time.Time) ([]*Tr
 		if side != "sell" {
 			side = "buy"
 		}
+		price := priceWithFallback(d.ClosePrice, d.OpenPrice)
 
 		out = append(out, &Trade{
 			ID:          strconv.FormatInt(d.Ticket, 10),
 			Symbol:      d.Symbol,
 			Side:        side,
-			Price:       priceWithFallback(d.ClosePrice, d.OpenPrice),
+			Price:       price,
 			Quantity:    d.Size,
-			Fee:         (mathAbs(d.Commission) + mathAbs(d.Swap)) * scale,
-			FeeCurrency: "USD",
+			USDNotional: mtNotional(price, d.Size, d.ContractSize, d.RateProfit) * scale,
+			Fee:         -d.Commission * scale,
+			FeeCurrency: unit,
 			RealizedPnL: d.RealizedPnL * scale,
-			Timestamp:   ts.UTC(),
+			Timestamp:   ts,
 			MarketType:  MarketCFD,
 		})
 	}
 
 	return out, nil
+}
+
+// GetFundingFees returns what holding the positions cost or paid, and what the
+// broker charged or paid beside the trades: the swap each deal closes with, and
+// the deals that are neither a trade nor capital. Signed as MT5 books them,
+// negative when charged.
+func (m *MetaTrader) GetFundingFees(ctx context.Context, _ []string, since time.Time) ([]*FundingFee, error) {
+	deals, err := m.historyDeals(ctx, since, time.Now().Add(mtDealClockSlack))
+	if err != nil {
+		return nil, err
+	}
+	_, scale, err := m.accountUnit(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	fees := make([]*FundingFee, 0)
+	for _, d := range deals {
+		amount, ts := d.financing(), d.at()
+		if amount == 0 || ts.Before(since) {
+			continue
+		}
+		fees = append(fees, &FundingFee{Amount: amount * scale, Symbol: d.Symbol, Timestamp: ts})
+	}
+	return fees, nil
 }
 
 func (m *MetaTrader) ensureSession(ctx context.Context) (string, error) {
@@ -419,7 +495,8 @@ func (m *MetaTrader) ensureSession(ctx context.Context) (string, error) {
 // a new session is the whole remedy. The SANITY-001 re-read waits two minutes
 // on the session it already holds; a broker can close it by then, the bridge
 // answers "recv account info: response too short: 0", and a real collapse of
-// the account could never be recorded.
+// the account could never be recorded. The bridge drops the socket itself after
+// an answer that never came.
 var mtSessionDeadMarkers = []string{
 	"SESSION_NOT_FOUND",
 	"not connected",
@@ -428,6 +505,8 @@ var mtSessionDeadMarkers = []string{
 	"broken pipe",
 	"connection reset",
 	"EOF",
+	"i/o timeout",
+	"no answer to cmd",
 }
 
 // mtSessionDead reports a bridge error that a new session cures. Anything
@@ -553,24 +632,13 @@ func mathAbs(v float64) float64 {
 	return v
 }
 
-// GetCashflows returns deposits/withdrawals from MT history-deals with symbol=BALANCE.
+// GetCashflows returns the deposits, the withdrawals and the credit movements.
 func (m *MetaTrader) GetCashflows(ctx context.Context, since time.Time) ([]*Cashflow, error) {
-	until := time.Now().UTC().Add(mtDealClockSlack)
-	path := fmt.Sprintf("/history-deals?from=%d&to=%d", since.Unix(), until.Unix())
-
-	// Bridge returns a direct array of deals (same format as GetTrades)
-	var deals []struct {
-		Symbol      string  `json:"symbol"`
-		Side        string  `json:"side"`
-		RealizedPnl float64 `json:"realized_pnl"`
-		CloseTime   string  `json:"close_time"`
-		Kind        string  `json:"kind"`
-	}
-
-	if err := m.sessionGet(ctx, path, &deals); err != nil {
+	deals, err := m.historyDeals(ctx, since, time.Now().Add(mtDealClockSlack))
+	if err != nil {
 		return nil, err
 	}
-	scale, err := m.amountScale(ctx)
+	unit, scale, err := m.accountUnit(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -580,7 +648,7 @@ func (m *MetaTrader) GetCashflows(ctx context.Context, since time.Time) ([]*Cash
 		if !mtIsCapitalDeal(deal.Kind, deal.Symbol) {
 			continue
 		}
-		ts, _ := time.Parse(time.RFC3339, deal.CloseTime)
+		ts := deal.at()
 		if ts.IsZero() || ts.Before(since) {
 			continue
 		}
@@ -588,9 +656,9 @@ func (m *MetaTrader) GetCashflows(ctx context.Context, since time.Time) ([]*Cash
 		var amount float64
 		switch deal.Side {
 		case "deposit":
-			amount = mathAbs(deal.RealizedPnl)
+			amount = mathAbs(deal.RealizedPnL)
 		case "withdrawal":
-			amount = -mathAbs(deal.RealizedPnl)
+			amount = -mathAbs(deal.RealizedPnL)
 		default:
 			continue
 		}
@@ -599,7 +667,7 @@ func (m *MetaTrader) GetCashflows(ctx context.Context, since time.Time) ([]*Cash
 		}
 		cashflows = append(cashflows, &Cashflow{
 			Amount:    amount * scale,
-			Currency:  "USD",
+			Currency:  unit,
 			Timestamp: ts,
 		})
 	}

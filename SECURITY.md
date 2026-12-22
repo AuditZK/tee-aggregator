@@ -123,7 +123,10 @@ other code path may send them anywhere.
    short, the enclave refuses to start). The consequence is stated plainly: an
    MT account's balances and deals reach the enclave through the bridge, so
    those figures are as trustworthy as the bridge's operator, not as the
-   hardware.
+   hardware. A history rebuild also hands the bridge back the balances and the
+   positions it worked out from those deals, to have the margin of each past
+   day computed by the broker's rules. It tells the bridge nothing the bridge
+   did not serve.
 
 ### Wallet ownership proof
 
