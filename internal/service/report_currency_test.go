@@ -145,3 +145,75 @@ func TestReportRateWindowStartsAtTheEarliestMeasuredDay(t *testing.T) {
 		t.Fatalf("window = %s..%s, want the requested 2026-08-20..2026-09-10", dayKey(from), dayKey(to))
 	}
 }
+
+// What a day signs beside its return is in the report's currency as well, and
+// the committed share is the one the account has in USD.
+func TestActivityInCurrencyFollowsTheRate(t *testing.T) {
+	rates := eurOnly(map[string]float64{"2026-09-01": 1.25, "2026-09-02": 1.25})
+	metrics := func() *repository.MarketMetrics {
+		return &repository.MarketMetrics{Equity: 1000, AvailableMargin: 400, TradingFees: 2.5, FundingFees: 5}
+	}
+	for name, breakdown := range map[string]*repository.MarketBreakdown{
+		"live day":    {Swap: metrics(), Global: metrics()},
+		"rebuilt day": {Global: metrics()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rows := []*repository.Snapshot{usdRow("bybit", "2026-09-02", 1000, 0), usdRow("bybit", "2026-09-03", 1000, 0)}
+			rows[1].Breakdown, rows[1].TotalVolume, rows[1].TotalFees = breakdown, 2000, 7.5
+
+			out, err := snapshotsInCurrency(onMeasuredDays(rows), rates, "EUR", ymd("2026-09-04"))
+			if err != nil {
+				t.Fatalf("convert: %v", err)
+			}
+			a := convertSnapshotsToDailyReturns(out)[0].activity
+			if a.committed == nil || math.Abs(*a.committed-0.6) > 1e-12 {
+				t.Errorf("committed = %v, want 0.6 as in USD", a.committed)
+			}
+			if math.Abs(*a.fundingFees-4) > 1e-12 || math.Abs(*a.tradingFees-2) > 1e-12 || math.Abs(*a.volume-1600) > 1e-9 {
+				t.Errorf("funding %v, fees %v, volume %v, want 4, 2 and 1600 EUR", *a.fundingFees, *a.tradingFees, *a.volume)
+			}
+			if g := breakdown.Global; g.FundingFees != 5 || g.AvailableMargin != 400 {
+				t.Error("conversion mutated the stored breakdown")
+			}
+		})
+	}
+}
+
+// Funding is stored in the currency the account is held in: only its balances
+// and its flows are converted when a row is written.
+func TestFundingOfAConvertedAccountFollowsItsOwnCurrency(t *testing.T) {
+	rates := fxRates{
+		"EUR": {"2026-09-01": 1.25, "2026-09-02": 1.25},
+		"GBP": {"2026-09-01": 1.5, "2026-09-02": 1.5},
+	}
+	for _, tc := range []struct {
+		name, held string
+		stamped    float64
+		report     string
+		want       float64
+	}{
+		{"held in the report's currency", "EUR", 1.25, "EUR", 10},
+		{"held in a third currency", "GBP", 1.5, "EUR", 12},
+		{"held in dollars", "USD", 1, "EUR", 8},
+	} {
+		for _, live := range []bool{true, false} {
+			m := repository.MarketMetrics{Equity: 1000, AvailableMargin: 400, FundingFees: 10}
+			global := m
+			global.NativeCurrency, global.FXRateToUSD = tc.held, tc.stamped
+			b := &repository.MarketBreakdown{Global: &global}
+			if live {
+				b.CFD = &m
+			}
+			rows := []*repository.Snapshot{usdRow("ig", "2026-09-02", 1000, 0), usdRow("ig", "2026-09-03", 1000, 0)}
+			rows[1].Breakdown = b
+
+			out, err := snapshotsInCurrency(onMeasuredDays(rows), rates, tc.report, ymd("2026-09-04"))
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if got := *convertSnapshotsToDailyReturns(out)[0].activity.fundingFees; math.Abs(got-tc.want) > 1e-9 {
+				t.Errorf("%s, live %v: funding %v %s, want %v", tc.name, live, got, tc.report, tc.want)
+			}
+		}
+	}
+}

@@ -133,18 +133,26 @@ func dropFlows(sn *repository.Snapshot) { sn.Deposits, sn.Withdrawals = 0, 0 }
 
 func dropActivity(sn *repository.Snapshot) {
 	sn.TotalTrades, sn.TotalVolume, sn.TotalFees = 0, 0, 0
-	if sn.Breakdown == nil {
-		return
+	sn.Breakdown = withEntries(sn.Breakdown, func(m repository.MarketMetrics) repository.MarketMetrics {
+		return repository.MarketMetrics{Equity: m.Equity, AvailableMargin: m.AvailableMargin,
+			NativeCurrency: m.NativeCurrency, FXRateToUSD: m.FXRateToUSD}
+	})
+}
+
+// withEntries returns a copy of b whose entries, global included, went through f.
+func withEntries(b *repository.MarketBreakdown, f func(repository.MarketMetrics) repository.MarketMetrics) *repository.MarketBreakdown {
+	if b == nil {
+		return nil
 	}
-	b := *sn.Breakdown
-	for _, market := range []**repository.MarketMetrics{&b.Stocks, &b.Spot, &b.Swap, &b.Futures, &b.Options,
-		&b.Margin, &b.Earn, &b.CFD, &b.Forex, &b.Commodities, &b.Global} {
-		if m := *market; m != nil {
-			*market = &repository.MarketMetrics{Equity: m.Equity, AvailableMargin: m.AvailableMargin,
-				NativeCurrency: m.NativeCurrency, FXRateToUSD: m.FXRateToUSD}
+	out := *b
+	for _, entry := range []**repository.MarketMetrics{&out.Stocks, &out.Spot, &out.Swap, &out.Futures, &out.Options,
+		&out.Margin, &out.Earn, &out.CFD, &out.Forex, &out.Commodities, &out.Global} {
+		if *entry != nil {
+			m := f(**entry)
+			*entry = &m
 		}
 	}
-	sn.Breakdown = &b
+	return &out
 }
 
 // isLiveStatementRow tells the row the live sync writes for IBKR at 00:00 from
