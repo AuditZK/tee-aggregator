@@ -53,6 +53,9 @@ const (
 	// MsgAccountUnread is a connection not stored because the broker did not
 	// say which account it opens: nothing to change, only to try again.
 	MsgAccountUnread = "the broker could not be reached to check the account, please try again in a few minutes"
+	// MsgAccountsUnverified is new credentials whose account the broker has
+	// not named yet: they cannot replace the stored ones until it does.
+	MsgAccountsUnverified = "the broker has not confirmed which account these credentials open, try again in a few hours"
 )
 
 // Refusals of a new connection, sent to clients as they are.
@@ -88,6 +91,7 @@ var categories = []category{
 	{CodePlanPlacesExceeded, CodePlanPlacesExceeded},
 	{CodeLabelCaseVariant, CodeLabelCaseVariant},
 	{CodeConnectionPaused, CodeConnectionPaused},
+	{"accounts_unverified", MsgAccountsUnverified},
 	// Rate limiting first: "cTrader token refresh rate-limited (429)" is a
 	// throttle, not a dead authorization, and the reauth patterns below would
 	// otherwise claim it.

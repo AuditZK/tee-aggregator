@@ -758,6 +758,10 @@ Daily snapshots are otherwise produced systematically by the in-enclave
 scheduler, not on demand — so the series cannot be cherry-picked by choosing
 when to sync.
 
+New credentials on an existing connection follow the same rule: they measure
+the current day only if it has no snapshot yet
+(`SyncService.SyncConnectionOnReconnect`).
+
 ### Audit Trail
 
 **Every sync is recorded:**
