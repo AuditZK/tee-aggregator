@@ -255,8 +255,8 @@ func (b *Binance) GetBalance(ctx context.Context) (*Balance, error) {
 		// above succeeded with the same key: the UM wallet may hold value
 		// (or debt) we cannot see. Not fatal — the sync proceeds on what the
 		// key does cover — but surfaced so the frontend can ask the user to
-		// tick "Enable Futures" on the key (2026-08-05: an invisible UM
-		// wallet moved ±15k and overstated the live equity by its debt).
+		// tick "Enable Futures" on the key: an invisible UM wallet in debt
+		// overstates the live equity by that debt.
 		b.capabilityWarnings = append(b.capabilityWarnings, "futures_permission_missing")
 		b.noteWallet(binanceWalletUM, ferr)
 	} else {

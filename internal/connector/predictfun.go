@@ -516,10 +516,11 @@ func (p *PredictFun) get(ctx context.Context, path string, q url.Values, out any
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return "", fmt.Errorf("decode predict.fun response: %w", err)
 	}
-	if len(envelope.Data) > 0 && string(envelope.Data) != "null" {
-		if err := json.Unmarshal(envelope.Data, out); err != nil {
-			return "", fmt.Errorf("decode predict.fun data: %w", err)
-		}
+	if len(envelope.Data) == 0 || string(envelope.Data) == "null" {
+		return "", fmt.Errorf("%w: predict.fun response carries no data", ErrTransient)
+	}
+	if err := json.Unmarshal(envelope.Data, out); err != nil {
+		return "", fmt.Errorf("decode predict.fun data: %w", err)
 	}
 	if envelope.Cursor != nil {
 		return *envelope.Cursor, nil

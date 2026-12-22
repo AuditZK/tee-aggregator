@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -21,6 +22,7 @@ const mexcFuturesAPI = "https://contract.mexc.com"
 // rate"). The connector used to call /api/v1/private/account/funding_records,
 // which the API does not have, and read the failure as "no futures".
 const mexcPathFundingRecords = "/api/v1/private/position/funding_records"
+const mexcPathFuturesAssets = "/api/v1/private/account/assets"
 
 // mexcFundingPageSize is the API's maximum page size for funding records.
 const mexcFundingPageSize = 100
@@ -44,16 +46,21 @@ type MEXC struct {
 	cachedFuturesEquity float64
 	cachedFuturesAvail  float64
 
-	// cashflowNotes carries the markers the last GetCashflows raised.
+	// balanceNotes carries the wallets the last GetBalance could not read,
+	// cashflowNotes the markers the last GetCashflows raised.
+	balanceNotes  noteList
 	cashflowNotes noteList
 
 	// futuresURL is mexcFuturesAPI, swapped by tests.
 	futuresURL string
 }
 
-// CapabilityWarnings implements CapabilityWarner with the flows the last
-// GetCashflows could not value.
-func (m *MEXC) CapabilityWarnings() []string { return m.cashflowNotes.get() }
+// CapabilityWarnings implements CapabilityWarner with the wallets the last
+// GetBalance could not read and the flows the last GetCashflows could not
+// value.
+func (m *MEXC) CapabilityWarnings() []string {
+	return append(m.balanceNotes.get(), m.cashflowNotes.get()...)
+}
 
 // NewMEXC creates a new MEXC connector.
 func NewMEXC(creds *Credentials) *MEXC {
@@ -75,6 +82,7 @@ func (m *MEXC) TestConnection(ctx context.Context) error {
 }
 
 func (m *MEXC) GetBalance(ctx context.Context) (*Balance, error) {
+	m.balanceNotes.set(nil)
 	// Spot balance
 	spotBody, err := m.signedGET(ctx, mexcPathAccount, "")
 	if err != nil {
@@ -130,34 +138,51 @@ func (m *MEXC) GetBalance(ctx context.Context) (*Balance, error) {
 	futuresEquity := 0.0
 	futuresAvailable := 0.0
 	futuresCash := 0.0
-	futBody, err2 := m.futuresSignedGET(ctx, "/api/v1/private/account/assets", "")
-	if err2 == nil {
-		var futResp struct {
-			Success bool `json:"success"`
-			Data    []struct {
-				Currency         string  `json:"currency"`
-				Equity           float64 `json:"equity"`
-				AvailableBalance float64 `json:"availableBalance"`
-				CashBalance      float64 `json:"cashBalance"`
-				Unrealized       float64 `json:"unrealized"`
-				PositionMargin   float64 `json:"positionMargin"`
-			} `json:"data"`
-		}
-		if json.Unmarshal(futBody, &futResp) == nil && futResp.Success {
-			for _, a := range futResp.Data {
-				if a.Equity > 0 && IsStablecoinUSD(a.Currency) {
-					futuresEquity += a.Equity
-					futuresAvailable += a.AvailableBalance
-					// TS parity: realizedBalance = cashBalance (deposited cash +
-					// realised P&L). unrealizedPnL = equity - cashBalance.
-					// Using availableBalance instead overstates unrealized by
-					// positionMargin. See CcxtExchangeConnector.ts extractSwapEquity.
-					futuresCash += a.CashBalance
-				}
+	futBody, ferr := m.futuresSignedGET(ctx, mexcPathFuturesAssets, "")
+	var futResp struct {
+		Success bool `json:"success"`
+		Code    int  `json:"code"`
+		Data    []struct {
+			Currency         string  `json:"currency"`
+			Equity           float64 `json:"equity"`
+			AvailableBalance float64 `json:"availableBalance"`
+			CashBalance      float64 `json:"cashBalance"`
+			Unrealized       float64 `json:"unrealized"`
+			PositionMargin   float64 `json:"positionMargin"`
+		} `json:"data"`
+	}
+	perr := json.Unmarshal(futBody, &futResp)
+	var notes []string
+	switch {
+	case perr == nil && !errors.Is(ferr, ErrTransient) && futResp.Code == mexcCodeNoFuturesAccount:
+		// Spot is the whole account: nothing is missing, so no warning.
+	case perr == nil && !errors.Is(ferr, ErrTransient) && mexcFuturesRefused(futResp.Code):
+		notes = append(notes, mexcMarkerFuturesPermission)
+	case ferr != nil:
+		return nil, fmt.Errorf("read mexc futures assets: %w", ferr)
+	case perr != nil:
+		return nil, fmt.Errorf("%w: parse mexc futures assets: %w", ErrTransient, perr)
+	case !futResp.Success && mexcFuturesBusy(futResp.Code):
+		return nil, fmt.Errorf("%w: mexc futures assets code %d", ErrTransient, futResp.Code)
+	case !futResp.Success:
+		// The contract API answers a key it does not serve with code 500, the
+		// same code as an internal error: keep spot and surface the gap.
+		notes = append(notes, mexcMarkerFuturesUnreadable)
+	default:
+		for _, a := range futResp.Data {
+			if a.Equity > 0 && IsStablecoinUSD(a.Currency) {
+				futuresEquity += a.Equity
+				futuresAvailable += a.AvailableBalance
+				// TS parity: realizedBalance = cashBalance (deposited cash +
+				// realised P&L). unrealizedPnL = equity - cashBalance.
+				// Using availableBalance instead overstates unrealized by
+				// positionMargin. See CcxtExchangeConnector.ts extractSwapEquity.
+				futuresCash += a.CashBalance
 			}
 		}
 	}
 
+	m.balanceNotes.set(notes)
 	m.mu.Lock()
 	m.cachedSpotEquity = spotEquity
 	m.cachedFuturesEquity = futuresEquity
@@ -288,6 +313,26 @@ func mexcFundingAmount(positionType int, rate, funding float64) float64 {
 	}
 	return size
 }
+
+// mexcCodeNoFuturesAccount is the contract API's "account does not exist".
+const mexcCodeNoFuturesAccount = 1000
+
+// mexcFuturesRefused is a contract API refusal that means the key cannot see
+// futures: 401 unauthorized, 701 account read permission missing.
+func mexcFuturesRefused(code int) bool {
+	return code == 401 || code == 701
+}
+
+// mexcFuturesBusy is a contract API answer worth retrying: system busy, rate
+// limit, or the generic 9999.
+func mexcFuturesBusy(code int) bool {
+	return code == 501 || code == 510 || code == 9999
+}
+
+const (
+	mexcMarkerFuturesPermission = "futures_permission_missing"
+	mexcMarkerFuturesUnreadable = "futures_unreadable"
+)
 
 func (m *MEXC) futuresSignedGET(ctx context.Context, path, params string) ([]byte, error) {
 	return retryHTTP(m.base.Client, func() (*http.Request, error) {

@@ -115,9 +115,8 @@ type AccountScoped interface {
 // endpoint while spot/margin read fine. The sync layer forwards the warnings
 // into sync_statuses (errorMessage, "warning:" prefix, status stays
 // completed) so the frontend can ask the user to widen the key instead of
-// silently publishing a partial equity (2026-08-05: a UM wallet moving ±15k
-// stayed invisible for a month; the live equity overstated the account by
-// the wallet's debt).
+// silently publishing a partial equity (an unread futures wallet in debt
+// overstates the live equity by that debt).
 type CapabilityWarner interface {
 	// CapabilityWarnings returns machine-readable markers (e.g.
 	// "futures_permission_missing") discovered by the LAST GetBalance call;
