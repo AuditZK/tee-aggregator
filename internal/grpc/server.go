@@ -292,7 +292,7 @@ func (s *Server) authInterceptor(
 	}
 
 	// Inject verified user UID into context — handlers must use this, not req.UserUid
-	ctx = auth.WithUserUID(ctx, claims.Sub)
+	ctx = auth.WithPlaces(auth.WithUserUID(ctx, claims.Sub), claims.Places)
 	return handler(ctx, req)
 }
 
@@ -359,11 +359,12 @@ func (s *Server) HealthCheck(ctx context.Context, req *pb.HealthCheckRequest) (*
 func (s *Server) CreateUserConnection(ctx context.Context, req *pb.CreateUserConnectionRequest) (*pb.CreateUserConnectionResponse, error) {
 	// AUTH-002: prefer the JWT-verified uid over the body-supplied one.
 	userUID := resolveUserUID(ctx, req.UserUid)
+	label := service.ConnectionLabel(req.Exchange, req.Label)
 
 	if err := validation.ValidateCreateConnection(&validation.CreateConnectionRequest{
 		UserUID:    userUID,
 		Exchange:   req.Exchange,
-		Label:      req.Label,
+		Label:      label,
 		APIKey:     req.ApiKey,
 		APISecret:  req.ApiSecret,
 		Passphrase: req.Passphrase,
@@ -397,24 +398,29 @@ func (s *Server) CreateUserConnection(ctx context.Context, req *pb.CreateUserCon
 		}
 	}
 
-	err := s.connSvc.Create(ctx, &service.CreateConnectionRequest{
+	createReq := &service.CreateConnectionRequest{
 		UserUID:           userUID,
 		Exchange:          req.Exchange,
-		Label:             req.Label,
+		Label:             label,
 		APIKey:            req.ApiKey,
 		APISecret:         req.ApiSecret,
 		Passphrase:        req.Passphrase,
 		ExcludeFromReport: req.ExcludeFromReport,
 		RebuildHistory:    req.RebuildHistory,
 		RebuildFrom:       rebuildFrom,
-	})
-	if err != nil {
+		Places:            auth.PlacesFromContext(ctx),
+	}
+	if err := s.connSvc.Create(ctx, createReq); err != nil {
 		if errors.Is(err, service.ErrConnectionAlreadyExists) {
 			return &pb.CreateUserConnectionResponse{
 				Success: true,
 				UserUid: userUID,
 				Error:   service.ExistingConnectionNoopMessage,
 			}, nil
+		}
+		if code := service.PlaceRefusalCode(err); code != "" {
+			s.logger.Warn("create connection refused", zap.String("user_uid", userUID), zap.String("reason", code))
+			return &pb.CreateUserConnectionResponse{Success: false, UserUid: userUID, Error: code}, nil
 		}
 		s.logger.Error("create connection failed", zap.Error(err))
 		return &pb.CreateUserConnectionResponse{
@@ -428,7 +434,11 @@ func (s *Server) CreateUserConnection(ctx context.Context, req *pb.CreateUserCon
 		}, nil
 	}
 
-	return &pb.CreateUserConnectionResponse{Success: true, UserUid: userUID}, nil
+	return &pb.CreateUserConnectionResponse{
+		Success:                 true,
+		UserUid:                 userUID,
+		RebuildHistoryRequested: &createReq.RebuildHistory,
+	}, nil
 }
 
 // ProcessSyncJob implements EnclaveService.

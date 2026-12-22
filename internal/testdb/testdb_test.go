@@ -17,8 +17,8 @@ func TestNewCarriesProductionSchema(t *testing.T) {
 		WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`).Scan(&tables); err != nil {
 		t.Fatalf("count tables: %v", err)
 	}
-	if tables != 12 {
-		t.Fatalf("tables = %d, want the 9 of production, the 2 of portfolios and label_broker_accounts", tables)
+	if tables != 13 {
+		t.Fatalf("tables = %d, want the 9 of production, the 2 of portfolios, label_broker_accounts and label_history_floors", tables)
 	}
 
 	if !repository.NewConnectionRepo(pool).IsTSSchema(ctx) {

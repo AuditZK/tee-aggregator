@@ -333,6 +333,12 @@ type CTrader struct {
 	// pinnedAccountID is the ctidTraderAccountId the connection was created
 	// for. Zero leaves the choice to selectCTraderAccount's fallback.
 	pinnedAccountID int64
+	// accountGuard vets the selected account before it is read (AccountScoped).
+	accountGuard func(accounts []string, past bool) error
+	// accountChooser names the granted account the connection is held to.
+	accountChooser func(granted []string) (string, error)
+	// measuredAccount is the last account the selection settled on.
+	measuredAccount atomic.Int64
 	// accountUnpinned is set when the token grants several live accounts and
 	// nothing names the one this connection syncs.
 	accountUnpinned atomic.Bool
@@ -460,7 +466,7 @@ func (c *CTrader) DetectIsPaper(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	selected, _, err := selectCTraderAccount(accounts, c.pinnedAccountID)
+	selected, _, err := c.selectAccount(accounts)
 	if err != nil {
 		return false, err
 	}
@@ -516,6 +522,11 @@ func (c *CTrader) TestConnection(ctx context.Context) error {
 	if len(accounts) == 0 {
 		return fmt.Errorf("no cTrader accounts found")
 	}
+	selected, _, err := c.selectAccount(accounts)
+	if err != nil {
+		return err
+	}
+	c.measuredAccount.Store(selected.CtidTraderAccountID)
 	return nil
 }
 
@@ -735,10 +746,16 @@ func (c *CTrader) ensureAccountID(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	selected, unpinned, err := selectCTraderAccount(accounts, c.pinnedAccountID)
+	selected, unpinned, err := c.selectAccount(accounts)
 	if err != nil {
 		return 0, err
 	}
+	if c.accountGuard != nil {
+		if err := c.accountGuard([]string{ctraderAccountRef(selected)}, false); err != nil {
+			return 0, err
+		}
+	}
+	c.measuredAccount.Store(selected.CtidTraderAccountID)
 	c.accountUnpinned.Store(unpinned)
 
 	// Route the WS endpoint by the selected account's live/demo flag. c.isLive is

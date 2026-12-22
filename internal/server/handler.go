@@ -16,12 +16,21 @@ import (
 	"github.com/trackrecord/enclave/internal/config"
 	"github.com/trackrecord/enclave/internal/connector"
 	"github.com/trackrecord/enclave/internal/encryption"
+	"github.com/trackrecord/enclave/internal/errsanitize"
 	"github.com/trackrecord/enclave/internal/repository"
 	"github.com/trackrecord/enclave/internal/service"
 	tlspkg "github.com/trackrecord/enclave/internal/tls"
 	"github.com/trackrecord/enclave/internal/validation"
 	"go.uber.org/zap"
 )
+
+// placeRefusalStatus is the status of a refusal PlaceRefusalCode names.
+func placeRefusalStatus(err error) int {
+	if errors.Is(err, service.ErrPlanPlacesExceeded) {
+		return http.StatusForbidden
+	}
+	return http.StatusConflict
+}
 
 // resolveUserUID returns the authenticated caller UID (AUTH-001). When
 // jwtRequired has verified a bearer token it injects claims.Sub into ctx via
@@ -49,6 +58,15 @@ func resolveUserUID(ctx context.Context, bodyUID string) string {
 // message is the sentinel's own wording, which is what the frontend's IP rule
 // (broker-error-messages.ts) matches on.
 func connectCreateFailure(err error) (int, string) {
+	if code := service.PlaceRefusalCode(err); code != "" {
+		return placeRefusalStatus(err), code
+	}
+	if message := brokerAccountRefusal(err); message != "" {
+		return http.StatusConflict, message
+	}
+	if errors.Is(err, service.ErrAccountUnread) {
+		return http.StatusServiceUnavailable, errsanitize.MsgAccountUnread
+	}
 	switch {
 	case errors.Is(err, connector.ErrUnknownServer):
 		return http.StatusBadRequest, connector.ErrUnknownServer.Error()
@@ -459,10 +477,7 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		passphrase = *creds.Passphrase
 	}
 
-	label := strings.TrimSpace(req.Label)
-	if label == "" {
-		label = strings.TrimSpace(req.Exchange) + " account"
-	}
+	label := service.ConnectionLabel(req.Exchange, req.Label)
 
 	// Upsert user
 	if h.userRepo != nil {
@@ -495,7 +510,7 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = h.connSvc.Create(r.Context(), &service.CreateConnectionRequest{
+	createReq := &service.CreateConnectionRequest{
 		UserUID:           userUID,
 		Exchange:          req.Exchange,
 		Label:             label,
@@ -505,7 +520,9 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		ExcludeFromReport: req.ExcludeFromReport,
 		RebuildHistory:    req.RebuildHistory,
 		RebuildFrom:       rebuildFrom,
-	})
+		Places:            auth.PlacesFromContext(r.Context()),
+	}
+	err = h.connSvc.Create(r.Context(), createReq)
 	if err != nil {
 		if errors.Is(err, service.ErrConnectionAlreadyExists) {
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -546,6 +563,8 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		"user_uid": userUID,
 		"exchange": req.Exchange,
 		"message":  "Credentials encrypted and stored in enclave",
+
+		"rebuildHistoryRequested": createReq.RebuildHistory,
 	})
 }
 
@@ -641,10 +660,11 @@ func (h *Handler) CreateUserConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	label := service.ConnectionLabel(req.Exchange, req.Label)
 	if err := validation.ValidateCreateConnection(&validation.CreateConnectionRequest{
 		UserUID:             userUID,
 		Exchange:            req.Exchange,
-		Label:               req.Label,
+		Label:               label,
 		APIKey:              req.APIKey,
 		APISecret:           req.APISecret,
 		Passphrase:          req.Passphrase,
@@ -685,10 +705,10 @@ func (h *Handler) CreateUserConnection(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	err = h.connSvc.Create(r.Context(), &service.CreateConnectionRequest{
+	createReq := &service.CreateConnectionRequest{
 		UserUID:             userUID,
 		Exchange:            req.Exchange,
-		Label:               req.Label,
+		Label:               label,
 		APIKey:              req.APIKey,
 		APISecret:           req.APISecret,
 		Passphrase:          req.Passphrase,
@@ -696,7 +716,9 @@ func (h *Handler) CreateUserConnection(w http.ResponseWriter, r *http.Request) {
 		ExcludeFromReport:   req.ExcludeFromReport,
 		RebuildHistory:      req.RebuildHistory,
 		RebuildFrom:         rebuildFrom,
-	})
+		Places:              auth.PlacesFromContext(r.Context()),
+	}
+	err = h.connSvc.Create(r.Context(), createReq)
 
 	if err != nil {
 		if errors.Is(err, service.ErrConnectionAlreadyExists) {
@@ -739,6 +761,8 @@ func (h *Handler) CreateUserConnection(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success":  true,
 		"user_uid": userUID,
+
+		"rebuildHistoryRequested": createReq.RebuildHistory,
 	})
 }
 

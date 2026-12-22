@@ -912,6 +912,8 @@ component sitting between the user-facing frontend and the enclave.
    - REST: same enforcement on `/api/v1/credentials/connect` and the
      legacy `/api/v1/{connection,sync,metrics,snapshots,report}` set.
      See `internal/server/handler.go`.
+   - Audience `go-enclave-connect` opens `/api/v1/credentials/connect`
+     only; every other REST route and gRPC method refuses it.
 
 4. **Authentication boundary hardening** —
    - mTLS is mandatory in production (`buildGRPCTLSConfig` in

@@ -45,6 +45,9 @@ type Claims struct {
 	Exp int64  `json:"exp"`
 	Nbf int64  `json:"nbf"`
 	Iat int64  `json:"iat"`
+	// Places is how many connection places the user's plan allows, nil when the
+	// token does not state it.
+	Places *int `json:"places"`
 }
 
 // header is the minimal JWS header we inspect.
@@ -61,6 +64,8 @@ type VerifyOptions struct {
 	// ClockSkew is the tolerance window applied to both exp and nbf.
 	// Zero uses defaultClockSkew (30 s). Pass a negative value to disable.
 	ClockSkew time.Duration
+	// AlsoAudience is an audience accepted besides RequiredAudience.
+	AlsoAudience string
 }
 
 type contextKey string
@@ -139,7 +144,7 @@ func VerifyHS256WithOptions(tokenStr string, secret []byte, opts VerifyOptions) 
 	if claims.Nbf > 0 && now.Add(skew).Unix() < claims.Nbf {
 		return nil, ErrTokenNotYetValid
 	}
-	if claims.Aud != RequiredAudience {
+	if claims.Aud != RequiredAudience && (opts.AlsoAudience == "" || claims.Aud != opts.AlsoAudience) {
 		return nil, ErrInvalidAudience
 	}
 	if opts.ExpectedIssuer != "" && claims.Iss != opts.ExpectedIssuer {

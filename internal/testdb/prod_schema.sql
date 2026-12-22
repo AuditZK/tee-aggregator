@@ -244,3 +244,13 @@ CREATE TABLE IF NOT EXISTS label_broker_accounts (
     last_read_at  TIMESTAMPTZ,
     PRIMARY KEY (user_uid, exchange, label)
 );
+
+CREATE TABLE IF NOT EXISTS label_history_floors (
+    user_uid         TEXT NOT NULL REFERENCES users (uid) ON UPDATE CASCADE ON DELETE CASCADE,
+    exchange         TEXT NOT NULL,
+    label            TEXT NOT NULL,
+    floor            DATE,
+    credentials_hash TEXT,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_uid, exchange, label)
+);
