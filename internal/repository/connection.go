@@ -1550,14 +1550,33 @@ func (r *ConnectionRepo) ConnectionStartsByUser(ctx context.Context, userUID str
 	return out, rows.Err()
 }
 
-// CountByUser counts the user's connections, paused ones included: the figure a
-// report scoped to a portfolio sets its own count against.
+// CountByUser counts every account the user has connected, paused and deleted
+// ones included: a deleted connection loses its row but keeps its snapshots and
+// stays, and without them deleting an account would shrink a report's total.
 func (r *ConnectionRepo) CountByUser(ctx context.Context, userUID string) (int, error) {
 	r.getCapabilityFlags(ctx) // primes isTSSchema
-	query := `SELECT count(*) FROM exchange_connections WHERE user_uid = $1`
+	userCol := "user_uid"
 	if r.isTSSchema {
-		query = `SELECT count(*) FROM exchange_connections WHERE "userUid" = $1`
+		userCol = `"userUid"`
 	}
+	snapshotLabel, err := r.columnExists(ctx, "snapshot_data", "label")
+	if err != nil {
+		return 0, err
+	}
+	snapshotLabelExpr := "''"
+	if snapshotLabel {
+		snapshotLabelExpr = "coalesce(label, '')"
+	}
+	query := fmt.Sprintf(`
+		SELECT count(*) FROM (
+			SELECT lower(exchange), lower(btrim(coalesce(label, ''))) FROM exchange_connections WHERE %[1]s = $1
+			UNION
+			SELECT lower(exchange), lower(btrim(%[2]s)) FROM snapshot_data WHERE %[1]s = $1
+			UNION
+			SELECT lower(m.exchange), lower(btrim(m.label))
+			FROM portfolio_members m JOIN portfolios p ON p.id = m.portfolio_id
+			WHERE p.user_uid = $1
+		) known`, userCol, snapshotLabelExpr)
 	var count int
 	if err := r.pool.QueryRow(ctx, query, userUID).Scan(&count); err != nil {
 		return 0, err
