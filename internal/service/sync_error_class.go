@@ -131,7 +131,7 @@ const credentialsRejectedMsg = "the broker refused the stored credentials, pleas
 // that mean it will refuse it again tomorrow. Each one is a vendor's own
 // code, matched case-insensitively on the raw text. A pattern that could also
 // mean an outage, a throttle or our own IP (Binance -2015 names key, IP and
-// permissions in one breath; an MT5 bridge "login failed" has been a broker
+// permissions in one breath; an MT5 login answered 1 or 2 is a broker
 // incident) does NOT belong here: a needs_reauth sends the holder an email
 // telling them to replace a credential, and a wrong one teaches them to
 // ignore the next.
@@ -147,6 +147,10 @@ var credentialRejections = []string{
 	"alpaca api error: http 401",
 	// Tastytrade refusing the stored refresh token at sign-in (tastytrade.go).
 	"tastytrade: sign-in refused",
+	// The MT5 trade server's own refusal, which the web terminal words "Check
+	// your account number, password or trading server". The bridge puts an
+	// outage before it when the refusal may be the fault of its own message.
+	`"message":"login failed: code=3 (`,
 
 	// API-key venues, each with the code it keeps for a key that no longer
 	// exists or has expired. Their shared "bad key OR bad IP OR missing
