@@ -1,0 +1,8 @@
+{
+  "description": "A venue whose close already excludes the withdrawal: it leaves the day's base.",
+  "rows": [
+    {"date": "2026-01-01", "exchange": "ibkr", "label": "acct", "equity": 20000, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-02", "exchange": "ibkr", "label": "acct", "equity": 15150, "deposits": 0, "withdrawals": 5000},
+    {"date": "2026-01-03", "exchange": "ibkr", "label": "acct", "equity": 15301.5, "deposits": 0, "withdrawals": 0}
+  ]
+}

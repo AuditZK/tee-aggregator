@@ -1,0 +1,9 @@
+{
+  "description": "A withdrawal leaves at the close of its day.",
+  "rows": [
+    {"date": "2026-01-01", "exchange": "bybit", "label": "acct", "equity": 20000, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-02", "exchange": "bybit", "label": "acct", "equity": 20200, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-03", "exchange": "bybit", "label": "acct", "equity": 14998, "deposits": 0, "withdrawals": 5000},
+    {"date": "2026-01-04", "exchange": "bybit", "label": "acct", "equity": 15222.97, "deposits": 0, "withdrawals": 0}
+  ]
+}

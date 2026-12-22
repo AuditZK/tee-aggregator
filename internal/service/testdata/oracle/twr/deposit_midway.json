@@ -1,0 +1,10 @@
+{
+  "description": "A deposit joins the base of the day it lands on.",
+  "rows": [
+    {"date": "2026-01-01", "exchange": "bybit", "label": "acct", "equity": 10000, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-02", "exchange": "bybit", "label": "acct", "equity": 10100, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-03", "exchange": "bybit", "label": "acct", "equity": 15251, "deposits": 5000, "withdrawals": 0},
+    {"date": "2026-01-04", "exchange": "bybit", "label": "acct", "equity": 15098.49, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-05", "exchange": "bybit", "label": "acct", "equity": 15249.4749, "deposits": 0, "withdrawals": 0}
+  ]
+}
