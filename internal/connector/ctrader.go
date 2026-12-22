@@ -48,7 +48,7 @@ const (
 	// unrealized PnL. ProtoOAPosition (from the reconcile, 2124/2125) carries
 	// no PnL field at all: the connector used to read a non-existent
 	// "unrealizedNetProfit" off it, so uPnL decoded as 0 and live equity was
-	// always the settled balance (audit E-C1, 2026-09-09).
+	// always the settled balance (audit E-C1).
 	ctraderPayloadUnrealizedPnLReq = 2187
 	ctraderPayloadUnrealizedPnLRes = 2188
 
@@ -209,7 +209,7 @@ type cTraderPosition struct {
 		TradeSide tradeSide `json:"tradeSide"`
 	} `json:"tradeData"`
 	// cTrader's ProtoOAPosition.price is a double (the actual entry price, e.g.
-	// 1.15229), NOT a scaled integer — decode it as float64 and use it directly.
+	// 1.1001), NOT a scaled integer — decode it as float64 and use it directly.
 	Price float64 `json:"price"`
 	// NOTE: ProtoOAPosition has NO unrealized-PnL field. The connector used to
 	// decode "unrealizedNetProfit" here; it never exists on the wire, so every
@@ -390,8 +390,8 @@ func NewCTrader(creds *Credentials) *CTrader {
 	refreshToken := strings.TrimSpace(creds.APISecret)
 	passphrase := strings.TrimSpace(creds.Passphrase)
 	isLive := !strings.EqualFold(passphrase, "demo")
-	// Only the explicit prefix pins: connections created before 2026-09-09
-	// hold the token lifetime ("2628000") here, and read as an account id it
+	// Only the explicit prefix pins: older connections hold the token
+	// lifetime ("2628000") here, and read as an account id it
 	// refused every one of them as re-authorization required.
 	var pinned int64
 	if id, ok := strings.CutPrefix(passphrase, ctraderPinPrefix); ok {

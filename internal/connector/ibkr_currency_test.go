@@ -86,8 +86,8 @@ func TestCapabilityWarnings_CurrencySurvivesACashflowParse(t *testing.T) {
 	}
 }
 
-// A query built from our guide before 2026-09-16 does not select the Currency
-// field, so an existing customer's statement is silent about it. The money
+// A query built from an older version of our guide does not select the
+// Currency field, so its statement is silent about it. The money
 // that crossed the account boundary is not: it is recorded in the currency the
 // account is funded in.
 func TestAccountCurrency_InferredFromTheMoneyThatMoved(t *testing.T) {

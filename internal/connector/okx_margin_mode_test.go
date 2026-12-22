@@ -10,12 +10,10 @@ import (
 // The bug these fixtures pin down: GetBalance summed details[].availBal, which
 // OKX documents as "available balance of currency" — the balance not locked by
 // ORDERS. In every account mode above spot it does not deduct the margin held
-// by open cross positions, so it sums to the account's whole equity. Between
-// 2026-08-31 and 2026-09-14 every live OKX snapshot carried free margin exactly
-// equal to equity, including an account (seen 2026-09-11) whose
-// short options straddle and perpetual hedge were showing an unrealized loss at
-// the time — an account that cannot, by construction, have all of its equity
-// free.
+// by open cross positions, so it sums to the account's whole equity. Every
+// live OKX snapshot carried free margin exactly equal to equity, including for
+// an account whose open positions were showing an unrealized loss — an account
+// that cannot, by construction, have all of its equity free.
 //
 // The margin-aware fields, per the v5 docs' "distribution of applicable fields
 // under each account level" table:
@@ -96,14 +94,14 @@ func TestOKXGetBalance_MarginAwareFieldsPerAccountMode(t *testing.T) {
 			// per-currency upl returns 0.
 			name: "acctLv 4 portfolio margin: the reported shape must not return free == equity",
 			body: `{"code":"0","data":[{` +
-				`"totalEq":"25000.00","isoEq":"0","adjEq":"24800.00","availEq":"23700.00","ordFroz":"0",` +
-				`"imr":"1300.00","mmr":"430.00","mgnRatio":"54.00","upl":"-110.00","details":[` +
-				`{"ccy":"BTC","eq":"0.2000","eqUsd":"21500.00","cashBal":"0.2000","availBal":"0.2000","availEq":"0.2000","frozenBal":"0","isoEq":"0","upl":"0","imr":"","mmr":""},` +
-				`{"ccy":"USDC","eq":"3500.00","eqUsd":"3500.00","cashBal":"3500.00","availBal":"3500.00","availEq":"3500.00","frozenBal":"0","isoEq":"0","upl":"0","imr":"","mmr":""}` +
+				`"totalEq":"48000.00","isoEq":"0","adjEq":"47000.00","availEq":"44900.00","ordFroz":"0",` +
+				`"imr":"2500.00","mmr":"800.00","mgnRatio":"58.75","upl":"-250.00","details":[` +
+				`{"ccy":"BTC","eq":"0.4000","eqUsd":"40000.00","cashBal":"0.4000","availBal":"0.4000","availEq":"0.4000","frozenBal":"0","isoEq":"0","upl":"0","imr":"","mmr":""},` +
+				`{"ccy":"USDC","eq":"8000.00","eqUsd":"8000.00","cashBal":"8000.00","availBal":"8000.00","availEq":"8000.00","frozenBal":"0","isoEq":"0","upl":"0","imr":"","mmr":""}` +
 				`]}]}`,
-			wantEquity:            25000.00,
-			wantAvailable:         24800.00 - 1300.00,
-			wantUnrealized:        -110.00,
+			wantEquity:            48000.00,
+			wantAvailable:         47000.00 - 2500.00,
+			wantUnrealized:        -250.00,
 			wantBasis:             okxBasisAdjEqMinusIMR,
 			freeMustBeBelowEquity: true,
 		},
@@ -194,10 +192,10 @@ func TestOKXGetBalance_EquityStaysTotalEqNotAdjEq(t *testing.T) {
 // equity mostly in a non-USDT coin, availBal equal to the balance on every
 // line.
 const okxBodyPortfolioMargin = `{"code":"0","data":[{` +
-	`"totalEq":"25431.17","isoEq":"0","adjEq":"24876.52","availEq":"23712.08","ordFroz":"0",` +
-	`"imr":"1318.64","mmr":"436.21","mgnRatio":"53.87","upl":"-112.73","details":[` +
-	`{"ccy":"BTC","eq":"0.2013","eqUsd":"21883.88","cashBal":"0.2013","availBal":"0.2013","availEq":"0.2013","frozenBal":"0","isoEq":"0","upl":"0","imr":"","mmr":""},` +
-	`{"ccy":"USDC","eq":"3547.29","eqUsd":"3547.29","cashBal":"3547.29","availBal":"3547.29","availEq":"3547.29","frozenBal":"0","isoEq":"0","upl":"0","imr":"","mmr":""}` +
+	`"totalEq":"48000.00","isoEq":"0","adjEq":"47000.00","availEq":"44900.00","ordFroz":"0",` +
+	`"imr":"2500.00","mmr":"800.00","mgnRatio":"58.75","upl":"-250.00","details":[` +
+	`{"ccy":"BTC","eq":"0.4000","eqUsd":"40000.00","cashBal":"0.4000","availBal":"0.4000","availEq":"0.4000","frozenBal":"0","isoEq":"0","upl":"0","imr":"","mmr":""},` +
+	`{"ccy":"USDC","eq":"8000.00","eqUsd":"8000.00","cashBal":"8000.00","availBal":"8000.00","availEq":"8000.00","frozenBal":"0","isoEq":"0","upl":"0","imr":"","mmr":""}` +
 	`]}]}`
 
 // One request per wallet, and not one more. The perimeter covers the trading

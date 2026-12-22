@@ -25,8 +25,8 @@ func TestBuildHistoricalSnapshots_DropsThePaddingBeforeTheAccountExists(t *testi
 		hs = append(hs, histDay(today.AddDate(0, 0, -i), 0))
 	}
 	hs = append(hs,
-		histDay(today.AddDate(0, 0, -9), 3310.97),
-		histDay(today.AddDate(0, 0, -8), 3551.59),
+		histDay(today.AddDate(0, 0, -9), 2100.35),
+		histDay(today.AddDate(0, 0, -8), 2250.60),
 	)
 
 	snapshots, _ := buildHistoricalSnapshots(connMeta, hs, today, true)
@@ -113,9 +113,9 @@ func TestBuildHistoricalSnapshots_PaddingDroppedRegardlessOfInputOrder(t *testin
 	connMeta := &repository.ExchangeConnection{UserUID: "user_42", Exchange: "okx", Label: ""}
 
 	hs := []*connector.HistoricalSnapshot{
-		histDay(today.AddDate(0, 0, -2), 3551.59),
+		histDay(today.AddDate(0, 0, -2), 2250.60),
 		histDay(today.AddDate(0, 0, -5), 0),
-		histDay(today.AddDate(0, 0, -3), 3310.97),
+		histDay(today.AddDate(0, 0, -3), 2100.35),
 		histDay(today.AddDate(0, 0, -4), 0),
 	}
 

@@ -9,12 +9,11 @@ import (
 
 // Reading free margin off the USDT detail line alone reported a free margin of
 // zero — and an unrealized P&L of zero — for every account settled in anything
-// else, while total equity stayed correct. Observed on an OKX account whose
-// equity tracked fine for nine days with realized balance pinned to equity on
-// every single one of them.
+// else, while total equity stayed correct: such an account's equity tracks
+// fine with its realized balance pinned to equity every day.
 func TestOKXGetBalance_NonUSDTSettlementStillReportsFreeMargin(t *testing.T) {
-	body := `{"code":"0","data":[{"totalEq":"3569.14","details":[` +
-		`{"ccy":"USDC","eq":"3569.14","eqUsd":"3569.14","availBal":"1204.55","upl":"-31.20"}` +
+	body := `{"code":"0","data":[{"totalEq":"2410.30","details":[` +
+		`{"ccy":"USDC","eq":"2410.30","eqUsd":"2410.30","availBal":"800.15","upl":"-20.40"}` +
 		`]}]}`
 	okx := newOKXAcross(newOKXFakeRegion(t, http.StatusOK, body))
 
@@ -25,9 +24,9 @@ func TestOKXGetBalance_NonUSDTSettlementStillReportsFreeMargin(t *testing.T) {
 	if balance.Available == 0 {
 		t.Fatal("free margin is zero on a USDC-settled account — the dashboard shows no margin at all")
 	}
-	assertNear(t, "available", balance.Available, 1204.55)
-	assertNear(t, "unrealized", balance.UnrealizedPnL, -31.20)
-	assertNear(t, "equity", balance.Equity, 3569.14)
+	assertNear(t, "available", balance.Available, 800.15)
+	assertNear(t, "unrealized", balance.UnrealizedPnL, -20.40)
+	assertNear(t, "equity", balance.Equity, 2410.30)
 }
 
 // A coin-margined line is worth its USD value, not its quantity: 0.4 BTC of
@@ -51,8 +50,8 @@ func TestOKXGetBalance_ConvertsEachCurrencyToUSD(t *testing.T) {
 // The USDT path is the one every existing account is on. It must come through
 // the multi-currency rewrite byte for byte.
 func TestOKXGetBalance_USDTAccountUnchanged(t *testing.T) {
-	body := `{"code":"0","data":[{"totalEq":"42327.43","details":[` +
-		`{"ccy":"USDT","eq":"42327.43","eqUsd":"42331.66","availBal":"38210.02","upl":"215.41"}` +
+	body := `{"code":"0","data":[{"totalEq":"27000.10","details":[` +
+		`{"ccy":"USDT","eq":"27000.10","eqUsd":"27004.33","availBal":"24000.60","upl":"140.25"}` +
 		`]}]}`
 	okx := newOKXAcross(newOKXFakeRegion(t, http.StatusOK, body))
 
@@ -61,9 +60,9 @@ func TestOKXGetBalance_USDTAccountUnchanged(t *testing.T) {
 		t.Fatalf("GetBalance: %v", err)
 	}
 	// The peg drifts by a hair; the figures must not move by more than it.
-	assertWithin(t, "available", balance.Available, 38210.02, 5)
-	assertWithin(t, "unrealized", balance.UnrealizedPnL, 215.41, 1)
-	assertNear(t, "equity", balance.Equity, 42327.43)
+	assertWithin(t, "available", balance.Available, 24000.60, 5)
+	assertWithin(t, "unrealized", balance.UnrealizedPnL, 140.25, 1)
+	assertNear(t, "equity", balance.Equity, 27000.10)
 }
 
 // OKX omits eqUsd on some responses. A USD-pegged line must still count rather

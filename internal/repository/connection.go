@@ -199,9 +199,8 @@ func (r *ConnectionRepo) Create(ctx context.Context, conn *ExchangeConnection) e
 // hold the hex(iv16||tag16||ciphertext) string and IV/AuthTag fields to be
 // empty. A previous version of this function repacked Go-format ciphertexts
 // (12-byte nonce) into the TS layout slot-by-slot, but the read path then
-// misread the leading 16 hex bytes as IV and decryption always failed
-// (tracked: connections created via Go enclave between 2026-04-17 and the
-// fix on this branch). See aes.go DecryptTSFormat for the layout contract.
+// misread the leading 16 hex bytes as IV and decryption always failed for
+// every connection it wrote. See aes.go DecryptTSFormat for the layout contract.
 func (r *ConnectionRepo) createTS(
 	ctx context.Context,
 	conn *ExchangeConnection,
@@ -680,6 +679,7 @@ type ExchangeDetails struct {
 }
 
 // GetExchangeDetailsByUser returns exchange metadata for active user connections.
+// The paper flag is null on every venue that cannot tell a demo account: it reads as live.
 func (r *ConnectionRepo) GetExchangeDetailsByUser(ctx context.Context, userUID string) ([]*ExchangeDetails, error) {
 	_, _, _, hasKYCLevel, hasIsPaper := r.getCapabilityFlags(ctx)
 
@@ -694,7 +694,7 @@ func (r *ConnectionRepo) GetExchangeDetailsByUser(ctx context.Context, userUID s
 			query = `
 				SELECT exchange,
 					COALESCE(MAX(NULLIF("kycLevel", '')), '') AS kyc_level,
-					BOOL_OR("isPaper") AS is_paper
+					COALESCE(BOOL_OR("isPaper"), false) AS is_paper
 				FROM exchange_connections
 				WHERE "userUid" = $1 AND "isActive" = true
 				GROUP BY exchange
@@ -703,7 +703,7 @@ func (r *ConnectionRepo) GetExchangeDetailsByUser(ctx context.Context, userUID s
 			query = `
 				SELECT exchange,
 					COALESCE(MAX(NULLIF(kyc_level, '')), '') AS kyc_level,
-					BOOL_OR(is_paper) AS is_paper
+					COALESCE(BOOL_OR(is_paper), false) AS is_paper
 				FROM exchange_connections
 				WHERE user_uid = $1 AND is_active = true
 				GROUP BY exchange

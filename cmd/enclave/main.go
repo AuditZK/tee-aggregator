@@ -322,7 +322,7 @@ func main() {
 		}
 		// Journal throttle events (Flex 1018 races, stale-statement skips) to
 		// sync_rate_limit_logs — the table existed since migration 007 but
-		// nothing ever wrote to it (audit 2026-08-01).
+		// nothing ever wrote to it.
 		syncSvc.SetRateLimitLogRepo(repository.NewSyncRateLimitLogRepo(pool))
 		// SEC-ZK-001: wire the (optional, NON-ZK) external history-rebuilder-service
 		// client. When configured, non-IBKR exchanges (Hyperliquid, …) get
@@ -358,9 +358,9 @@ func main() {
 		}
 		// Take the FIRST live snapshot right away instead of leaving the
 		// account without a today-row and without a sync_statuses entry until
-		// the next 00:00 pass — a user who signed up at 08:33 stayed frozen on
-		// yesterday's rebuilt history all day, with empty status columns in
-		// the admin (cold-start incident, 2026-08-04). The sync pipeline also
+		// the next 00:00 pass — otherwise a new connection stays on yesterday's
+		// rebuilt history all day, with empty status columns in the admin
+		// (the cold-start defect). The sync pipeline also
 		// writes the sync_statuses row the dashboards display. Failures only
 		// warn: the daily scheduler picks the connection up at midnight
 		// regardless.

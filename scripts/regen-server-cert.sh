@@ -19,7 +19,7 @@
 #   3. Signs the CSR with the CA, embedding the SAN extension.
 #   4. Writes the new server.{crt,key} into the certs directory.
 #   5. Prints instructions for restarting the enclave and removing the
-#      extra_hosts hack from track_record_site/docker-compose.production.yml.
+#      extra_hosts hack from the platform's docker-compose.production.yml.
 #
 # Where to run it:
 #   On the TEE host, in the directory that contains ca.crt + ca.key
@@ -28,7 +28,7 @@
 #
 # Usage:
 #   cd ~/tee-aggregator
-#   bash scripts/regen-server-cert.sh
+#   SERVER_PUBLIC_IP=<address> bash scripts/regen-server-cert.sh
 #
 # Idempotent: re-running just regenerates the server cert. The CA is
 # untouched.
@@ -47,9 +47,11 @@ SAN_DNS=(
   "enclave.auditzk.com"
   "localhost"
 )
+# The host's own address stays out of the repository.
+: "${SERVER_PUBLIC_IP:?set it to the public address of this host, or to 127.0.0.1 if no caller dials an address}"
 SAN_IP=(
   "127.0.0.1"
-  "34.10.197.68"
+  "$SERVER_PUBLIC_IP"
 )
 
 # Validity window. 13 months keeps us in the Let's Encrypt-style cadence
@@ -84,20 +86,25 @@ if [[ -f "$CERTS_DIR/server.key" ]]; then
   cp "$CERTS_DIR/server.key" "$CERTS_DIR/server.key.backup-$ts"
 fi
 
+# Built aside and installed together at the end: a step failing halfway must
+# not leave a key that no longer matches the certificate.
+new_key="$CERTS_DIR/server.key.new"
+new_crt="$CERTS_DIR/server.crt.new"
+ext_file=$(mktemp)
+trap 'rm -f "$ext_file" "$new_key" "$new_crt"' EXIT
+
 # 1. New server private key.
-openssl genrsa -out "$CERTS_DIR/server.key" 2048
+openssl genrsa -out "$new_key" 2048
 
 # 2. CSR with CN=enclave (kept stable so gateway-side allowlists still match
 #    if anyone added one; the SAN above is what TLS clients actually verify).
 openssl req -new \
-  -key "$CERTS_DIR/server.key" \
+  -key "$new_key" \
   -out "$CERTS_DIR/server.csr" \
   -subj "/CN=enclave/O=Track Record/C=FR" \
   -addext "$san_str"
 
 # 3. Sign the CSR with the existing CA, copying the SAN through to the cert.
-ext_file=$(mktemp)
-trap 'rm -f "$ext_file"' EXIT
 cat > "$ext_file" <<EOF
 $san_str
 extendedKeyUsage=serverAuth
@@ -109,15 +116,17 @@ openssl x509 -req \
   -CA "$CA_CRT" \
   -CAkey "$CA_KEY" \
   -CAcreateserial \
-  -out "$CERTS_DIR/server.crt" \
+  -out "$new_crt" \
   -days "$DAYS" \
   -sha256 \
   -extfile "$ext_file"
 
 # 4. Lock down the private key. The container runs as root in production,
 #    so 600 is enough; tighten to 400 if you ever drop privileges.
-chmod 600 "$CERTS_DIR/server.key"
-chmod 644 "$CERTS_DIR/server.crt"
+chmod 600 "$new_key"
+chmod 644 "$new_crt"
+mv "$new_key" "$CERTS_DIR/server.key"
+mv "$new_crt" "$CERTS_DIR/server.crt"
 
 echo
 echo "=== New server cert ==="
@@ -134,5 +143,5 @@ echo "2. Verify the gateway connects with hostname enclave.auditzk.com (no /etc/
 echo "   docker logs auditzk_gateway --tail 20 | grep -iE 'connected|tls|enclave'"
 echo
 echo "3. Once confirmed, drop the extra_hosts blocks from"
-echo "   track_record_site/docker-compose.production.yml on both gateway-service"
+echo "   the platform's docker-compose.production.yml on both gateway-service"
 echo "   and report-service, and switch ENCLAVE_HOST back to enclave.auditzk.com."

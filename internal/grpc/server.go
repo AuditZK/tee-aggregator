@@ -593,6 +593,7 @@ func (s *Server) GetSnapshotTimeSeries(ctx context.Context, req *pb.SnapshotTime
 	if err := validation.ValidateOptionalTimestampMillis(req.EndDate, "end_date"); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	// A start alone asks for the whole record (the report period picker), so only a pair is capped.
 	if req.StartDate != 0 && req.EndDate != 0 {
 		if req.StartDate >= req.EndDate {
 			return nil, status.Error(codes.InvalidArgument, "end_date must be after start_date")

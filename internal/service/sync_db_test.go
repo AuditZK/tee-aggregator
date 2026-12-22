@@ -329,6 +329,53 @@ func TestDBFirstSyncWithoutCashflowBooksInceptionDeposit(t *testing.T) {
 	}
 }
 
+// A failed first attempt leaves a status row but no snapshot: the first row
+// written afterwards still books the inception deposit. A stored rebuilt day
+// already carries it, so the first live row then books none.
+func TestDBInceptionDepositFollowsStoredSnapshots(t *testing.T) {
+	cases := []struct {
+		name         string
+		failFirst    bool
+		rebuiltDay   bool
+		wantDeposits float64
+	}{
+		{"first attempt failed", true, false, 1000},
+		{"rebuilt history stored", false, true, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDBHarness(t)
+			h.seedConnection(t, "bybit", "main", dbKey, dbSecret)
+			c := &scriptedConnector{
+				exchange: "bybit",
+				balances: []connector.Balance{{Equity: 1000, Available: 1000}},
+			}
+			h.plant(dbKey, dbSecret, c)
+			if tc.rebuiltDay {
+				if err := h.snaps.Upsert(h.ctx, &repository.Snapshot{
+					UserUID: dbUser, Exchange: "bybit", Label: "main", Timestamp: startOfTodayUTC().Add(-24 * time.Hour),
+					TotalEquity: 1000, RealizedBalance: 1000, Deposits: 1000, FromExternalRebuilder: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.failFirst {
+				c.balanceErr = errors.New("synthetic upstream failure")
+				if res := h.sync.SyncConnectionScheduledByLabel(h.ctx, dbUser, "bybit", "main"); res.Success {
+					t.Fatal("first attempt should fail")
+				}
+				c.balanceErr = nil
+			}
+			if res := h.sync.SyncConnectionScheduledByLabel(h.ctx, dbUser, "bybit", "main"); !res.Success {
+				t.Fatalf("sync failed: %+v", res)
+			}
+			if snap := h.snapshotToday(t, "bybit", "main"); snap.Deposits != tc.wantDeposits {
+				t.Errorf("deposits = %v, want %v", snap.Deposits, tc.wantDeposits)
+			}
+		})
+	}
+}
+
 // The connect-day row reads every transfer made before connecting; the next
 // pass must not read them again from that row's midnight.
 func TestDBDayAfterConnectDoesNotRebookTheFundingTransfer(t *testing.T) {

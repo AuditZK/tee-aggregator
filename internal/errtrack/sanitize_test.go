@@ -133,9 +133,9 @@ func TestTrimFilePath_StripsAbsolutePrefix(t *testing.T) {
 		"/tmp/go/pkg/mod/go.uber.org/zap@v1.26.0/logger.go:280": "go.uber.org/zap@v1.26.0/logger.go:280",
 		"/Users/dev/proj/pkg/reportverify/verify.go:55":         "pkg/reportverify/verify.go:55",
 		// Windows (Go runtime emits forward slashes with drive letter)
-		"D:/Dev/zero-knowledge-aggregator-go/cmd/enclave/main.go:108":                                "cmd/enclave/main.go:108",
-		"D:/Dev/zero-knowledge-aggregator-go/internal/connector/binance.go:42":                       "internal/connector/binance.go:42",
-		"C:/Users/jimmy/go/pkg/mod/golang.org/toolchain@v0.0.1/src/runtime/proc.go:290":              "golang.org/toolchain@v0.0.1/src/runtime/proc.go:290",
+		"D:/Dev/zero-knowledge-aggregator-go/cmd/enclave/main.go:108":                 "cmd/enclave/main.go:108",
+		"D:/Dev/zero-knowledge-aggregator-go/internal/connector/binance.go:42":        "internal/connector/binance.go:42",
+		"C:/Users/dev/go/pkg/mod/golang.org/toolchain@v0.0.1/src/runtime/proc.go:290": "golang.org/toolchain@v0.0.1/src/runtime/proc.go:290",
 		// Already relative
 		"github.com/trackrecord/enclave/internal/connector/foo.go": "github.com/trackrecord/enclave/internal/connector/foo.go",
 	}
@@ -149,7 +149,7 @@ func TestTrimFilePath_StripsAbsolutePrefix(t *testing.T) {
 func TestTrimFilePath_NeverLeaksDriveLetter(t *testing.T) {
 	for _, in := range []string{
 		"D:/Dev/somewhere/no/anchor/here/foo.go:1",
-		"C:/Users/jimmy/foo.go:1",
+		"C:/Users/dev/foo.go:1",
 		"E:/random/path/foo.go:1",
 	} {
 		got := trimFilePath(in)

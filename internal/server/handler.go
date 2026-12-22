@@ -519,9 +519,9 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		// Credential-test failures are the CALLER's problem, not the server's:
 		// surface them as 400 with the real reason, mirroring the gRPC error
 		// mapping (grpc/server.go). The generic 500 hid "your API key is
-		// invalid" behind "failed to create connection", which sent a user
-		// into a retry loop on 2026-08-04 (regenerating keys, hitting rate
-		// limits) instead of fixing the key once.
+		// invalid" behind "failed to create connection", which sends a user
+		// into a retry loop (regenerating keys, hitting rate limits) instead
+		// of fixing the key once.
 		status, message := connectCreateFailure(err)
 		if status == http.StatusInternalServerError {
 			h.logger.Error("create connection from E2E failed", zap.Error(err))

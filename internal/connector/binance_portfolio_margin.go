@@ -43,8 +43,8 @@ const binancePMEquityCheck = "binance_pm_market_value"
 // plus the UM and COIN-M wallets and their unrealized PnL, as
 // /papi/v1/balance reports them, valued at the spot prices the rest of the
 // account is valued at (stablecoins at 1). That is the basis the history
-// rebuilder values the pool on, and the live sync's before 2026-11-20.
-// actualEquity reads ~0.14% under it on a real account, cause unknown; it is
+// rebuilder values the pool on, and the one the live sync used before.
+// actualEquity can read a fraction of a percent under it, cause unknown; it is
 // kept as the witness, and as the equity of a read whose pool cannot be
 // priced whole.
 func (b *Binance) getPortfolioMarginBalance(ctx context.Context, priceMap map[string]float64) (*Balance, error) {

@@ -85,7 +85,7 @@ func TestDispatchPostCreateHooks_RebuildStaysOptIn(t *testing.T) {
 	svc.dispatchPostCreateHooks("user-1", "ctrader", "cTrader Account", true)
 
 	// Order matters: the snapshot the sync writes is the equity anchor the
-	// rebuild dispatch reads (EndEquityOverride, 2026-08-04). The sync is told
+	// rebuild dispatch reads (EndEquityOverride). The sync is told
 	// the rebuild follows, and leaves the analytics ping to it.
 	rec.next(t, "sync:user-1/ctrader/cTrader Account rebuildFollows=true")
 	rec.next(t, "rebuild:user-1/ctrader/cTrader Account")

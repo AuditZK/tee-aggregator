@@ -1,5 +1,5 @@
-// Package rebuilderclient is the enclave's HTTP client to history-rebuilder-go
-// (lives in track_record_site/history-rebuilder-go).
+// Package rebuilderclient is the enclave's HTTP client to the external
+// history-rebuilder service.
 //
 // SEC-ZK-001: this package deliberately leaks plaintext credentials across
 // the SEV-SNP attestation perimeter. The receiving service runs OUTSIDE the

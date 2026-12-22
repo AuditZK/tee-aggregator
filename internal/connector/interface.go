@@ -87,7 +87,7 @@ type BalanceByMarketFetcher interface {
 // The sync layer uses it to refuse to stamp a stale figure with today's date:
 // stamped stale, the value replays the equity of two days earlier under a new
 // date and, on non-trading days, is never corrected by the backfill (the
-// "phantom snapshot" defect, audit 2026-08-01).
+// "phantom snapshot" defect).
 type BalanceFreshnessProvider interface {
 	// BalanceAsOf returns the statement date of the equity returned by the
 	// last GetBalance call, or the zero time when the statement carried no
@@ -115,9 +115,8 @@ type AccountScoped interface {
 // endpoint while spot/margin read fine. The sync layer forwards the warnings
 // into sync_statuses (errorMessage, "warning:" prefix, status stays
 // completed) so the frontend can ask the user to widen the key instead of
-// silently publishing a partial equity (2026-08-05: a UM wallet moving ±15k
-// stayed invisible for a month; the live equity overstated the account by
-// the wallet's debt).
+// silently publishing a partial equity (an unread futures wallet in debt
+// overstates the live equity by that debt).
 type CapabilityWarner interface {
 	// CapabilityWarnings returns machine-readable markers (e.g.
 	// "futures_permission_missing") discovered by the LAST GetBalance call;

@@ -9,8 +9,8 @@ import (
 )
 
 // The bug this gate exists for: two IBKR connections sharing one Flex token
-// (CTO+PEA, two query IDs) raced into IBKR within the same millisecond every
-// midnight — observed at 00:00:18.185 and 00:00:18.422 on 2026-08-27 — and
+// (two query IDs) raced into IBKR within the same millisecond every
+// midnight — a fraction of a second apart — and
 // the loser burned a second request on its follow-up GetBalance. IBKR's 1018
 // limit is per TOKEN; the report cache and singleflight are keyed
 // token:queryID, so neither protected this case.
@@ -24,7 +24,7 @@ func TestClaimFlexToken_SecondClaimWithinCooldownDenied(t *testing.T) {
 	}
 	retryAt, ok := claimFlexToken(token, now.Add(237*time.Millisecond))
 	if ok {
-		t.Fatal("second claim 237ms later must be denied — this is the exact CTO/PEA race")
+		t.Fatal("second claim 237ms later must be denied — this is the exact shared-token race")
 	}
 	if want := now.Add(flexTokenCooldown); !retryAt.Equal(want) {
 		t.Fatalf("denial must say when the token reopens, got %v want %v", retryAt, want)
@@ -60,7 +60,7 @@ func TestClaimFlexToken_ReopensAfterCooldown(t *testing.T) {
 }
 
 func TestErrFlexTokenBusy_IsTransientAndMatchesRateLimitPredicate(t *testing.T) {
-	retryAt := time.Date(2026, 9, 16, 3, 0, 0, 0, time.UTC)
+	retryAt := time.Date(2024, 1, 3, 3, 0, 0, 0, time.UTC)
 	err := fmt.Errorf("read statement: %w", &flexBusyError{retryAt: retryAt})
 
 	if !errors.Is(err, ErrTransient) {
@@ -80,14 +80,13 @@ func TestErrFlexTokenBusy_IsTransientAndMatchesRateLimitPredicate(t *testing.T) 
 	}
 }
 
-// What follows pins the 2026-09-15 incident: nine attempts in forty minutes on
-// a token answering 1001 earned error 1025 and took a customer's account off
-// the air until the lock lifted. IBKR counts failures, so a failure must cost
-// more than the next minute.
+// What follows pins the lockout: repeated attempts on a token answering 1001
+// earn error 1025 and keep the account off the air until the lock lifts. IBKR
+// counts failures, so a failure must cost more than the next minute.
 
 func TestClaimFlexToken_WaitDoublesAfterEachFailure(t *testing.T) {
 	token := "gate-test-token-D"
-	start := time.Date(2026, 9, 15, 2, 0, 0, 0, time.UTC)
+	start := time.Date(2024, 1, 2, 2, 0, 0, 0, time.UTC)
 
 	if _, ok := claimFlexToken(token, start); !ok {
 		t.Fatal("first claim must be granted")
@@ -114,7 +113,7 @@ func TestClaimFlexToken_WaitDoublesAfterEachFailure(t *testing.T) {
 
 func TestNoteFlexOutcome_SuccessClearsTheBackoff(t *testing.T) {
 	token := "gate-test-token-E"
-	start := time.Date(2026, 9, 15, 2, 0, 0, 0, time.UTC)
+	start := time.Date(2024, 1, 2, 2, 0, 0, 0, time.UTC)
 
 	for _, at := range []time.Time{start, start.Add(2 * time.Hour), start.Add(4 * time.Hour)} {
 		if _, ok := claimFlexToken(token, at); !ok {
@@ -137,7 +136,7 @@ func TestNoteFlexOutcome_SuccessClearsTheBackoff(t *testing.T) {
 
 func TestClaimFlexToken_DailyFailureBudgetStopsTheDay(t *testing.T) {
 	token := "gate-test-token-F"
-	start := time.Date(2026, 9, 15, 2, 0, 0, 0, time.UTC)
+	start := time.Date(2024, 1, 2, 2, 0, 0, 0, time.UTC)
 
 	// Spaced past the longest back-off, so only the budget can deny.
 	at := start
@@ -164,7 +163,7 @@ func TestClaimFlexToken_DailyFailureBudgetStopsTheDay(t *testing.T) {
 
 func TestNoteFlexOutcome_RepeatedFailureCodeStopsUntilTomorrow(t *testing.T) {
 	token := "gate-test-token-G"
-	at := time.Date(2026, 9, 16, 1, 0, 0, 0, time.UTC)
+	at := time.Date(2024, 1, 3, 1, 0, 0, 0, time.UTC)
 
 	if _, ok := claimFlexToken(token, at); !ok {
 		t.Fatal("first claim must be granted")
@@ -211,7 +210,7 @@ func TestFlexTokenWait_CapsAtTheCeiling(t *testing.T) {
 // second failure IBKR counts, and it ran into the sync's deadline.
 func TestNoteFlexOutcome_WaitCountsFromTheFailure(t *testing.T) {
 	token := "gate-test-token-H"
-	claim := time.Date(2026, 9, 17, 6, 0, 0, 0, time.UTC)
+	claim := time.Date(2024, 1, 4, 6, 0, 0, 0, time.UTC)
 
 	if _, ok := claimFlexToken(token, claim); !ok {
 		t.Fatal("first claim must be granted")

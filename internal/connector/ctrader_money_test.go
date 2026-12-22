@@ -5,16 +5,20 @@ import (
 	"testing"
 )
 
-// realRoundTripJSON is the captured 1-lot EURUSD round trip the history tests
-// also use: the account went from 1008.89 to 996.42 across it.
-const realRoundTripJSON = `{"deal":[{"dealId":320460360,"positionId":264207985,"volume":10000000,"filledVolume":10000000,"symbolId":1,"executionTimestamp":1780689978964,"executionPrice":1.15225,"tradeSide":2,"dealStatus":2,"commission":-450,"closePositionDetail":{"grossProfit":-347,"swap":0,"commission":-900,"balance":99642,"moneyDigits":2},"moneyDigits":2},{"dealId":320455222,"positionId":264207985,"volume":10000000,"filledVolume":10000000,"symbolId":1,"executionTimestamp":1780688563637,"executionPrice":1.15229,"tradeSide":1,"dealStatus":2,"commission":-450,"moneyDigits":2}]}`
+// cTraderDepositJSON is a $1000 deposit on an account holding $25.
+const cTraderDepositJSON = `{"ctidTraderAccountId":10000001,"depositWithdraw":[{"operationType":0,"balanceHistoryId":70000001,"balance":102500,"delta":100000,"changeBalanceTimestamp":1773102000000,"moneyDigits":2}]}`
 
-func realRoundTrip(t *testing.T) (closing, opening cTraderDeal) {
+// cTraderRoundTripJSON is a half-lot EURUSD short that follows that deposit and
+// takes the account from 1025 to 998.50. It opens at 00:45 and closes at 23:15
+// on 2026-03-10 UTC: days cut at any other hour would split it.
+const cTraderRoundTripJSON = `{"deal":[{"dealId":90000002,"positionId":80000001,"volume":5000000,"filledVolume":5000000,"symbolId":1,"executionTimestamp":1773184500000,"executionPrice":1.1004,"tradeSide":1,"dealStatus":2,"commission":-250,"closePositionDetail":{"grossProfit":-2000,"swap":-150,"commission":-500,"balance":99850,"moneyDigits":2},"moneyDigits":2},{"dealId":90000001,"positionId":80000001,"volume":5000000,"filledVolume":5000000,"symbolId":1,"executionTimestamp":1773103500000,"executionPrice":1.1,"tradeSide":2,"dealStatus":2,"commission":-250,"moneyDigits":2}]}`
+
+func cTraderRoundTrip(t *testing.T) (closing, opening cTraderDeal) {
 	t.Helper()
 	var resp struct {
 		Deal []cTraderDeal `json:"deal"`
 	}
-	if err := json.Unmarshal([]byte(realRoundTripJSON), &resp); err != nil {
+	if err := json.Unmarshal([]byte(cTraderRoundTripJSON), &resp); err != nil {
 		t.Fatalf("unmarshal deals: %v", err)
 	}
 	return resp.Deal[0], resp.Deal[1]
@@ -24,9 +28,9 @@ func realRoundTrip(t *testing.T) (closing, opening cTraderDeal) {
 // realized PnL used to subtract the (already negative) costs and reported this
 // losing round trip as a gain.
 func TestCTraderDeal_RealizedPnLIsTheBalanceMove(t *testing.T) {
-	closing, opening := realRoundTrip(t)
+	closing, opening := cTraderRoundTrip(t)
 
-	if want := 996.42 - 1008.89; !floatNear(closing.realizedPnL(), want, 1e-9) {
+	if want := 998.5 - 1025; !floatNear(closing.realizedPnL(), want, 1e-9) {
 		t.Fatalf("realized PnL = %v, want %v: the move of the closing balance", closing.realizedPnL(), want)
 	}
 	if opening.realizedPnL() != 0 {
@@ -38,10 +42,10 @@ func TestCTraderDeal_RealizedPnLIsTheBalanceMove(t *testing.T) {
 // trading_fees sums them; cTrader's negative commission subtracted from that
 // total instead.
 func TestCTraderDeal_FeeIsThePositiveCost(t *testing.T) {
-	closing, opening := realRoundTrip(t)
+	closing, opening := cTraderRoundTrip(t)
 
-	if got := closing.fee() + opening.fee(); !floatNear(got, 9, 1e-9) {
-		t.Fatalf("fees = %v, want 9 paid over the round trip", got)
+	if got := closing.fee() + opening.fee(); !floatNear(got, 5, 1e-9) {
+		t.Fatalf("fees = %v, want 5 paid over the round trip", got)
 	}
 }
 

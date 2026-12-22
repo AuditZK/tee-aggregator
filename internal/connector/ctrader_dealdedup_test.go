@@ -17,7 +17,7 @@ import (
 // the next request re-read the same page, added nothing, and the walk ended as
 // if the ledger were exhausted.
 func TestCTraderGetAllDeals_PageOrderDoesNotEndTheWalk(t *testing.T) {
-	base := int64(1780688563637)
+	base := int64(1773103500000)
 	ledger := make([]map[string]any, 0, 5)
 	for i := int64(1); i <= 5; i++ {
 		ledger = append(ledger, map[string]any{"dealId": i, "executionTimestamp": base + i*1000, "dealStatus": 2, "moneyDigits": 2})

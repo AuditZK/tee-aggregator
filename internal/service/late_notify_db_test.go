@@ -117,7 +117,7 @@ func (c *scriptedConnector) setBalanceErr(err error) {
 	c.mu.Unlock()
 }
 
-// midnightRateLimitedIBKR runs the 2026-11-25 midnight pass: the Flex token is
+// midnightRateLimitedIBKR runs a midnight pass where the Flex token is
 // rate limited, nothing is written, a deferred retry is armed.
 func midnightRateLimitedIBKR(t *testing.T) (*dbHarness, *pingSink, *retryTimers, *throttledStatements, time.Time) {
 	t.Helper()
@@ -146,7 +146,7 @@ func midnightRateLimitedIBKR(t *testing.T) (*dbHarness, *pingSink, *retryTimers,
 	return h, sink, retries, acct, asOf
 }
 
-// The 2026-11-25 incident. The midnight pass is rate limited and writes
+// The late-retry case. The midnight pass is rate limited and writes
 // nothing, analytics copies the stale history at 00:15, then the deferred
 // retry writes the statement days and the live row hours later. Analytics
 // must hear of it once, after those rows are in.

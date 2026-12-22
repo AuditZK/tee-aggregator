@@ -69,7 +69,7 @@ func TestLateForNightlyAnalytics(t *testing.T) {
 		{day.Add(2 * time.Minute), false},
 		{day.Add(13*time.Minute + 59*time.Second), false},
 		{day.Add(14 * time.Minute), true},
-		{day.Add(6*time.Hour + 5*time.Minute), true}, // the 2026-11-25 retry
+		{day.Add(6*time.Hour + 5*time.Minute), true}, // the deferred retry
 		{day.Add(23*time.Hour + 59*time.Minute), true},
 		{day.Add(24*time.Hour + time.Minute), false}, // the next midnight pass
 		// The same instant in another zone is judged in UTC.

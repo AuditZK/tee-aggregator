@@ -18,12 +18,12 @@ func TestDeferredRetriesOfOnePassFireApart(t *testing.T) {
 		logger:     zap.NewNop(),
 		deferAfter: func(d time.Duration, _ func()) { delays = append(delays, d) },
 	}
-	cto := &repository.ExchangeConnection{ID: "conn-cto", Exchange: "ibkr", Label: "cto"}
-	pea := &repository.ExchangeConnection{ID: "conn-pea", Exchange: "ibkr", Label: "pea"}
+	first := &repository.ExchangeConnection{ID: "conn-first", Exchange: "ibkr", Label: "first"}
+	second := &repository.ExchangeConnection{ID: "conn-second", Exchange: "ibkr", Label: "second"}
 
-	s.scheduleDeferredRetry(cto, rateLimitRetryDelay)
-	s.scheduleDeferredRetry(pea, rateLimitRetryDelay)
-	s.scheduleDeferredRetry(cto, rateLimitRetryDelay)
+	s.scheduleDeferredRetry(first, rateLimitRetryDelay)
+	s.scheduleDeferredRetry(second, rateLimitRetryDelay)
+	s.scheduleDeferredRetry(first, rateLimitRetryDelay)
 
 	if len(delays) != 2 {
 		t.Fatalf("armed %d retries, want 2 (one per connection)", len(delays))

@@ -417,9 +417,9 @@ func (m *MetaTrader) ensureSession(ctx context.Context) (string, error) {
 // mtSessionDeadMarkers are the bridge errors of a session whose broker socket
 // is gone. Each is a transport failure, never an answer about the account, so
 // a new session is the whole remedy. The SANITY-001 re-read waits two minutes
-// on the session it already holds; on 2026-12-16 the broker had closed it by
-// then, the bridge answered "recv account info: response too short: 0", and
-// a real collapse of the account could never be recorded.
+// on the session it already holds; a broker can close it by then, the bridge
+// answers "recv account info: response too short: 0", and a real collapse of
+// the account could never be recorded.
 var mtSessionDeadMarkers = []string{
 	"SESSION_NOT_FOUND",
 	"not connected",

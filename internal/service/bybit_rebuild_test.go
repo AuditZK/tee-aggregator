@@ -15,10 +15,10 @@ import (
 )
 
 // Bybit only reaches the rebuilder because it is listed in
-// externalRebuilderExchanges. Before 2026-08-25 it was not: the connect form
-// still offered "rebuild my history", the enclave recorded the consent and then
-// skipped the dispatch, and the user was left waiting for an import that was
-// never going to start. Two of them wrote in the same evening.
+// externalRebuilderExchanges. When it was not, the connect form still offered
+// "rebuild my history", the enclave recorded the consent and then skipped the
+// dispatch, and the user was left waiting for an import that was never going
+// to start.
 func TestReconstructHistory_BybitReachesTheRebuilder(t *testing.T) {
 	var hits int
 	var gotBody string
@@ -50,9 +50,8 @@ func TestReconstructHistory_BybitReachesTheRebuilder(t *testing.T) {
 }
 
 func TestExternalRebuilderSupports_Bybit(t *testing.T) {
-	// kraken joined the gate on 2026-08-28, when its ledger-walk module
-	// shipped; mexc and lighter came back the same day once their modules
-	// honoured EndEquityOverride.
+	// kraken joined the gate when its ledger-walk module shipped; mexc and
+	// lighter came back once their modules honoured EndEquityOverride.
 	for _, name := range []string{"bybit", "BYBIT", " Bybit ", "kraken", "mexc", "lighter"} {
 		if !externalRebuilderSupports(name) {
 			t.Fatalf("externalRebuilderSupports(%q) = false", name)
@@ -82,9 +81,9 @@ func TestPrimaryMarketType_BybitFilesEquityWithItsTrades(t *testing.T) {
 		{ID: "f1", Price: 100, Quantity: 2, Side: "buy", MarketType: connector.MarketSwap, Timestamp: time.Now()},
 	})
 	tradeBucket := agg.getOrCreateMarket(connector.MarketSwap)
-	agg.getOrCreateMarket(primaryMarketType("bybit")).equity = 10094.27
+	agg.getOrCreateMarket(primaryMarketType("bybit")).equity = 6500.35
 
-	if tradeBucket.equity != 10094.27 {
+	if tradeBucket.equity != 6500.35 {
 		t.Fatal("bybit equity filed in a different bucket than its trades")
 	}
 }

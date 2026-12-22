@@ -106,7 +106,7 @@ func (s *Server) serveDayShape(w http.ResponseWriter, r *http.Request, name stri
 // handleAdminTradeShape counts the trades of one closed UTC day by market,
 // side and fee, with no trade in the answer (internal/shape).
 //
-// Usage: GET /api/v1/admin/trade-shape?user_uid=X&exchange=bybit&label=Y&day=2026-03-09
+// Usage: GET /api/v1/admin/trade-shape?user_uid=X&exchange=bybit&label=Y&day=2024-01-02
 func (s *Server) handleAdminTradeShape(w http.ResponseWriter, r *http.Request) {
 	s.serveDayShape(w, r, "trade-shape", func(ctx context.Context, reader shapeReader, userUID, exchange, label string, day time.Time) (any, error) {
 		return reader.TradeShape(ctx, userUID, exchange, label, day)
@@ -117,7 +117,7 @@ func (s *Server) handleAdminTradeShape(w http.ResponseWriter, r *http.Request) {
 // the stored row dated day with that row's deposits and withdrawals, in
 // counts and ratios.
 //
-// Usage: GET /api/v1/admin/flow-shape?user_uid=X&exchange=okx&label=Y&day=2026-03-09
+// Usage: GET /api/v1/admin/flow-shape?user_uid=X&exchange=okx&label=Y&day=2024-01-02
 func (s *Server) handleAdminFlowShape(w http.ResponseWriter, r *http.Request) {
 	s.serveDayShape(w, r, "flow-shape", func(ctx context.Context, reader shapeReader, userUID, exchange, label string, day time.Time) (any, error) {
 		return reader.FlowShape(ctx, userUID, exchange, label, day)
@@ -127,7 +127,7 @@ func (s *Server) handleAdminFlowShape(w http.ResponseWriter, r *http.Request) {
 // handleAdminFundingShape compares the funding the venue lists for the window
 // of the stored row dated day with that row's funding, in counts and a ratio.
 //
-// Usage: GET /api/v1/admin/funding-shape?user_uid=X&exchange=bybit&label=Y&day=2026-03-09
+// Usage: GET /api/v1/admin/funding-shape?user_uid=X&exchange=bybit&label=Y&day=2024-01-02
 func (s *Server) handleAdminFundingShape(w http.ResponseWriter, r *http.Request) {
 	s.serveDayShape(w, r, "funding-shape", func(ctx context.Context, reader shapeReader, userUID, exchange, label string, day time.Time) (any, error) {
 		return reader.FundingShape(ctx, userUID, exchange, label, day)
