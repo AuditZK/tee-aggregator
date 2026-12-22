@@ -68,7 +68,7 @@ func newDeadSessionBridge(t *testing.T, status int, body string) (*deadSessionBr
 	return b, newTestMetaTrader(t, srv.URL, "PUPrime-Live2")
 }
 
-// The SANITY-001 re-read of 2026-12-16: the first read works, the broker
+// The SANITY-001 re-read: the first read works, the broker
 // closes the socket while the guard waits, the second read must still land.
 func TestMetaTraderReopensSessionTheBrokerClosed(t *testing.T) {
 	b, mt := newDeadSessionBridge(t, http.StatusInternalServerError, brokerClosedSocket)

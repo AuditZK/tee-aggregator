@@ -645,8 +645,8 @@ type SyncResult struct {
 	// RateLimited is the typed form of "the broker is pacing us, retry
 	// later". Error is sanitized before it is stored (egressSyncError), so
 	// the text no longer carries the connector's own words and the string
-	// predicate that used to arm the deferred retry stopped matching: from
-	// 2026-09-09 the loser of a shared Flex token race was recorded as
+	// predicate that used to arm the deferred retry stopped matching: the
+	// loser of a shared Flex token race was recorded as
 	// "get balance: sync failed" and never retried, and two accounts on one
 	// token took turns having a day. Set from the RAW error at the failure
 	// site, where the words are still there.
@@ -670,12 +670,12 @@ type SyncResult struct {
 	// write status "pending" instead of "error": a planned re-sync a few
 	// hours out is a report, not a failure, and painting it red is exactly
 	// the "blame the user's credentials" pattern this codebase keeps
-	// re-learning (see CTO/PEA, 2026-08-27).
+	// re-learning.
 	RetryArmed bool `json:"retry_armed,omitempty"`
 
 	// Skipped marks a sync that intentionally wrote nothing because the
 	// broker's freshest statement predates the last trading day — stamping it
-	// with today's date would fabricate a phantom snapshot (audit 2026-08-01).
+	// with today's date would fabricate a phantom snapshot.
 	// The gap is honest: a deferred retry re-syncs once the statement window
 	// clears, and the nightly reconstruction fills the day regardless.
 	Skipped    bool   `json:"skipped,omitempty"`
@@ -1062,9 +1062,8 @@ func (s *SyncService) SyncUserScheduledDueAtomic(ctx context.Context, userUID st
 	// into Neon, so the dashboard showed no error, no banner, no hint — just an
 	// empty account, indefinitely. It only hits connections whose FIRST sync
 	// fails, which means it only ever hit brand-new users, at the exact moment
-	// they were deciding whether the product works (2026-08-23: a cTrader
-	// connection created at 15:21 was still silent two days and two daily
-	// passes later; the user wrote in to say nothing on the site worked).
+	// they were deciding whether the product works: a connection could stay
+	// silent through several daily passes with nothing on the site to say why.
 	//
 	// recordSyncStatus leaves lastSyncTime untouched on a failure, so this
 	// stays compatible with the retry paths below, which rely on a failed
@@ -1166,7 +1165,7 @@ func lastExpectedStatementDate(startOfDay time.Time) time.Time {
 // Connectors that don't report freshness (everything except statement-based
 // brokers) and statements without a parsable date fail open: empty reason.
 //
-// This is the root fix for the phantom-snapshot defect (audit 2026-08-01): the
+// This is the root fix for the phantom-snapshot defect: the
 // midnight sync used to write the statement's two-day-old equity under today's
 // date; on weekend dates the backfill never revisits the row, so the stale
 // value became a permanent fake ±N% zigzag in every derived metric.
@@ -1497,8 +1496,8 @@ func (s *SyncService) liveBalance(ctx context.Context, conn connector.Connector,
 }
 
 // skipStaleStatement refuses to stamp a statement older than the last
-// trading day with today's date, which fabricated phantom snapshots (audit
-// 2026-08-01). Writing nothing is honest: the reconstruction fills the day
+// trading day with today's date, which fabricated phantom snapshots. Writing
+// nothing is honest: the reconstruction fills the day
 // and the deferred retry picks up the fresh statement.
 func (s *SyncService) skipStaleStatement(ctx context.Context, conn connector.Connector, connMeta *repository.ExchangeConnection, result *SyncResult, startOfDay time.Time) bool {
 	reason := staleBalanceSkipReason(conn, startOfDay)
@@ -1896,8 +1895,8 @@ func syncStatusRow(result *SyncResult) (status, errMsg string) {
 		// phantom-snapshot defect for months. The column is backed by the
 		// legacy Postgres enum SyncStatusEnum (pending|syncing|completed|error
 		// — absent from every current Prisma schema but still constraining the
-		// column), so a literal 'skipped_stale' is rejected (22P02, observed
-		// on the 2026-08-04 first run). 'pending' is the honest member: the
+		// column), so a literal 'skipped_stale' is rejected (22P02).
+		// 'pending' is the honest member: the
 		// day's fresh statement is not available yet and a retry is armed.
 		// The machine-readable marker lives in errorMessage.
 		status = "pending"
@@ -2301,8 +2300,7 @@ func (s *SyncService) reconstructHistory(ctx context.Context, connMeta *reposito
 	// Dispatch only what the deployed rebuilder registers. Without this gate an
 	// unsupported exchange still shipped plaintext credentials out of the
 	// enclave for a call that can only answer HTTP 400 — egress with zero
-	// payoff (observed live: an okx connect on 2026-07-20, two log lines and
-	// nothing else). Warn, not error: the user's connection is fine, only the
+	// payoff. Warn, not error: the user's connection is fine, only the
 	// optional backfill is unavailable.
 	if !externalRebuilderSupports(connMeta.Exchange) {
 		s.logger.Warn("history backfill: exchange not supported by the deployed rebuilder, skipping",
@@ -2416,13 +2414,11 @@ func (s *SyncService) finalizeEmptyRebuild(ctx context.Context, connMeta *reposi
 
 // externalRebuilderExchanges lists the exchanges the deployed rebuilder
 // actually supports AND that we've validated end-to-end for midnight
-// recalibration. MUST stay a subset of the rebuilder's live registry
-// (track_record_site/history-rebuilder-go/cmd/rebuilder/main.go) — listing an
-// exchange the deployed rebuilder doesn't register makes it answer HTTP 400
-// "unsupported exchange" on every nightly tick (no MarkFinalized on failure →
-// retried forever). On 2026-05-28 the prod rebuilder registered only
-// hyperliquid, so lighter/mexc/alpaca connections produced 5 failed
-// recalibrations per tick. Re-add each exchange here only after it's both
+// recalibration. MUST stay a subset of the rebuilder's live registry —
+// listing an exchange the deployed rebuilder doesn't register makes it answer
+// HTTP 400 "unsupported exchange" on every nightly tick (no MarkFinalized on
+// failure → retried forever), one failed recalibration per connection per
+// tick. Re-add each exchange here only after it's both
 // (a) committed + deployed in the rebuilder registry and (b) confirmed to
 // honour EndEquityOverride with an MTM-walk offset that depends on endEquity.
 //
@@ -2469,9 +2465,7 @@ func (s *SyncService) finalizeEmptyRebuild(ctx context.Context, connMeta *reposi
 // rebuilder host reaches api.bybit.com directly and needs no tunnel. A key
 // IP-locked to the enclave egress will still be refused from the rebuilder.
 //
-// mexc: back in the list on 2026-08-28. It was dropped on 2026-05-28 because
-// the prod rebuilder did not register it yet; it has since 2026-07-08, and its
-// module now honours EndEquityOverride exactly like hyperliquid (calibrated
+// mexc: its module honours EndEquityOverride exactly like hyperliquid (calibrated
 // MTM walk anchored on the midnight snapshot), which is the condition (b)
 // above.
 //
@@ -2502,8 +2496,8 @@ const maxRebuildRetryDays = 7
 
 // recalibrationErrorAfterNights: one failed night is routine, a venue
 // hiccup the next night repairs. A second is raised to Error so errtrack
-// shows it before the retry window closes on it without a word (OPS-02: the
-// 2026-05-28 failures went unseen for days).
+// shows it before the retry window closes on it without a word (OPS-02:
+// failures used to go unseen for days).
 const recalibrationErrorAfterNights = 2
 
 // nightsUnfinalized counts the midnight passes a connection has been through
@@ -3555,11 +3549,10 @@ func contradictedDayOf(rebuilt, existing []*repository.Snapshot, lagged bool) (*
 // derives availableBalance from the wallet while equity is the margin balance,
 // and MT5 reports free margin against the account balance — so an account
 // sitting on an unrealized loss came out with more margin free than it owned.
-// Measured 2026-08-31: 240 MT5 rows and 90 Binance rows, every one of them off
-// by exactly the unrealized loss. A venue that genuinely lends beyond equity
-// (an MT5 credit line) is flattened to equity here too; representing that would
-// take a field of its own rather than a free-margin figure the dashboard reads
-// against equity.
+// Every offending row was off by exactly the unrealized loss. A venue that
+// genuinely lends beyond equity (an MT5 credit line) is flattened to equity
+// here too; representing that would take a field of its own rather than a
+// free-margin figure the dashboard reads against equity.
 func clampAvailableMargin(available, equity float64) float64 {
 	if available > equity {
 		return equity
@@ -3783,31 +3776,20 @@ func buildHistoricalSnapshots(
 }
 
 // isFirstSync returns true only when this connection has NEVER produced any
-// snapshot — neither via a live sync (sync_status row) nor via a historical
-// rebuild (snapshot_data rows). Without the second check, a freshly re-added
-// connection that just got 156 days of rebuilt history would still appear as
-// "first sync" on the next daily run, causing the inception-deposit convention
-// (UX-001) to fire a SECOND time and inflate today's deposits to today's full
-// equity (visible as a $5K spike at the right edge of the equity chart).
+// snapshot, live or rebuilt. It reads snapshot_data, not sync_statuses: a first
+// attempt that failed leaves a status row and no snapshot, and the first row
+// written afterwards still needs its inception deposit (UX-001). Rebuilt rows
+// count too, or a re-added connection with rebuilt history would book its
+// whole equity as a deposit a second time on the next daily run.
 //
-// Falls back to "not first" if neither repo is wired or both lookups error —
-// better to under-log than to spuriously claim "first".
+// Falls back to "not first" when the repo is not wired or the lookup errors:
+// a missed inception marker is better than a spurious deposit.
 func (s *SyncService) isFirstSync(ctx context.Context, connMeta *repository.ExchangeConnection) bool {
-	if s.syncStatus == nil {
+	if s.snapshotRepo == nil {
 		return false
 	}
-	// Primary: sync_status row presence (live sync ever completed).
-	if _, err := s.syncStatus.GetByUserExchangeLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label); err != repository.ErrNotFound {
-		return false
-	}
-	// Fallback: historical snapshots from the rebuilder already exist, so the
-	// inception deposit was set by applyInceptionDeposit — don't re-apply.
-	if s.snapshotRepo != nil {
-		if hasAny, err := s.snapshotRepo.ExistsForUserExchangeLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label); err == nil && hasAny {
-			return false
-		}
-	}
-	return true
+	hasAny, err := s.snapshotRepo.ExistsForUserExchangeLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label)
+	return err == nil && !hasAny
 }
 
 // logHistoryExpansion compares the earliest day Flex returned to the earliest

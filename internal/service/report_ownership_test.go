@@ -11,12 +11,14 @@ import (
 )
 
 type fakeReportConnections struct {
-	rows []ownershipRow
-	err  error
+	rows    []ownershipRow
+	err     error
+	meta    []*ExchangeMetadata
+	metaErr error
 }
 
 func (f *fakeReportConnections) GetExchangeMetadata(context.Context, string) ([]*ExchangeMetadata, error) {
-	return nil, nil
+	return f.meta, f.metaErr
 }
 
 func (f *fakeReportConnections) ConnectionDays(context.Context, string) (map[string]time.Time, error) {
@@ -72,7 +74,7 @@ func TestReportScopeOwnership(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			scope := connectionScope(filterSnapshotsByExcludedExchanges(snaps, tc.excluded))
-			details := s.buildExchangeDetails(context.Background(), testOwner, exchanges, scope)
+			details, _ := s.buildExchangeDetails(context.Background(), testOwner, exchanges, scope)
 			if got := ownershipOfVenue(details, "hyperliquid"); got != tc.want {
 				t.Errorf("hyperliquid = %q, want %q", got, tc.want)
 			}
@@ -103,7 +105,7 @@ func TestReportScopeCountsEveryRowOfAKey(t *testing.T) {
 func TestReportOwnershipFallsBackToUnproven(t *testing.T) {
 	snaps, _ := twoHyperliquidAccounts()
 	s := &ReportService{connSvc: &fakeReportConnections{err: errors.New("connection lookup failed")}}
-	details := s.buildExchangeDetails(context.Background(), testOwner, []string{"binance", "hyperliquid"}, connectionScope(snaps))
+	details, _ := s.buildExchangeDetails(context.Background(), testOwner, []string{"binance", "hyperliquid"}, connectionScope(snaps))
 	if got := ownershipOfVenue(details, "hyperliquid"); got != signing.OwnershipUnproven {
 		t.Errorf("hyperliquid = %q, want unproven", got)
 	}
@@ -112,9 +114,22 @@ func TestReportOwnershipFallsBackToUnproven(t *testing.T) {
 	}
 
 	bare := &ReportService{}
-	details = bare.buildExchangeDetails(context.Background(), testOwner, []string{"lighter"}, nil)
+	details, _ = bare.buildExchangeDetails(context.Background(), testOwner, []string{"lighter"}, nil)
 	if got := ownershipOfVenue(details, "lighter"); got != signing.OwnershipUnproven {
 		t.Errorf("without connections, lighter = %q", got)
+	}
+}
+
+func TestReportExchangeDetailsPaperFlag(t *testing.T) {
+	s := &ReportService{connSvc: &fakeReportConnections{meta: []*ExchangeMetadata{{Exchange: "Bybit", IsPaper: true}}}}
+	details, err := s.buildExchangeDetails(context.Background(), testOwner, []string{"bybit"}, nil)
+	if err != nil || len(details) != 1 || !details[0].IsPaper {
+		t.Fatalf("details = %+v, err = %v, want bybit signed as paper", details, err)
+	}
+
+	failing := &ReportService{connSvc: &fakeReportConnections{metaErr: errors.New("metadata lookup failed")}}
+	if details, err := failing.buildExchangeDetails(context.Background(), testOwner, []string{"bybit"}, nil); err == nil {
+		t.Fatalf("details = %+v, want an error rather than a live default", details)
 	}
 }
 

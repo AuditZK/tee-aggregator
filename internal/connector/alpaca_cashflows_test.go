@@ -35,9 +35,9 @@ func TestAlpacaGetCashflows_ReadsCapitalActivities(t *testing.T) {
 			return
 		}
 		w.Write([]byte(`[
-			{"id":"a1","activity_type":"CSD","date":"2026-08-04","net_amount":"73879.27"},
+			{"id":"a1","activity_type":"CSD","date":"2026-08-04","net_amount":"45000.15"},
 			{"id":"a2","activity_type":"CSW","date":"2026-08-20","net_amount":"-5000"},
-			{"id":"a3","activity_type":"JNLC","date":"2026-08-06","net_amount":"56430.91"},
+			{"id":"a3","activity_type":"JNLC","date":"2026-08-06","net_amount":"35000.60"},
 			{"id":"a4","activity_type":"ACATC","date":"2026-08-07","net_amount":"250.5"}
 		]`))
 	})
@@ -50,7 +50,7 @@ func TestAlpacaGetCashflows_ReadsCapitalActivities(t *testing.T) {
 		t.Fatalf("got %d flows, want 4: %+v", len(flows), flows)
 	}
 
-	want := []float64{73879.27, -5000, 56430.91, 250.5}
+	want := []float64{45000.15, -5000, 35000.60, 250.5}
 	for i, w := range want {
 		if flows[i].Amount != w {
 			t.Errorf("flow %d amount = %v, want %v", i, flows[i].Amount, w)

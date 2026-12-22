@@ -385,6 +385,10 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 		exchanges = append(exchanges, ex)
 	}
 	sort.Strings(exchanges)
+	exchangeDetails, err := s.buildExchangeDetails(ctx, req.UserUID, exchanges, scope)
+	if err != nil {
+		return nil, err
+	}
 
 	// The day a period opens on is its starting point, not one of its days.
 	periodStart := metrics.PeriodStart
@@ -417,7 +421,7 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 		BaseCurrency:     ccy,
 		BenchmarkUsed:    req.Benchmark,
 		Exchanges:        exchanges,
-		ExchangeDetails:  s.buildExchangeDetails(ctx, req.UserUID, exchanges, scope),
+		ExchangeDetails:  exchangeDetails,
 		DailyReturns:     toSigningDailyReturns(dailyReturns, snapshots, externalRebuilderDays),
 		MonthlyReturns:   toSigningMonthlyReturns(monthlyReturns),
 		VerifiedFrom:     verifiedFromOf(inPeriod, externalRebuilderDays, connectedOn),
@@ -1322,17 +1326,16 @@ func buildDefaultExchangeDetails(exchanges []string) []signing.ExchangeInfo {
 
 // buildExchangeDetails reads each venue's metadata and ownership. scope holds
 // the connection keys whose snapshots the report is computed from.
-func (s *ReportService) buildExchangeDetails(ctx context.Context, userUID string, exchanges []string, scope map[string]struct{}) []signing.ExchangeInfo {
+func (s *ReportService) buildExchangeDetails(ctx context.Context, userUID string, exchanges []string, scope map[string]struct{}) ([]signing.ExchangeInfo, error) {
 	details := buildDefaultExchangeDetails(exchanges)
 	if s.connSvc == nil || len(details) == 0 {
-		return details
+		return details, nil
 	}
 
+	// The defaults sign a paper account as live, so an unread flag stops the report.
 	metadata, err := s.connSvc.GetExchangeMetadata(ctx, userUID)
 	if err != nil {
-		if s.logger != nil {
-			s.logger.Warn("failed to load exchange metadata; using defaults", zap.Error(err))
-		}
+		return nil, fmt.Errorf("load exchange metadata: %w", err)
 	}
 	metaByExchange := make(map[string]*ExchangeMetadata, len(metadata))
 	for _, m := range metadata {
@@ -1355,7 +1358,7 @@ func (s *ReportService) buildExchangeDetails(ctx context.Context, userUID string
 		}
 		details[i].Ownership = signing.NormalizeOwnership(details[i].Name, ownershipByVenue[key])
 	}
-	return details
+	return details, nil
 }
 
 // VerifySignature checks if a report signature is valid. Uses the enclave's

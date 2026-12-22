@@ -999,12 +999,11 @@ func (i *IG) GetPositions(ctx context.Context) ([]*Position, error) {
 		// Denominated in the INSTRUMENT's currency, which is often not the
 		// account's: IG returns no per-position P&L and no conversion rate, so
 		// this cannot be expressed in account terms and Position carries no
-		// currency to say so. Measured against a live demo — a USD position on
-		// a EUR account computed -79.79 where IG reported -70.79, off by the FX
-		// rate. Correct per instrument, not summable across them. The
-		// authoritative aggregate is the account's own profitLoss, which
-		// GetBalance reports and the pipeline actually consumes; nothing reads
-		// these positions today.
+		// currency to say so. A USD position on a EUR account comes out here
+		// away from what IG reports by the FX rate. Correct per instrument, not
+		// summable across them. The authoritative aggregate is the account's own
+		// profitLoss, which GetBalance reports and the pipeline actually
+		// consumes; nothing reads these positions today.
 		unrealized := move * p.Position.Size * contractSize
 
 		positions = append(positions, &Position{

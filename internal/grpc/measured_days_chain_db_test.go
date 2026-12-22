@@ -248,6 +248,28 @@ func TestDefaultPeriodAndTimeSeriesAreOnMeasuredDays_DB(t *testing.T) {
 	}
 }
 
+// The period picker reads the whole record with a start alone, dated before any
+// account: a cap on that request would leave every report without a range.
+func TestTimeSeriesFromAStartAloneIsTheWholeRecord_DB(t *testing.T) {
+	client, snaps, _ := measuredChain(t)
+	store(t, snaps, "okx", utc("2016-03-02"), 1000, true)
+	store(t, snaps, "okx", utc("2026-02-05"), 1100, false)
+
+	series, err := client.GetSnapshotTimeSeries(context.Background(), &pb.SnapshotTimeSeriesRequest{
+		UserUid: measuredUID, StartDate: utc("2000-01-01").UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("time series: %v", err)
+	}
+	var days []string
+	for _, s := range series.Snapshots {
+		days = append(days, time.UnixMilli(s.Timestamp).UTC().Format("2006-01-02"))
+	}
+	if len(days) != 2 || days[0] != "2016-03-01" || days[1] != "2026-02-04" {
+		t.Errorf("time series = %v, want both days of the record", days)
+	}
+}
+
 // A row the live sync wrote for IBKR is told from a statement by when it was
 // written, which the stored date alone does not say.
 func TestSignedReportTellsLiveIBKRRowsFromStatements_DB(t *testing.T) {

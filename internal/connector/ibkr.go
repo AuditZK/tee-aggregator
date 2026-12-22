@@ -52,7 +52,7 @@ func LastStatementDay(now time.Time) time.Time {
 
 // statementPeriod pulls [from, to] in to weekdays. IBKR answers 1003,
 // "Statement is not available", to a period ending on a Saturday, as if none of
-// its days had a statement (seen 2026-10-27); a weekend holds no statement day,
+// its days had a statement; a weekend holds no statement day,
 // so nothing is lost. ok is false when no weekday is left.
 func statementPeriod(from, to time.Time) (time.Time, time.Time, bool) {
 	f := from.UTC()
@@ -85,7 +85,7 @@ var (
 
 	// flexTokenStates paces each Flex TOKEN. IBKR's 1018 rate limit is per
 	// token, but the cache and singleflight above are keyed token:queryID, so
-	// a user with two accounts on one token (CTO+PEA, two query IDs) raced
+	// a user with two accounts on one token (two query IDs) raced
 	// both requests into IBKR within the same millisecond, every midnight, and
 	// the loser burned a second request on its follow-up GetBalance for good
 	// measure. The gate makes the loser fail locally, instantly and typed,
@@ -118,11 +118,11 @@ const flexReportCacheTTL = 5 * time.Minute
 const flexTokenCooldown = time.Minute
 
 // A failure is not paced the same way, because IBKR counts FAILURES and not
-// just requests. On 2026-09-15 a token answering 1001 ("could not be generated
-// at this time, please try again shortly") was asked nine times in forty
-// minutes and came back 1025, "too many failed attempts, please review your
-// configuration", a code in no published IBKR table, which took a customer's
-// account off the air until the lock lifted. Taking IBKR's invitation to retry
+// just requests. A token answering 1001 ("could not be generated at this
+// time, please try again shortly") that is asked again every few minutes comes
+// back 1025, "too many failed attempts, please review your configuration", a
+// code in no published IBKR table, and the account stays off the air until the
+// lock lifts. Taking IBKR's invitation to retry
 // shortly at face value is what spent the token's credit.
 //
 // So the wait doubles after each consecutive failure, and the day has a hard
@@ -1082,8 +1082,7 @@ func (i *IBKR) GetHistoricalSnapshotsForPeriod(ctx context.Context, from, to tim
 // "Deposits/Withdrawals" (slash). This parser matched only the slash, so an
 // ordinary wire deposit under the modern spelling was dropped without a
 // trace — the equity stepped up with no recorded inflow, and the step read
-// as a trading gain (a fresh account showed a +9,758 "gain" that was its
-// own funding, 2026-08-25).
+// as a trading gain: a fresh account showed its own funding as profit.
 var flexCapitalTypes = map[string]bool{
 	"Deposits":               true,
 	"Withdrawals":            true,
@@ -1598,7 +1597,7 @@ func flexConversionRates(report []byte, base string) map[string]map[string]float
 // and whether that had to be inferred.
 //
 // The Currency field of Equity Summary is the answer when a query selects it.
-// Ours did not ask for it until 2026-09-16, so an existing account's statement
+// Ours did not always ask for it, so an older query's statement
 // is simply silent, and silence has been read as dollars: accounts that can
 // hold nothing but euros have been served in dollars.
 //

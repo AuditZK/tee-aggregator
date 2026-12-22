@@ -452,7 +452,7 @@ func (s *Server) handleAdminReconstruct(w http.ResponseWriter, r *http.Request) 
 // handleAdminReconstructDeep extends a connection's history back to a date
 // older than its venue's rolling window, a month per statement.
 //
-// Usage: POST /api/v1/admin/reconstruct-deep?user_uid=X&exchange=ibkr&label=Y&from=2022-10-11[&dry_run=1][&rewrite=1]
+// Usage: POST /api/v1/admin/reconstruct-deep?user_uid=X&exchange=ibkr&label=Y&from=2024-01-02[&dry_run=1][&rewrite=1]
 //
 // A dry run answers with the days instead of writing them, for the same reason
 // as handleAdminReconstruct's. rewrite reads through yesterday, over the
@@ -847,7 +847,7 @@ func (s *Server) recounter() activityRecounter {
 // connector's current reading of its fills. Equity and flows are never
 // touched. A dry run unless apply=1.
 //
-// Usage: POST /api/v1/admin/recount-activity?user_uid=X&exchange=bybit&label=Y&from=2026-09-13&to=2026-10-06[&apply=1]
+// Usage: POST /api/v1/admin/recount-activity?user_uid=X&exchange=bybit&label=Y&from=2024-01-02&to=2024-02-01[&apply=1]
 func (s *Server) handleAdminRecountActivity(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST only"})
@@ -915,7 +915,7 @@ func (s *Server) freeMarginRewriter() freeMarginRewriter {
 // unless apply=1; apply writes the numbers of the last dry run of the same
 // connection and window (12 hours), without calling the rebuilder again.
 //
-// Usage: POST /api/v1/admin/rewrite-free-margin?user_uid=X&exchange=binance&label=Y&from=2026-08-29&to=2026-11-19[&apply=1]
+// Usage: POST /api/v1/admin/rewrite-free-margin?user_uid=X&exchange=binance&label=Y&from=2024-01-02&to=2024-02-01[&apply=1]
 func (s *Server) handleAdminRewriteFreeMargin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST only"})

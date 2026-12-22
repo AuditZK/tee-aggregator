@@ -36,9 +36,9 @@ func TestOKXEquityAndTradesLandInOneBucket(t *testing.T) {
 	}
 
 	equityBucket := agg.getOrCreateMarket(primaryMarketType("okx"))
-	equityBucket.equity = 39142.95
+	equityBucket.equity = 25000.45
 
-	if tradeBucket.equity != 39142.95 {
+	if tradeBucket.equity != 25000.45 {
 		t.Fatal("OKX equity filed in a different bucket than its trades — spot holds equity with no trades, swap trades with no equity")
 	}
 }

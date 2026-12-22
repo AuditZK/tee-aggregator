@@ -6,8 +6,8 @@ import (
 )
 
 // An IBKR contract is quoted per underlying unit and traded in contracts, so
-// Price * Quantity is the value divided by the multiplier. One customer's
-// options day reached the dashboard at one hundredth of its size, and read as
+// Price * Quantity is the value divided by the multiplier. Without it an
+// options day reaches the dashboard at one hundredth of its size, and reads as
 // a handful of trades producing a large profit out of nothing.
 func TestParseTradesFromReport_ContractMultiplier(t *testing.T) {
 	report := []byte(`<FlexQueryResponse>
@@ -15,8 +15,8 @@ func TestParseTradesFromReport_ContractMultiplier(t *testing.T) {
     <FlexStatement>
       <Trades>
         <Trade tradeID="1" symbol="TESTX 260731C00100000" buySell="SELL"
-               tradePrice="29.42" quantity="-69" multiplier="100"
-               ibCommission="-84.6" currency="USD" dateTime="20260730;143000"
+               tradePrice="12.5" quantity="-40" multiplier="100"
+               ibCommission="-20" currency="USD" dateTime="20260730;143000"
                assetCategory="OPT" fifoPnlRealized="5000" />
         <Trade tradeID="2" symbol="TESTX" buySell="BUY"
                tradePrice="150" quantity="10"
@@ -42,7 +42,7 @@ func TestParseTradesFromReport_ContractMultiplier(t *testing.T) {
 	if opt.Multiplier != 100 {
 		t.Fatalf("option multiplier: got %v, want 100", opt.Multiplier)
 	}
-	if got, want := opt.Notional(), 29.42*69*100; got != want {
+	if got, want := opt.Notional(), 12.5*40*100; got != want {
 		t.Fatalf("option notional: got %v, want %v", got, want)
 	}
 	if opt.MarketType != MarketOptions {
@@ -64,8 +64,8 @@ func TestParseTradesFromReport_ContractMultiplier(t *testing.T) {
 // field. Without it the value is the pre-fix one rather than a zero that would
 // erase the day's volume outright.
 func TestTradeNotional_WithoutAMultiplier(t *testing.T) {
-	tr := &Trade{Price: 29.42, Quantity: 69}
-	if got, want := tr.Notional(), 29.42*69; got != want {
+	tr := &Trade{Price: 12.5, Quantity: 40}
+	if got, want := tr.Notional(), 12.5*40; got != want {
 		t.Fatalf("notional: got %v, want %v", got, want)
 	}
 }
@@ -73,24 +73,24 @@ func TestTradeNotional_WithoutAMultiplier(t *testing.T) {
 func TestAggregateFlexTradesByDate_CountsContractValue(t *testing.T) {
 	day := time.Date(2026, 7, 30, 14, 30, 0, 0, time.UTC)
 	byDate := aggregateFlexTradesByDate([]*Trade{
-		{Side: "sell", Price: 29.42, Quantity: 69, Multiplier: 100, Timestamp: day},
+		{Side: "sell", Price: 12.5, Quantity: 40, Multiplier: 100, Timestamp: day},
 		{Side: "buy", Price: 150, Quantity: 10, Timestamp: day.Add(time.Hour)},
 	})
 
 	d := byDate["20260730"]
-	if got, want := d.shortVolume, 29.42*69*100; got != want {
+	if got, want := d.shortVolume, 12.5*40*100; got != want {
 		t.Fatalf("short volume: got %v, want %v", got, want)
 	}
 	if got, want := d.longVolume, 1500.0; got != want {
 		t.Fatalf("long volume: got %v, want %v", got, want)
 	}
-	if got, want := d.volume, 29.42*69*100+1500; got != want {
+	if got, want := d.volume, 12.5*40*100+1500; got != want {
 		t.Fatalf("total volume: got %v, want %v", got, want)
 	}
 }
 
-// Every Flex query built from our setup guide before 2026-09-16 omits the
-// Multiplier field, so the statement of an existing customer carries no
+// A Flex query built from an older version of our setup guide omits the
+// Multiplier field, so its statement carries no
 // attribute at all. Waiting for each of them to edit their query would leave
 // the figure wrong for as long as they never do.
 func TestParseTradesFromReport_OptionWithoutTheAttribute(t *testing.T) {

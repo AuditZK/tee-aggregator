@@ -337,7 +337,7 @@ func (h *Hyperliquid) fetchSpotPriceMap(ctx context.Context) (map[string]float64
 // QUANTITIES with no price at all).
 //
 // Stablecoins contribute total − hold: USDC reserved as perp collateral is
-// already inside marginSummary.accountValue (incident 2026-05-24), so only
+// already inside marginSummary.accountValue, so only
 // the unreserved portion may be added. Every other token contributes its FULL
 // amount at its USDC mid price — token holdings are never part of
 // accountValue, and a token sitting in an open spot order is still owned.

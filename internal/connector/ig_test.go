@@ -182,18 +182,18 @@ func TestIGParseTime(t *testing.T) {
 	}
 }
 
-// Replays a payload captured from a live demo account: a long Crypto 10 Index
-// CFD, priced in USD on a EUR account.
+// A payload in IG's own shape: a long Crypto 10 Index CFD, priced in USD on a
+// EUR account.
 //
 // Two things it pins. The mark-to-market is computed against the bid for a
 // long, and against the level the position actually opened at — getting either
 // wrong is invisible in a synthetic fixture where the numbers are round. And
-// the result is in the INSTRUMENT's currency: IG reported -70.79 on the
-// account for what computes to -79.79 here, the two differing by the EUR/USD
-// rate. Position carries no currency, so this figure is per-instrument only
-// and must never be summed across them — the account's own profitLoss is the
-// aggregate, and it is what the pipeline reads.
-func TestIGPositionMathMatchesLiveCapture(t *testing.T) {
+// the result is in the INSTRUMENT's currency: what IG reports on the account
+// for the same position differs from it by the EUR/USD rate. Position carries
+// no currency, so this figure is per-instrument only and must never be summed
+// across them — the account's own profitLoss is the aggregate, and it is what
+// the pipeline reads.
+func TestIGPositionMathIsPerInstrument(t *testing.T) {
 	ig := newIGTest(t, true, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/session":
@@ -202,10 +202,10 @@ func TestIGPositionMathMatchesLiveCapture(t *testing.T) {
 			fmt.Fprint(w, igTestAccountsJSON)
 		case "/positions":
 			fmt.Fprint(w, `{"positions":[{
-				"position":{"contractSize":1.0,"dealId":"DIAAAAX4C4YUDAC","size":1.0,
-					"direction":"BUY","level":13072.18,"currency":"USD"},
+				"position":{"contractSize":1.0,"dealId":"DIAAAAEXAMPLE01","size":1.0,
+					"direction":"BUY","level":10050.25,"currency":"USD"},
 				"market":{"instrumentName":"Crypto 10 Index","instrumentType":"CURRENCIES",
-					"bid":12992.39,"offer":13072.39}
+					"bid":9975.5,"offer":10055.5}
 			}]}`)
 		}
 	})
@@ -219,15 +219,15 @@ func TestIGPositionMathMatchesLiveCapture(t *testing.T) {
 	}
 
 	p := positions[0]
-	if p.Side != "long" || p.Size != 1 || p.EntryPrice != 13072.18 {
-		t.Fatalf("position = %+v, want long/1/13072.18", p)
+	if p.Side != "long" || p.Size != 1 || p.EntryPrice != 10050.25 {
+		t.Fatalf("position = %+v, want long/1/10050.25", p)
 	}
 	// A long exits at the bid, so that is what it marks against.
-	if p.MarkPrice != 12992.39 {
-		t.Fatalf("MarkPrice = %v, want the bid 12992.39", p.MarkPrice)
+	if p.MarkPrice != 9975.5 {
+		t.Fatalf("MarkPrice = %v, want the bid 9975.5", p.MarkPrice)
 	}
-	if diff := p.UnrealizedPnL - -79.79; diff > 1e-9 || diff < -1e-9 {
-		t.Fatalf("UnrealizedPnL = %v, want -79.79 (instrument currency)", p.UnrealizedPnL)
+	if diff := p.UnrealizedPnL - -74.75; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("UnrealizedPnL = %v, want -74.75 (instrument currency)", p.UnrealizedPnL)
 	}
 	// IG types this crypto index as CURRENCIES; the account holds a CFD.
 	if p.MarketType != MarketCFD {

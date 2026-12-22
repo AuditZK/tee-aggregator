@@ -97,8 +97,8 @@ type Config struct {
 	// ENCLAVE_JWT_EXPECTED_ISSUER.
 	JWTExpectedIssuer string
 
-	// RebuilderServiceURL points at the history-rebuilder-service (lives in
-	// track_record_site/history-rebuilder-service). The enclave POSTs a job
+	// RebuilderServiceURL points at the history-rebuilder-service. The
+	// enclave POSTs a job
 	// here on connection creation for non-IBKR exchanges (Hyperliquid &
 	// future crypto), passing the decrypted credentials to a NON-ZK service.
 	// Empty = no-op (dev environments without the rebuilder, IBKR-only

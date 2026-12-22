@@ -122,7 +122,7 @@ func TestKrakenGetBalance_PricesUSDBaseFiatByInversion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 8000 CHF / 0.80 = 10,000 USD, plus 100 USD.
+	// Synthetic: 8000 CHF / 0.80 = 10,000 USD, plus 100 USD.
 	if b.Equity < 10099.99 || b.Equity > 10100.01 {
 		t.Errorf("equity = %v, want 10100 (CHF priced by inverting USDCHF)", b.Equity)
 	}

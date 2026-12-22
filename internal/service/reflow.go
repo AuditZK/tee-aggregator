@@ -51,6 +51,10 @@ func (s *SyncService) ReflowCashflows(ctx context.Context, userUID, exchange, la
 	if err := checkReflowWindow(from, to); err != nil {
 		return nil, err
 	}
+	// Its live rows carry flows inferred from the balance, which the ledger alone would erase.
+	if isBalanceReconciled(exchange) {
+		return nil, fmt.Errorf("reflow: %s flows are reconciled from the balance, not the ledger", exchange)
+	}
 	connMeta, fetcher, accountCurrency, err := s.reflowSource(ctx, userUID, exchange, label)
 	if err != nil {
 		return nil, err

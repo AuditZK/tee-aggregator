@@ -78,9 +78,9 @@ func (s *ConnectionService) SetFactory(f *connector.Factory) {
 // only sends false for mt5". The cTrader OAuth callback sends nothing at all,
 // so it defaulted to false and the whole hook was skipped: a new cTrader
 // connection had no snapshot, no sync_statuses row and no status anywhere in
-// the admin until the 00:00 UTC pass. That is exactly the cold-start incident
-// of 2026-08-04 this hook was added to fix, re-entered through a different
-// door. Taking a snapshot is not credential egress, so nothing gates it.
+// the admin until the 00:00 UTC pass. That is exactly the cold-start defect
+// this hook was added to fix, re-entered through a different door. Taking a
+// snapshot is not credential egress, so nothing gates it.
 //
 // The hook receives a fresh background context (the request context is
 // cancelled by the time the goroutine runs), and whether the history rebuild
@@ -393,7 +393,7 @@ func (s *ConnectionService) logConnectionCreated(conn *repository.ExchangeConnec
 //
 // Both hooks share ONE goroutine so their order is preserved: the snapshot the
 // sync writes is the equity anchor the rebuild dispatch reads
-// (EndEquityOverride, 2026-08-04).
+// (EndEquityOverride).
 func (s *ConnectionService) dispatchPostCreateHooks(userUID, exchange, label string, rebuild bool) {
 	runRebuild := rebuild && s.postCreateRebuildHook != nil
 	if s.postCreateSyncHook == nil && !runRebuild {

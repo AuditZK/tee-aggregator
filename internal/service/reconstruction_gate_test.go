@@ -157,13 +157,13 @@ func TestContradictedDay_IgnoresRowsTheExternalRebuilderWrote(t *testing.T) {
 // at their own date's rate.
 func ibkrLaggedDays() (rebuilt, stored []*repository.Snapshot) {
 	rebuilt = []*repository.Snapshot{
-		storedRow("2026-08-27", 16452.76*1.1650, "EUR", 1.1650),
-		storedRow("2026-08-28", 16663.29*1.1656, "EUR", 1.1656),
+		storedRow("2026-08-27", 10400.50*1.1650, "EUR", 1.1650),
+		storedRow("2026-08-28", 10533.58*1.1656, "EUR", 1.1656),
 		storedRow("2026-08-31", 16357.00*1.1589, "EUR", 1.1589),
 	}
 	stored = []*repository.Snapshot{
-		storedRow("2026-08-28", 16452.76*1.1656, "EUR", 1.1656),
-		storedRow("2026-08-31", 16663.29*1.1589, "EUR", 1.1589),
+		storedRow("2026-08-28", 10400.50*1.1656, "EUR", 1.1656),
+		storedRow("2026-08-31", 10533.58*1.1589, "EUR", 1.1589),
 	}
 	return rebuilt, stored
 }
@@ -190,7 +190,7 @@ func TestContradictedDayOf_DayBeforeIsByDate(t *testing.T) {
 // A row a former reconstruction wrote holds its own date's close: still a match.
 func TestContradictedDayOf_RowHoldingItsOwnStatementStillReproduces(t *testing.T) {
 	rebuilt, _ := ibkrLaggedDays()
-	stored := []*repository.Snapshot{storedRow("2026-08-28", 16663.29*1.1656, "EUR", 1.1656)}
+	stored := []*repository.Snapshot{storedRow("2026-08-28", 10533.58*1.1656, "EUR", 1.1656)}
 	if _, _, bad := contradictedDayOf(rebuilt, stored, true); bad {
 		t.Fatal("a day holding its own statement was rejected")
 	}
@@ -204,7 +204,7 @@ func TestContradictedDayOf_LagStillRejectsAnotherAccount(t *testing.T) {
 	if _, _, bad := contradictedDayOf(rebuilt, other, true); !bad {
 		t.Fatal("a day matching neither statement passed")
 	}
-	twoBack := []*repository.Snapshot{storedRow("2026-08-31", 16452.76*1.1589, "EUR", 1.1589)}
+	twoBack := []*repository.Snapshot{storedRow("2026-08-31", 10400.50*1.1589, "EUR", 1.1589)}
 	if _, _, bad := contradictedDayOf(rebuilt, twoBack, true); !bad {
 		t.Fatal("a day holding the statement two days back passed")
 	}
@@ -213,8 +213,8 @@ func TestContradictedDayOf_LagStillRejectsAnotherAccount(t *testing.T) {
 // Stated in the same currency, two rows are compared in it: Friday's close
 // converted at Monday's rate is still Friday's close.
 func TestContradictedDayOf_ComparesInTheStampedCurrency(t *testing.T) {
-	rebuilt := []*repository.Snapshot{storedRow("2026-08-28", 16663.29*1.1656, "EUR", 1.1656)}
-	stored := []*repository.Snapshot{storedRow("2026-08-28", 16663.29*1.1589, "EUR", 1.1589)}
+	rebuilt := []*repository.Snapshot{storedRow("2026-08-28", 10533.58*1.1656, "EUR", 1.1656)}
+	stored := []*repository.Snapshot{storedRow("2026-08-28", 10533.58*1.1589, "EUR", 1.1589)}
 	if _, _, bad := contradictedDayOf(rebuilt, stored, false); bad {
 		t.Fatal("one EUR balance at two rates was read as two accounts")
 	}

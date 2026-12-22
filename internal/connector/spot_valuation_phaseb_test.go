@@ -15,9 +15,8 @@ import (
 // everywhere and is the whole point of this file: a wallet holding 1 BTC and
 // no stablecoin must not report an equity of zero.
 //
-// The ticker payload shapes below were captured from the live public
-// endpoints on 2026-08-27 — including the two that send bare numbers where
-// everyone else quotes them.
+// The ticker payload shapes below follow the live public endpoints —
+// including the two that send bare numbers where everyone else quotes them.
 
 const btcPrice = 78744.53
 

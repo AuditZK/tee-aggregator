@@ -753,10 +753,9 @@ func TestReconstructHistory_NonProviderDispatchesToRebuilder(t *testing.T) {
 
 // An exchange outside externalRebuilderExchanges must never be dispatched: the
 // call can only answer HTTP 400, so it would ship plaintext credentials out of
-// the enclave for nothing. The gate was added after an okx connect did exactly
-// that live (2026-07-20); okx has since been validated and added to the list,
-// so the guard is exercised with an exchange still outside it (kraken joined
-// on 2026-08-28; kucoin has no module).
+// the enclave for nothing. okx has since been validated and added to the
+// list, so the guard is exercised with an exchange still outside it (kucoin
+// has no module).
 func TestReconstructHistory_UnsupportedExchangeNeverReachesRebuilder(t *testing.T) {
 	var hits int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

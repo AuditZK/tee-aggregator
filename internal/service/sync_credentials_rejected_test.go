@@ -12,12 +12,12 @@ import (
 	"github.com/trackrecord/enclave/internal/repository"
 )
 
-// The raw errors the connectors produced in prod for credentials their
-// broker had stopped accepting (enclave logs, 2026-12-17).
+// The raw errors the connectors produce for credentials their broker has
+// stopped accepting.
 func TestIsCredentialRejection_VendorRefusals(t *testing.T) {
 	for _, raw := range []string{
 		"flex request failed: 1012 - Token has expired.",
-		"statement to 2026-12-16: flex request failed: 1015 - Token is invalid.",
+		"statement to 2024-01-02: flex request failed: 1015 - Token is invalid.",
 		`fetch ig accounts: ig session HTTP 400: {"errorCode":"error.security.invalid-details"}`,
 		`alpaca API error: HTTP 401: {"message": "unauthorized."}`,
 		"tastytrade: sign-in refused, invalid credentials (401 invalid_grant)",
@@ -43,7 +43,7 @@ func TestIsCredentialRejection_VendorRefusals(t *testing.T) {
 // replace a credential must never come from one of them.
 func TestIsCredentialRejection_LeavesAmbiguousFailuresAlone(t *testing.T) {
 	for _, raw := range []string{
-		"transient connector error: shared flex token cooling down (retry after ~Dec 17 06:30 UTC)",
+		"transient connector error: shared flex token cooling down (retry after ~Jan 03 06:30 UTC)",
 		"transient connector error: flex request failed: 1001 - Statement could not be generated at this time.",
 		"flex request failed: 1018 - Too many requests have been made from this token.",
 		"flex request failed: 1013 - IP restriction",
