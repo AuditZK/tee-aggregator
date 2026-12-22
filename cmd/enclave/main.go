@@ -385,6 +385,16 @@ func main() {
 				)
 			}
 		})
+		connSvc.SetReconnectSyncHook(func(ctx context.Context, userUID, exchange, label string) {
+			if r := syncSvc.SyncConnectionOnReconnect(ctx, userUID, exchange, label); r != nil && r.Error != "" {
+				logger.Warn("sync after reconnect failed; daily pass will retry",
+					zap.String("user_uid", userUID),
+					zap.String("exchange", exchange),
+					zap.String("label", label),
+					zap.String("error", r.Error),
+				)
+			}
+		})
 
 		// Historical backfill on connection creation, behind the explicit
 		// opt-in (SEC-ZK-001/SEC-08). For IBKR the rebuild runs in-enclave

@@ -310,6 +310,32 @@ func (r *ConnectionRepo) RebindCredentials(ctx context.Context, connID string, o
 	return tag.RowsAffected() == 1, nil
 }
 
+// ReplaceCredentials writes new ciphertexts and their hash on an active row.
+// The ownership proof is dropped: it vouched for the previous credentials.
+func (r *ConnectionRepo) ReplaceCredentials(ctx context.Context, connID string, bound StoredCredentials, credentialsHash string) error {
+	if !r.IsTSSchema(ctx) {
+		return errors.New("replace credentials: production schema only")
+	}
+	hasCredHash, _, _, _, _ := r.getCapabilityFlags(ctx)
+	args := []any{bound.APIKey, bound.APISecret, bound.Passphrase, time.Now().UTC(), connID}
+	hashSet := ""
+	if hasCredHash {
+		hashSet = `, "credentialsHash" = $6`
+		args = append(args, credentialsHash)
+	}
+	tag, err := r.pool.Exec(ctx, `UPDATE exchange_connections
+		SET "encryptedApiKey" = $1, "encryptedApiSecret" = $2, "encryptedPassphrase" = NULLIF($3, ''),
+		    "updatedAt" = $4`+hashSet+clearOwnershipSet(true, r.HasOwnershipCols(ctx))+`
+		WHERE id = $5 AND "isActive" = true`, args...)
+	if err != nil {
+		return fmt.Errorf("replace credentials: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // StoredCredentials are a row's three ciphertext columns as stored.
 type StoredCredentials struct {
 	APIKey, APISecret, Passphrase string

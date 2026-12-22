@@ -847,6 +847,47 @@ func (s *SyncService) SyncConnectionOnConnect(ctx context.Context, userUID, exch
 	return result
 }
 
+// SyncConnectionOnReconnect runs after an existing connection took new
+// credentials. A day that already has its row keeps it, or retyping a key
+// would choose when the day is measured (isManualSyncAllowed); only the
+// failure the new credentials answer is then cleared.
+func (s *SyncService) SyncConnectionOnReconnect(ctx context.Context, userUID, exchange, label string) *SyncResult {
+	result := &SyncResult{UserUID: userUID, Exchange: exchange, Label: label}
+	_, err := s.snapshotRepo.GetByUserExchangeLabelAndDate(ctx, userUID, exchange, label, calendarDay(time.Now().UTC()))
+	if errors.Is(err, repository.ErrNotFound) {
+		return s.SyncConnectionOnConnect(ctx, userUID, exchange, label, false)
+	}
+	if err != nil {
+		result.Error = egressSyncError("read today's snapshot", err)
+		return result
+	}
+	result.Skipped = true
+	if err := s.clearSyncFailure(ctx, userUID, exchange, label); err != nil {
+		result.Error = egressSyncError("clear sync failure", err)
+	}
+	return result
+}
+
+// clearSyncFailure ends a recorded failure without a sync: the stamps of the
+// pass that wrote the last row stay, since the next read resumes from them.
+func (s *SyncService) clearSyncFailure(ctx context.Context, userUID, exchange, label string) error {
+	if s.syncStatus == nil {
+		return nil
+	}
+	st, err := s.syncStatus.GetByUserExchangeLabel(ctx, userUID, exchange, label)
+	if errors.Is(err, repository.ErrNotFound) || (err == nil && st.Status != "error") {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read sync status: %w", err)
+	}
+	if err := s.syncStatus.UpdateStatus(ctx, userUID, exchange, label, "completed", ""); err != nil {
+		return fmt.Errorf("update sync status: %w", err)
+	}
+	s.notifyAnalyticsAsync(userUID, "connection reconnected")
+	return nil
+}
+
 func (s *SyncService) syncConnectionByLabel(ctx context.Context, userUID, exchange, label string) *SyncResult {
 	conn, err := s.connSvc.GetActiveConnectionByLabel(ctx, userUID, exchange, label)
 	if err != nil {

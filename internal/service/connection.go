@@ -50,6 +50,9 @@ type ConnectionService struct {
 	// postCreateRebuildHook fires only when the caller opted into a history
 	// rebuild (SEC-ZK-001 / SEC-08). Nil = no-op.
 	postCreateRebuildHook func(ctx context.Context, userUID, exchange, label string)
+	// reconnectSyncHook fires after an existing connection took new
+	// credentials. Nil = no-op.
+	reconnectSyncHook func(ctx context.Context, userUID, exchange, label string)
 	// logger is optional; when nil, transient-validation warnings are silent.
 	logger *zap.Logger
 	// connectorFor stands in for factory.Create in tests. Nil = the factory.
@@ -99,6 +102,12 @@ func (s *ConnectionService) SetPostCreateSyncHook(fn func(ctx context.Context, u
 // nightly recalibration can scope its egress the same way (SEC-08).
 func (s *ConnectionService) SetPostCreateRebuildHook(fn func(ctx context.Context, userUID, exchange, label string)) {
 	s.postCreateRebuildHook = fn
+}
+
+// SetReconnectSyncHook registers the callback that runs once an existing
+// connection took new credentials, on a fresh background context.
+func (s *ConnectionService) SetReconnectSyncHook(fn func(ctx context.Context, userUID, exchange, label string)) {
+	s.reconnectSyncHook = fn
 }
 
 // SetLogger attaches a zap logger for non-fatal diagnostic events (e.g. saving
@@ -158,7 +167,7 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 		if isOAuthExchange(normalizedExchange) {
 			return s.reauthorizeOAuthConnection(ctx, existing, req, normalizedExchange)
 		}
-		return fmt.Errorf("%w: %s", ErrConnectionAlreadyExists, ExistingConnectionNoopMessage)
+		return s.replaceAccountScopedCredentials(ctx, existing, req, normalizedExchange)
 	}
 
 	if err := s.precheckPlace(ctx, req, normalizedExchange, normalizedLabel); err != nil {
@@ -425,6 +434,12 @@ func (s *ConnectionService) dispatchPostCreateHooks(userUID, exchange, label str
 	}()
 }
 
+func (s *ConnectionService) dispatchReconnectHook(conn *repository.ExchangeConnection) {
+	if s.reconnectSyncHook != nil {
+		go s.reconnectSyncHook(context.Background(), conn.UserUID, conn.Exchange, conn.Label)
+	}
+}
+
 // reauthorizeOAuthConnection replaces the stored tokens of an ACTIVE OAuth
 // connection with the ones the user just obtained, instead of refusing the
 // call as a duplicate (C3). The new tokens are validated first: an
@@ -502,10 +517,10 @@ func (s *ConnectionService) reauthorizeOAuthConnection(
 		)
 	}
 
-	// Take a fresh snapshot straight away: re-authorizing exists to end an
-	// outage, and the sync_statuses row it writes is what clears the failure
-	// the user came here to fix. No rebuild — nothing was newly connected.
-	s.dispatchPostCreateHooks(existing.UserUID, existing.Exchange, existing.Label, false)
+	// Re-authorizing exists to end an outage: the day it cost is measured
+	// straight away and the failure the user came here to fix is cleared.
+	// No rebuild: nothing was newly connected.
+	s.dispatchReconnectHook(existing)
 	return nil
 }
 
