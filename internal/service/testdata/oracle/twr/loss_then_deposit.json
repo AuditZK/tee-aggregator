@@ -1,0 +1,9 @@
+{
+  "description": "A losing day followed by a top-up.",
+  "rows": [
+    {"date": "2026-01-01", "exchange": "bybit", "label": "acct", "equity": 10000, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-02", "exchange": "bybit", "label": "acct", "equity": 9800, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-03", "exchange": "bybit", "label": "acct", "equity": 13938, "deposits": 4000, "withdrawals": 0},
+    {"date": "2026-01-04", "exchange": "bybit", "label": "acct", "equity": 13798.62, "deposits": 0, "withdrawals": 0}
+  ]
+}
