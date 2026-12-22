@@ -134,7 +134,7 @@ func (s *Server) Start(ctx context.Context) error {
 	// Gated routes: carry user data or mutate state. Must go through jwtRequired
 	// when ENCLAVE_JWT_SECRET is set (SEC-002). In dev mode, jwtRequired logs
 	// a warning and passes the request through.
-	mux.HandleFunc("/api/v1/credentials/connect", credRateLimiter.Middleware(s.jwtRequired(s.handler.ConnectCredentials)))
+	mux.HandleFunc("/api/v1/credentials/connect", credRateLimiter.Middleware(s.connectJWTRequired(s.handler.ConnectCredentials)))
 
 	// Portfolios: the JWT is the only source of the user (see Handler.Portfolios).
 	mux.HandleFunc(portfoliosPath, s.jwtRequired(s.handler.Portfolios))
@@ -1001,6 +1001,16 @@ func extendWriteDeadline(w http.ResponseWriter, d time.Duration) {
 //   - injects the verified `sub` into the request context via auth.WithUserUID
 //     so downstream handlers can prefer the JWT-asserted UID over body fields.
 func (s *Server) jwtRequired(next http.HandlerFunc) http.HandlerFunc {
+	return s.jwtRequiredWith("", next)
+}
+
+// connectJWTRequired is jwtRequired for the credential-connect route, the only
+// one the terminal's token opens.
+func (s *Server) connectJWTRequired(next http.HandlerFunc) http.HandlerFunc {
+	return s.jwtRequiredWith(auth.ConnectAudience, next)
+}
+
+func (s *Server) jwtRequiredWith(alsoAudience string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if len(s.jwtSecret) == 0 {
 			s.logger.Warn("REST JWT auth skipped (ENCLAVE_JWT_SECRET not set)",
@@ -1028,6 +1038,7 @@ func (s *Server) jwtRequired(next http.HandlerFunc) http.HandlerFunc {
 
 		claims, err := auth.VerifyHS256WithOptions(tokenStr, s.jwtSecret, auth.VerifyOptions{
 			ExpectedIssuer: s.jwtExpectedIssuer,
+			AlsoAudience:   alsoAudience,
 		})
 		if err != nil {
 			s.logger.Warn("REST JWT verification failed",
@@ -1040,7 +1051,7 @@ func (s *Server) jwtRequired(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
-		r = r.WithContext(auth.WithUserUID(r.Context(), claims.Sub))
+		r = r.WithContext(auth.WithPlaces(auth.WithUserUID(r.Context(), claims.Sub), claims.Places))
 		next(w, r)
 	}
 }

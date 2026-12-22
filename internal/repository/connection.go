@@ -87,6 +87,8 @@ type ConnectionRepo struct {
 	hasLabelAccountsTable    bool
 	hasLabelWatchCols        bool
 	hasOwnershipCols         bool
+	hasLabelFloorsTable      bool
+	hasSnapshotLabelCol      bool
 	isTSSchema               bool // true = TS Prisma camelCase columns
 }
 
@@ -112,6 +114,10 @@ func (r *ConnectionRepo) IsTSSchema(ctx context.Context) bool {
 
 // Create inserts a new exchange connection
 func (r *ConnectionRepo) Create(ctx context.Context, conn *ExchangeConnection) error {
+	return r.create(ctx, r.pool, conn)
+}
+
+func (r *ConnectionRepo) create(ctx context.Context, q rowQuerier, conn *ExchangeConnection) error {
 	now := time.Now().UTC()
 	conn.CreatedAt = now
 	conn.UpdatedAt = now
@@ -123,7 +129,7 @@ func (r *ConnectionRepo) Create(ctx context.Context, conn *ExchangeConnection) e
 	hasCredHash, hasSyncMins, hasExclude, hasKYCLevel, hasIsPaper := r.getCapabilityFlags(ctx)
 
 	if r.isTSSchema {
-		return r.createTS(ctx, conn, hasCredHash, hasSyncMins, hasExclude, hasKYCLevel, hasIsPaper)
+		return r.createTS(ctx, q, conn, hasCredHash, hasSyncMins, hasExclude, hasKYCLevel, hasIsPaper)
 	}
 
 	columns := []string{
@@ -178,7 +184,7 @@ func (r *ConnectionRepo) Create(ctx context.Context, conn *ExchangeConnection) e
 		strings.Join(placeholders, ", "),
 	)
 
-	err := r.pool.QueryRow(ctx, query, args...).Scan(&conn.ID)
+	err := q.QueryRow(ctx, query, args...).Scan(&conn.ID)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -204,6 +210,7 @@ func (r *ConnectionRepo) Create(ctx context.Context, conn *ExchangeConnection) e
 // fix on this branch). See aes.go DecryptTSFormat for the layout contract.
 func (r *ConnectionRepo) createTS(
 	ctx context.Context,
+	q rowQuerier,
 	conn *ExchangeConnection,
 	hasCredHash, hasSyncMins, hasExclude, hasKYCLevel, hasIsPaper bool,
 ) error {
@@ -269,7 +276,7 @@ func (r *ConnectionRepo) createTS(
 		strings.Join(placeholders, ", "),
 	)
 
-	if err := r.pool.QueryRow(ctx, query, args...).Scan(&conn.ID); err != nil {
+	if err := q.QueryRow(ctx, query, args...).Scan(&conn.ID); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			return ErrAlreadyExists
@@ -1002,6 +1009,15 @@ func (r *ConnectionRepo) getCapabilityFlags(ctx context.Context) (hasCredentials
 	}
 	labelAccountsTable := probeLabel("accounts")
 	labelWatchCols := probeLabel("watched_since") && probeLabel("last_read_at")
+	probeTable := func(table, column string) bool {
+		exists, err := r.columnExists(ctx, table, column)
+		if err != nil {
+			probeFailed = true
+		}
+		return exists
+	}
+	labelFloorsTable := probeTable("label_history_floors", "floor")
+	snapshotLabelCol := probeTable("snapshot_data", "label")
 	ownershipCols := probe(r.colName("ownership_proved_at")) && probe(r.colName("ownership_method"))
 
 	r.hasCredentialsHashCol = credHashCol
@@ -1016,6 +1032,8 @@ func (r *ConnectionRepo) getCapabilityFlags(ctx context.Context) (hasCredentials
 	r.hasLabelAccountsTable = labelAccountsTable
 	r.hasLabelWatchCols = labelWatchCols
 	r.hasOwnershipCols = ownershipCols
+	r.hasLabelFloorsTable = labelFloorsTable
+	r.hasSnapshotLabelCol = snapshotLabelCol
 	r.capabilitiesLoaded = !probeFailed
 
 	return r.hasCredentialsHashCol, r.hasSyncIntervalMinsCol, r.hasExcludeFromReportCol, r.hasKYCLevelCol, r.hasIsPaperCol
@@ -1478,13 +1496,14 @@ func (r *ConnectionRepo) ForgetLabelAccounts(ctx context.Context, userUID, excha
 }
 
 // BrokerAccountsByUser returns, for each active pinned connection of a user on
-// an exchange, its label and account fingerprints.
-func (r *ConnectionRepo) BrokerAccountsByUser(ctx context.Context, userUID, exchange string) (map[string]string, error) {
+// an exchange, and each paused one when asked, its label and account
+// fingerprints.
+func (r *ConnectionRepo) BrokerAccountsByUser(ctx context.Context, userUID, exchange string, paused bool) (map[string]string, error) {
 	out := map[string]string{}
 	if !r.HasBrokerAccountsCol(ctx) {
 		return out, nil
 	}
-	rows, err := r.pool.Query(ctx, brokerAccountsByUserQuery(r.qcol("user_uid"), r.qcol("is_active"), r.qcol("broker_accounts")), userUID, exchange)
+	rows, err := r.pool.Query(ctx, brokerAccountsByUserQuery(r.qcol("user_uid"), r.qcol("is_active"), r.qcol("broker_accounts")), userUID, exchange, paused)
 	if err != nil {
 		return nil, fmt.Errorf("list broker accounts: %w", err)
 	}
@@ -1501,7 +1520,7 @@ func (r *ConnectionRepo) BrokerAccountsByUser(ctx context.Context, userUID, exch
 
 func brokerAccountsByUserQuery(userUID, isActive, brokerAccounts string) string {
 	return `SELECT TRIM(label), ` + brokerAccounts + ` FROM exchange_connections
-		WHERE ` + userUID + ` = $1 AND exchange = $2 AND ` + isActive + ` = true AND ` + brokerAccounts + ` IS NOT NULL`
+		WHERE ` + userUID + ` = $1 AND exchange = $2 AND (` + isActive + ` = true OR $3) AND ` + brokerAccounts + ` IS NOT NULL`
 }
 
 // qcol returns the schema-aware, double-quoted column name suitable for

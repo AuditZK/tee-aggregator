@@ -173,6 +173,9 @@ message CreateUserConnectionResponse {
   bool success = 1;
   string user_uid = 2;          // Auto-generated UID for the user
   string error = 3;             // Error message if success=false
+  // Whether a history import follows. False when it was not asked for, or when
+  // the label already holds the history of an account not proven the same.
+  optional bool rebuild_history_requested = 4;
 }
 
 // Health check request

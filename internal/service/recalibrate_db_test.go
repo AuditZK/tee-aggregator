@@ -26,6 +26,7 @@ type fakeRebuilder struct {
 	calls    atomic.Int32
 	override atomic.Value
 	since    atomic.Value
+	onCall   func()
 }
 
 func (f *fakeRebuilder) serve(t *testing.T) *httptest.Server {
@@ -42,6 +43,9 @@ func (f *fakeRebuilder) serve(t *testing.T) *httptest.Server {
 		}
 		f.override.Store(req.EndEquityOverride)
 		f.since.Store(req.Since)
+		if f.onCall != nil {
+			f.onCall()
+		}
 		if f.fail {
 			w.WriteHeader(http.StatusInternalServerError)
 			return

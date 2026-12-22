@@ -50,6 +50,16 @@ const (
 	// MsgLabelHoldsOtherAccount is a name whose stored history was measured
 	// on another account: connected under it, the two would read as one.
 	MsgLabelHoldsOtherAccount = "this connection name already holds the history of another account, choose another name"
+	// MsgAccountUnread is a connection not stored because the broker did not
+	// say which account it opens: nothing to change, only to try again.
+	MsgAccountUnread = "the broker could not be reached to check the account, please try again in a few minutes"
+)
+
+// Refusals of a new connection, sent to clients as they are.
+const (
+	CodePlanPlacesExceeded = "plan_places_exceeded"
+	CodeLabelCaseVariant   = "label_case_variant"
+	CodeConnectionPaused   = "connection_paused"
 )
 
 type category struct {
@@ -73,6 +83,11 @@ var categories = []category{
 	{"broker_accounts_changed", MsgBrokerAccountsChanged},
 	{"broker_account_already_connected", MsgBrokerAccountMeasured},
 	{"label_holds_other_account", MsgLabelHoldsOtherAccount},
+	{"account_unread", MsgAccountUnread},
+	// Matched by equality downstream, so the message is the bare code.
+	{CodePlanPlacesExceeded, CodePlanPlacesExceeded},
+	{CodeLabelCaseVariant, CodeLabelCaseVariant},
+	{CodeConnectionPaused, CodeConnectionPaused},
 	// Rate limiting first: "cTrader token refresh rate-limited (429)" is a
 	// throttle, not a dead authorization, and the reauth patterns below would
 	// otherwise claim it.

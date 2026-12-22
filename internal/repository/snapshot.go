@@ -115,6 +115,10 @@ type Snapshot struct {
 	// is that one.
 	WrittenAt time.Time `json:"-"`
 
+	// ConnectionID is the connection the day was read through, for
+	// UpsertOwned. Not stored, so empty on a row read back.
+	ConnectionID string `json:"-"`
+
 	// IsHistorical marks snapshots reconstructed from broker history (e.g.
 	// IBKR Flex daily summaries: equity only, no per-trade detail). Live
 	// snapshots from the realtime sync window are false. Persisted only on
@@ -1138,10 +1142,18 @@ func (r *SnapshotRepo) UpsertBatch(ctx context.Context, snapshots []*Snapshot) e
 	}
 	defer tx.Rollback(ctx)
 
+	if err := r.upsertAll(ctx, tx, snapshots); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (r *SnapshotRepo) upsertAll(ctx context.Context, tx pgx.Tx, snapshots []*Snapshot) error {
 	hasLabel := r.hasLabelColumn(ctx)
 	hasHist := r.hasIsHistoricalColumn(ctx)
 	hasOrigin := r.hasFromExternalRebuilderColumn(ctx)
 
+	var err error
 	for _, s := range snapshots {
 		breakdownJSON, _ := json.Marshal(s.Breakdown)
 
@@ -1213,8 +1225,7 @@ func (r *SnapshotRepo) UpsertBatch(ctx context.Context, snapshots []*Snapshot) e
 			return fmt.Errorf("upsert snapshot %s/%s: %w", s.Exchange, s.Label, err)
 		}
 	}
-
-	return tx.Commit(ctx)
+	return nil
 }
 
 func (r *SnapshotRepo) scanSnapshots(rows pgx.Rows, hasLabel, hasHist bool) ([]*Snapshot, error) {

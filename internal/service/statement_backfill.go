@@ -251,7 +251,7 @@ func (s *SyncService) startStatementBackfill(connMeta *repository.ExchangeConnec
 		if !ok {
 			return
 		}
-		if err := s.backfillStatements(ctx, connMeta, provider, from, to, reconstructOpts{}); err != nil {
+		if err := s.backfillStatements(ctx, connMeta, provider, from, to, reconstructOpts{}); err != nil && !errors.Is(err, errConnectionGone) {
 			s.logger.Error("statement backfill failed",
 				zap.String("user_uid", connMeta.UserUID),
 				zap.String("exchange", connMeta.Exchange),
@@ -274,6 +274,11 @@ func (s *SyncService) startStatementBackfill(connMeta *repository.ExchangeConnec
 // full run, neither dry nor windowed, records the backfill as done. The caller
 // holds claimBackfill.
 func (s *SyncService) backfillStatements(ctx context.Context, connMeta *repository.ExchangeConnection, provider connector.PeriodHistoryProvider, from, to time.Time, opts reconstructOpts) error {
+	floor, err := s.historyFloor(ctx, connMeta)
+	if err != nil {
+		return err
+	}
+	from = laterOf(from, floor)
 	r := &statementReader{s: s, provider: provider, maxReads: statementBackfillMaxReads * historyYears(from, to)}
 	var read [][]*connector.HistoricalSnapshot
 	for end := to; !end.Before(from); {
@@ -493,7 +498,7 @@ func (s *SyncService) reconstructFromStatements(ctx context.Context, connMeta *r
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), statementBackfillTimeout)
 		defer cancel()
 	}
-	if err := s.backfillStatements(ctx, connMeta, provider, from, to, opts); err != nil {
+	if err := s.backfillStatements(ctx, connMeta, provider, from, to, opts); err != nil && !errors.Is(err, errConnectionGone) {
 		s.logger.Error("statement reconstruction failed",
 			zap.String("user_uid", connMeta.UserUID),
 			zap.String("exchange", connMeta.Exchange),

@@ -52,6 +52,8 @@ type ConnectionService struct {
 	postCreateRebuildHook func(ctx context.Context, userUID, exchange, label string)
 	// logger is optional; when nil, transient-validation warnings are silent.
 	logger *zap.Logger
+	// connectorFor stands in for factory.Create in tests. Nil = the factory.
+	connectorFor func(*connector.Credentials) (connector.Connector, error)
 }
 
 // NewConnectionService creates a new connection service
@@ -121,10 +123,14 @@ type CreateConnectionRequest struct {
 	// toggle, or CLI `"rebuild_history": true`) — the zero value (false) means
 	// no rebuild, no plaintext exit. IBKR's in-enclave Flex rebuild is also gated
 	// by this flag for consistency, even though it stays inside the ZK perimeter.
+	// Create clears it when no import will follow.
 	RebuildHistory bool
 	// RebuildFrom is the first day of the month the rebuild starts from, zero
 	// for the rebuilder's default window. Stored only with RebuildHistory.
 	RebuildFrom time.Time
+	// Places is how many places the user's plan allows, nil when the caller's
+	// token does not state it: they are then not counted.
+	Places *int
 }
 
 // Create encrypts and stores a new exchange connection
@@ -134,7 +140,7 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 	}
 
 	normalizedExchange := normalizeExchange(req.Exchange)
-	normalizedLabel := strings.TrimSpace(req.Label)
+	normalizedLabel := ConnectionLabel(req.Exchange, req.Label)
 
 	existing, err := s.repo.GetByUserExchangeLabel(ctx, req.UserUID, normalizedExchange, normalizedLabel)
 	if err != nil && !errors.Is(err, repository.ErrNotFound) {
@@ -155,6 +161,10 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 		return fmt.Errorf("%w: %s", ErrConnectionAlreadyExists, ExistingConnectionNoopMessage)
 	}
 
+	if err := s.precheckPlace(ctx, req, normalizedExchange, normalizedLabel); err != nil {
+		return err
+	}
+
 	// The label dedup above cannot catch the same account arriving twice under
 	// different labels — same credentials, cosmetically different names. Both
 	// rows would sync the same exchange account and the report aggregation
@@ -169,7 +179,7 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 	}
 
 	// Test credentials before saving — fail fast with a clear error
-	testConn, err := s.factory.Create(&connector.Credentials{
+	testConn, err := s.newConnector(&connector.Credentials{
 		Exchange:   normalizedExchange,
 		APIKey:     req.APIKey,
 		APISecret:  req.APISecret,
@@ -180,7 +190,12 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 		// nothing the caller can fix by re-entering a secret.
 		return fmt.Errorf("create connector: %w", err)
 	}
-	if err := testConn.TestConnection(ctx); err != nil {
+	s.holdToAccount(testConn, req.UserUID, normalizedExchange, normalizedLabel)
+	testErr := testConn.TestConnection(ctx)
+	if err := testErr; err != nil {
+		if unread := s.refuseUnreadAccount(ctx, testConn, req.UserUID, normalizedExchange, normalizedLabel, err); unread != nil {
+			return unread
+		}
 		// Transient upstream failures (busy report generator, rate limit, service
 		// hiccup) are NOT credential errors. Save the connection so the daily
 		// scheduler retries, and surface the deferred validation in logs.
@@ -297,7 +312,7 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 		}
 	}
 
-	if err := s.repo.Create(ctx, conn); err != nil {
+	if err := s.createInPlace(ctx, conn, req, testConn, testErr == nil); err != nil {
 		if errors.Is(err, repository.ErrAlreadyExists) {
 			return fmt.Errorf("%w: %s", ErrConnectionAlreadyExists, ExistingConnectionNoopMessage)
 		}
@@ -425,7 +440,7 @@ func (s *ConnectionService) reauthorizeOAuthConnection(
 	req *CreateConnectionRequest,
 	normalizedExchange string,
 ) error {
-	testConn, err := s.factory.Create(&connector.Credentials{
+	testConn, err := s.newConnector(&connector.Credentials{
 		Exchange:   normalizedExchange,
 		APIKey:     req.APIKey,
 		APISecret:  req.APISecret,
@@ -434,10 +449,14 @@ func (s *ConnectionService) reauthorizeOAuthConnection(
 	if err != nil {
 		return fmt.Errorf("create connector: %w", err)
 	}
+	s.holdToAccount(testConn, existing.UserUID, normalizedExchange, existing.Label)
 
 	if err := testConn.TestConnection(ctx); err != nil {
 		if fatal := reauthValidationOutcome(err); fatal != nil {
 			return fatal
+		}
+		if unread := s.refuseUnreadAccount(ctx, testConn, existing.UserUID, normalizedExchange, existing.Label, err); unread != nil {
+			return unread
 		}
 		if s.logger != nil {
 			s.logger.Warn("broker unreachable while re-authorizing; storing the new tokens anyway",
@@ -447,6 +466,10 @@ func (s *ConnectionService) reauthorizeOAuthConnection(
 				zap.Error(err),
 			)
 		}
+	}
+
+	if err := s.checkReauthorizedAccount(ctx, existing, normalizedExchange, testConn); err != nil {
+		return err
 	}
 
 	// E-H4: store what the connector is HOLDING. Validation can itself have
@@ -463,6 +486,9 @@ func (s *ConnectionService) reauthorizeOAuthConnection(
 			zap.Error(err),
 		)
 	}
+
+	s.rememberCredentials(ctx, existing, normalizedExchange, hashCredentials(accessToken, refreshToken, req.Passphrase))
+	req.RebuildHistory = false
 
 	// The account behind the authorization can have changed (live vs demo);
 	// re-read the metadata rather than keeping the old row's.

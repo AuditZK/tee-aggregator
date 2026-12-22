@@ -991,12 +991,15 @@ func (x *CreateUserConnectionRequest) GetRebuildFrom() string {
 
 // Response from creating a user with exchange connection
 type CreateUserConnectionResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
-	UserUid       string                 `protobuf:"bytes,2,opt,name=user_uid,json=userUid,proto3" json:"user_uid,omitempty"` // Auto-generated UID for the user
-	Error         string                 `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`                    // Error message if success=false
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Success bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	UserUid string                 `protobuf:"bytes,2,opt,name=user_uid,json=userUid,proto3" json:"user_uid,omitempty"` // Auto-generated UID for the user
+	Error   string                 `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`                    // Error message if success=false
+	// Whether a history import follows. False when it was not asked for, or when
+	// the label already holds the history of an account not proven the same.
+	RebuildHistoryRequested *bool `protobuf:"varint,4,opt,name=rebuild_history_requested,json=rebuildHistoryRequested,proto3,oneof" json:"rebuild_history_requested,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *CreateUserConnectionResponse) Reset() {
@@ -1048,6 +1051,13 @@ func (x *CreateUserConnectionResponse) GetError() string {
 		return x.Error
 	}
 	return ""
+}
+
+func (x *CreateUserConnectionResponse) GetRebuildHistoryRequested() bool {
+	if x != nil && x.RebuildHistoryRequested != nil {
+		return *x.RebuildHistoryRequested
+	}
+	return false
 }
 
 // Health check request
@@ -3097,11 +3107,13 @@ const file_api_proto_enclave_proto_rawDesc = "" +
 	"passphrase\x12.\n" +
 	"\x13exclude_from_report\x18\a \x01(\bR\x11excludeFromReport\x12'\n" +
 	"\x0frebuild_history\x18\b \x01(\bR\x0erebuildHistory\x12!\n" +
-	"\frebuild_from\x18\t \x01(\tR\vrebuildFrom\"i\n" +
+	"\frebuild_from\x18\t \x01(\tR\vrebuildFrom\"\xc8\x01\n" +
 	"\x1cCreateUserConnectionResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x19\n" +
 	"\buser_uid\x18\x02 \x01(\tR\auserUid\x12\x14\n" +
-	"\x05error\x18\x03 \x01(\tR\x05error\"\x14\n" +
+	"\x05error\x18\x03 \x01(\tR\x05error\x12?\n" +
+	"\x19rebuild_history_requested\x18\x04 \x01(\bH\x00R\x17rebuildHistoryRequested\x88\x01\x01B\x1c\n" +
+	"\x1a_rebuild_history_requested\"\x14\n" +
 	"\x12HealthCheckRequest\"\xc4\x01\n" +
 	"\x13HealthCheckResponse\x12;\n" +
 	"\x06status\x18\x01 \x01(\x0e2#.enclave.HealthCheckResponse.StatusR\x06status\x12\x18\n" +
@@ -3419,6 +3431,7 @@ func file_api_proto_enclave_proto_init() {
 	if File_api_proto_enclave_proto != nil {
 		return
 	}
+	file_api_proto_enclave_proto_msgTypes[10].OneofWrappers = []any{}
 	file_api_proto_enclave_proto_msgTypes[18].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

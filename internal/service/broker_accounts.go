@@ -98,13 +98,18 @@ func (s *ConnectionService) GuardBrokerAccounts(ctx context.Context, userUID, ex
 			return nil
 		}
 		return s.repo.RememberLabelAccounts(ctx, userUID, exchange, label, current, conn.CreatedAt)
-	case past && (stored == "" || pinCovers(stored, current)):
+	case past && stored == "":
+		return s.checkPastAccounts(ctx, userUID, exchange, label, current)
+	case past && pinCovers(stored, current):
 		return nil
 	case stored == "":
 		if err := s.checkLabelAccounts(ctx, userUID, exchange, label, current); err != nil {
 			return err
 		}
 		if err := s.checkBrokerAccountsFree(ctx, userUID, exchange, label, current); err != nil {
+			if errors.Is(err, ErrBrokerAccountMeasured) && s.keepsSyncingUnpinned(ctx, conn) {
+				return s.repo.RememberLabelAccounts(ctx, userUID, exchange, label, current, conn.CreatedAt)
+			}
 			return err
 		}
 		if err := s.repo.SetBrokerAccounts(ctx, conn.ID, current); err != nil {
@@ -129,9 +134,10 @@ func (s *ConnectionService) checkLabelAccounts(ctx context.Context, userUID, exc
 }
 
 // checkBrokerAccountsFree refuses accounts another active connection of the
-// user on the same exchange already measures.
+// user on the same exchange already measures. On an OAuth exchange a paused one
+// counts too: its label is numbered, and the account would take a second number.
 func (s *ConnectionService) checkBrokerAccountsFree(ctx context.Context, userUID, exchange, ownLabel, pinned string) error {
-	others, err := s.repo.BrokerAccountsByUser(ctx, userUID, exchange)
+	others, err := s.repo.BrokerAccountsByUser(ctx, userUID, exchange, isOAuthExchange(exchange))
 	if err != nil {
 		return fmt.Errorf("read other pinned accounts: %w", err)
 	}
@@ -160,6 +166,9 @@ func (s *ConnectionService) brokerAccountsAtConnect(ctx context.Context, conn co
 		return "", err
 	}
 	if err := s.checkBrokerAccountsFree(ctx, userUID, exchange, label, pinned); err != nil {
+		return "", err
+	}
+	if err := s.checkNoPausedUnpinned(ctx, userUID, exchange, label, pinned); err != nil {
 		return "", err
 	}
 	return pinned, nil

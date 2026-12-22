@@ -691,6 +691,8 @@ type SyncResult struct {
 	// whatever became of the live row after it: those days are as new to
 	// analytics as the row would have been.
 	historyWritten bool
+	// connectionGone marks a connection deleted while it was read (dropGone).
+	connectionGone bool
 	// windowStart is where this pass's activity window began, recorded with
 	// the status of a pass that wrote its row (sameDayWindowStart).
 	windowStart time.Time
@@ -907,7 +909,10 @@ func (s *SyncService) syncConnection(ctx context.Context, connMeta *repository.E
 		return result
 	}
 
-	if err := s.snapshotRepo.Upsert(ctx, result.snapshot); err != nil {
+	if err := s.saveOwned(ctx, connMeta, []*repository.Snapshot{result.snapshot}); errors.Is(err, errConnectionGone) {
+		result.dropGone()
+		return result
+	} else if err != nil {
 		result.Error = egressSyncError("save snapshot", err)
 		s.logger.Error("sync failed: save snapshot",
 			zap.String("user_uid", connMeta.UserUID),
@@ -1028,7 +1033,8 @@ func (s *SyncService) SyncUserScheduledDueAtomic(ctx context.Context, userUID st
 
 	// Phase 3: Atomic save
 	if len(snapshots) > 0 {
-		if err := s.snapshotRepo.UpsertBatch(ctx, snapshots); err != nil {
+		gone, err := s.snapshotRepo.UpsertOwned(ctx, snapshots)
+		if err != nil {
 			s.logger.Error("atomic snapshot save failed - transaction rolled back",
 				zap.String("user_uid", userUID),
 				zap.Int("snapshots", len(snapshots)),
@@ -1042,6 +1048,12 @@ func (s *SyncService) SyncUserScheduledDueAtomic(ctx context.Context, userUID st
 				}
 			}
 		} else {
+			for _, r := range results {
+				if r.snapshot != nil && slices.Contains(gone, r.snapshot.ConnectionID) {
+					s.logConnectionGone(userUID, r.Exchange, 1)
+					r.dropGone()
+				}
+			}
 			// Mark all with snapshots as success
 			for _, r := range results {
 				if r.snapshot != nil && r.Error == "" {
@@ -1050,7 +1062,7 @@ func (s *SyncService) SyncUserScheduledDueAtomic(ctx context.Context, userUID st
 			}
 			s.logger.Info("atomic snapshot save completed",
 				zap.String("user_uid", userUID),
-				zap.Int("snapshots_saved", len(snapshots)),
+				zap.Int("snapshots_saved", len(snapshots)-len(gone)),
 			)
 		}
 	}
@@ -1298,7 +1310,10 @@ func (s *SyncService) retryConnectionDeferred(conn *repository.ExchangeConnectio
 	if result.snapshot == nil {
 		return
 	}
-	if err := s.snapshotRepo.UpsertBatch(ctx, []*repository.Snapshot{result.snapshot}); err != nil {
+	if err := s.saveOwned(ctx, conn, []*repository.Snapshot{result.snapshot}); errors.Is(err, errConnectionGone) {
+		result.dropGone()
+		return
+	} else if err != nil {
 		s.logger.Error("deferred rate-limit retry save failed",
 			zap.String("user_uid", conn.UserUID),
 			zap.String("exchange", conn.Exchange),
@@ -1336,6 +1351,10 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 		return result
 	}
 	rebuilt, backfill, rerr := s.reconstructIfEverySync(ctx, connMeta, conn, result)
+	if errors.Is(rerr, errConnectionGone) {
+		result.dropGone()
+		return result
+	}
 	result.backfillDue = backfill
 	result.historyWritten = len(rebuilt) > 0
 	if errors.Is(rerr, connector.ErrStatementNotPublished) {
@@ -1363,7 +1382,12 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 	if !liveHoldsPreviousStatement(connMeta.Exchange) {
 		rebuilt = nil
 	}
-	result.windowStart = s.activityWindowStart(ctx, connMeta, startOfDay)
+	windowStart, err := s.flooredWindowStart(ctx, connMeta, startOfDay)
+	if err != nil {
+		result.Error = egressSyncError("read history floor", err)
+		return result
+	}
+	result.windowStart = windowStart
 	act := s.readActivity(ctx, conn, connMeta, result.windowStart, now, rebuilt)
 	// After the cashflow read: Bybit and OKX find their gaps there.
 	s.collectCapabilityWarnings(conn, connMeta, result)
@@ -1399,10 +1423,11 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 	}
 
 	result.snapshot = &repository.Snapshot{
-		UserUID:   connMeta.UserUID,
-		Exchange:  connMeta.Exchange,
-		Label:     connMeta.Label,
-		Timestamp: startOfDay,
+		UserUID:      connMeta.UserUID,
+		Exchange:     connMeta.Exchange,
+		Label:        connMeta.Label,
+		ConnectionID: connMeta.ID,
+		Timestamp:    startOfDay,
 		// equity == realized + unrealized. The available cash is not the
 		// realized balance: on a margin account it can be deeply negative
 		// while the equity is positive.
@@ -1826,7 +1851,7 @@ func syncStatusStamp(status string, attempt time.Time) *time.Time {
 }
 
 func (s *SyncService) recordSyncStatus(ctx context.Context, conn *repository.ExchangeConnection, result *SyncResult, lastAttempt time.Time) {
-	if s.syncStatus == nil || conn == nil || result == nil {
+	if s.syncStatus == nil || conn == nil || result == nil || result.connectionGone {
 		return
 	}
 
@@ -2230,7 +2255,22 @@ func (s *SyncService) reconstructHistoryFor(ctx context.Context, userUID, exchan
 		)
 		return
 	}
-	opts.since = rebuildStart(opts.since, connMeta)
+	if opts.since, err = s.flooredRebuildStart(ctx, opts.since, connMeta); errors.Is(err, errNothingAboveFloor) {
+		s.logger.Info("history backfill skipped: the label's floor leaves no day to import",
+			zap.String("user_uid", userUID),
+			zap.String("exchange", exchange),
+			zap.String("label", label),
+		)
+		return
+	} else if err != nil {
+		s.logger.Error("history backfill: history floor not read, nothing imported",
+			zap.String("user_uid", userUID),
+			zap.String("exchange", exchange),
+			zap.String("label", label),
+			zap.Error(err),
+		)
+		return
+	}
 	creds, err := s.connSvc.GetDecryptedCredentialsByLabel(ctx, userUID, exchange, label)
 	if err != nil {
 		s.logger.Error("history backfill: credential decrypt failed",
@@ -2679,6 +2719,11 @@ func (s *SyncService) recalibrateOne(ctx context.Context, conn *repository.Excha
 		return fmt.Errorf("no usable midnight snapshot (equity zero or missing)")
 	}
 
+	since, err := s.flooredRebuildStart(ctx, time.Time{}, conn)
+	if err != nil {
+		return err
+	}
+
 	// 2. Decrypt credentials. Identical path to reconstructHistory.
 	creds, err := s.connSvc.GetDecryptedCredentialsByLabel(ctx, conn.UserUID, conn.Exchange, conn.Label)
 	if err != nil {
@@ -2700,7 +2745,7 @@ func (s *SyncService) recalibrateOne(ctx context.Context, conn *repository.Excha
 			Passphrase:    creds.Passphrase,
 		},
 		EndEquityOverride: latest.TotalEquity,
-		Since:             rebuildSince(rebuildStart(time.Time{}, conn)),
+		Since:             rebuildSince(since),
 	})
 	// LOG-CREDS-001: drop the local plaintext reference promptly. Best-effort
 	// (Go strings are immutable — the original heap allocation may live until
@@ -2726,7 +2771,9 @@ func (s *SyncService) recalibrateOne(ctx context.Context, conn *repository.Excha
 	// failure leaves rebuild_finalized_at NULL so the connection retries on the
 	// next tick (bounded by maxRebuildRetryDays) instead of being silently
 	// marked done with no recalibrated history written.
-	if err := s.persistHistoricalSnapshots(ctx, conn, res.Snapshots, false, sourceExternalRebuilder, reconstructOpts{coveredFrom: res.CoveredFrom}); err != nil {
+	if err := s.persistHistoricalSnapshots(ctx, conn, res.Snapshots, false, sourceExternalRebuilder, reconstructOpts{coveredFrom: res.CoveredFrom}); errors.Is(err, errConnectionGone) {
+		return nil
+	} else if err != nil {
 		return fmt.Errorf("persist recalibrated snapshots: %w", err)
 	}
 
@@ -3022,6 +3069,11 @@ func (s *SyncService) persistHistoricalSnapshots(
 	now := time.Now().UTC()
 	todayKey := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 
+	historicalSnapshots, floor, err := s.dropBeforeFloor(ctx, connMeta, historicalSnapshots)
+	if err != nil {
+		return err
+	}
+
 	// Gap repair: drop everything outside the requested days BEFORE anything
 	// else, so the expansion log, the inception rule and the upsert all see
 	// only the days we intend to write.
@@ -3107,7 +3159,7 @@ func (s *SyncService) persistHistoricalSnapshots(
 		)
 	}
 
-	snapshots, err := s.checkAgainstStoredDays(ctx, connMeta, snapshots, source, opts, todayKey)
+	snapshots, err = s.checkAgainstStoredDays(ctx, connMeta, snapshots, source, opts, todayKey)
 	if err != nil {
 		return err
 	}
@@ -3152,9 +3204,18 @@ func (s *SyncService) persistHistoricalSnapshots(
 	// at connection time and is never re-attempted — so absorb a transient DB
 	// blip with a bounded retry rather than permanently leaving the connection
 	// without history. IBKR re-runs every sync and self-heals regardless.
+	gone := false
 	err = retryWithBackoff(ctx, 3, time.Second, func() error {
-		return s.snapshotRepo.UpsertBatch(ctx, snapshots)
+		err := s.saveOwned(ctx, connMeta, snapshots)
+		if errors.Is(err, errConnectionGone) {
+			gone = true
+			return nil
+		}
+		return err
 	})
+	if gone {
+		return errConnectionGone
+	}
 	if err != nil {
 		s.logger.Error("history reconstruction failed — transaction rolled back, no snapshots written",
 			zap.String("user_uid", connMeta.UserUID),
@@ -3191,6 +3252,7 @@ func (s *SyncService) persistHistoricalSnapshots(
 		if opts.window.isSet() {
 			pruneFrom = opts.window.from
 		}
+		pruneFrom = laterOf(pruneFrom, floor)
 		switch pruned, perr := s.snapshotRepo.PruneRebuiltDaysOutside(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label, pruneFrom, keep); {
 		case perr != nil && !errors.Is(perr, repository.ErrOriginUnavailable):
 			// The series that matters is written; a stale day left behind is
@@ -4066,6 +4128,7 @@ func (s *SyncService) getOrCreateConnector(exchange, userUID, label string, cred
 				defer cancel()
 				return s.connSvc.GuardBrokerAccounts(ctx, userUID, exchange, label, accounts, past)
 			})
+			s.connSvc.holdToAccount(conn, userUID, exchange, label)
 		}
 
 		if s.connCache != nil {
