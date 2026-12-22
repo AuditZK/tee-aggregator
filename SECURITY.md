@@ -1100,23 +1100,12 @@ if !report.Verified {
 GOEXPERIMENT=boringcrypto go build -trimpath ./cmd/enclave
 ```
 
-#### SOC 2 Type II
-**Security Controls** (in progress)
-
-✅ Access Controls: Database privilege separation
-✅ Audit Logging: Sync status logs, application logs
-✅ Encryption: At-rest (AES-256-GCM), in-memory (SEV-SNP)
-✅ Change Management: Git version control, reproducible builds
-✅ Monitoring: Structured zap logging, Prometheus metrics
-
 ### Certifications
 
 | Certification | Status | Notes |
 |---------------|--------|-------|
 | **AMD SEV-SNP** | ✅ Production | Hardware attestation available |
 | **FIPS 140-2** | ✅ Crypto compliant | BoringCrypto mode recommended |
-| **SOC 2 Type II** | 🔄 In progress | Audit controls implemented |
-| **ISO 27001** | ⏳ Planned | Information security management |
 
 ---
 
@@ -1143,7 +1132,6 @@ If you discover a security vulnerability, please report it privately:
 We welcome responsible security research and will:
 - Credit researchers in security advisories (unless anonymity requested)
 - Provide detailed technical responses
-- Consider bug bounty for critical findings (contact us for details)
 
 ---
 
