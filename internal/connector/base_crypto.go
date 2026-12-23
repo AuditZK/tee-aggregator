@@ -176,14 +176,30 @@ func NewCryptoBase(apiKey, apiSecret, baseURL string) CryptoBase {
 // precisely what makes retry safe for HMAC-signed requests whose signature is
 // bound to a short receive window.
 func retryHTTP(client *http.Client, buildReq func() (*http.Request, error)) ([]byte, error) {
-	var lastBody []byte
+	res, err := retryHTTPResult(client, buildReq)
+	return res.Body, err
+}
+
+// httpResult is the last response retryHTTPResult read: its body, and the
+// status and headers a caller needs when the answer is in a header (a
+// pagination token) or in the status (a 401 with no body).
+type httpResult struct {
+	Status int
+	Header http.Header
+	Body   []byte
+}
+
+// retryHTTPResult is retryHTTP with the last response's status and headers.
+// The zero httpResult means no response was read.
+func retryHTTPResult(client *http.Client, buildReq func() (*http.Request, error)) (httpResult, error) {
+	var last httpResult
 	var lastErr error
 	backoff := baseBackoff
 
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		req, err := buildReq()
 		if err != nil {
-			return nil, err
+			return httpResult{}, err
 		}
 		ctx := req.Context()
 
@@ -192,7 +208,7 @@ func retryHTTP(client *http.Client, buildReq func() (*http.Request, error)) ([]b
 			// Network error — retry unless the context is already done.
 			lastErr = err
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return httpResult{}, ctx.Err()
 			}
 		} else {
 			// CONN-AUDIT-001: bounded read; ReadCappedBody closes resp.Body.
@@ -200,14 +216,14 @@ func retryHTTP(client *http.Client, buildReq func() (*http.Request, error)) ([]b
 			if readErr != nil {
 				lastErr = readErr
 			} else {
-				lastBody = body
+				last = httpResult{Status: resp.StatusCode, Header: resp.Header, Body: body}
 				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-					return body, nil
+					return last, nil
 				}
 				lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, TruncatedBody(body))
 				if !isRetryableStatus(resp.StatusCode) {
 					// Permanent failure — do not retry.
-					return body, lastErr
+					return last, lastErr
 				}
 				// Honour server-supplied Retry-After if any.
 				backoff = parseRetryAfter(resp.Header, backoff)
@@ -219,7 +235,7 @@ func retryHTTP(client *http.Client, buildReq func() (*http.Request, error)) ([]b
 		}
 		select {
 		case <-ctx.Done():
-			return lastBody, ctx.Err()
+			return last, ctx.Err()
 		case <-time.After(backoff):
 		}
 		if backoff *= 2; backoff > maxBackoff {
@@ -235,7 +251,7 @@ func retryHTTP(client *http.Client, buildReq func() (*http.Request, error)) ([]b
 	if lastErr != nil && !errors.Is(lastErr, ErrTransient) {
 		lastErr = fmt.Errorf("%w: %w", ErrTransient, lastErr)
 	}
-	return lastBody, lastErr
+	return last, lastErr
 }
 
 // signHMACHex returns the hex-encoded HMAC-SHA256 of msg under secret — the

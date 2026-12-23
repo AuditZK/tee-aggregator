@@ -250,6 +250,43 @@ func TestRetryHTTP_RecoversAfter429(t *testing.T) {
 	}
 }
 
+// A caller that needs a header (a pagination token) or the status (a 401 with
+// no body) reads them off the last response, on success and on a permanent
+// refusal alike.
+func TestRetryHTTPResult_ExposesStatusAndHeadersOfTheLastResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/refused" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Next-Token", "abc")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	get := func(path string) (httpResult, error) {
+		return retryHTTPResult(srv.Client(), func() (*http.Request, error) {
+			return http.NewRequest(http.MethodGet, srv.URL+path, nil)
+		})
+	}
+
+	res, err := get("/page")
+	if err != nil {
+		t.Fatalf("err=%v", err)
+	}
+	if res.Status != http.StatusOK || res.Header.Get("Next-Token") != "abc" || string(res.Body) != "ok" {
+		t.Fatalf("result = %d %q %q, want 200 abc ok", res.Status, res.Header.Get("Next-Token"), res.Body)
+	}
+
+	res, err = get("/refused")
+	if err == nil {
+		t.Fatal("a 401 must be an error")
+	}
+	if res.Status != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401 — the caller classifies on it", res.Status)
+	}
+}
+
 func TestRetryHTTP_PermanentFailureNoRetry(t *testing.T) {
 	var hits int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

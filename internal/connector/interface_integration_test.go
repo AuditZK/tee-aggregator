@@ -12,6 +12,7 @@ func TestAllConnectorsImplementInterface(t *testing.T) {
 	var _ Connector = (*Bybit)(nil)
 	var _ Connector = (*OKX)(nil)
 	var _ Connector = (*Kraken)(nil)
+	var _ Connector = (*KrakenFutures)(nil)
 	var _ Connector = (*Deribit)(nil)
 	var _ Connector = (*IBKR)(nil)
 	var _ Connector = (*Alpaca)(nil)
@@ -49,6 +50,10 @@ func TestOptionalInterfaces(t *testing.T) {
 		paper    bool
 	}{
 		{"Deribit", NewDeribit(&Credentials{APIKey: "k", APISecret: "s"}), true, true, true, true},
+		// Kraken Futures reads transfers and realised funding off the account
+		// log. One flex equity covers every market, so there is no per-market
+		// split to offer.
+		{"KrakenFutures", NewKrakenFutures(&Credentials{APIKey: "k", APISecret: "s"}), true, false, true, true},
 		{"IBKR", NewIBKR(&Credentials{APIKey: "t", APISecret: "q"}), true, true, false, true},
 		{"Alpaca", NewAlpaca(&Credentials{APIKey: "k", APISecret: "s"}), true, false, false, true},
 		{"Tastytrade", NewTastytrade(&Credentials{APIKey: "a.b.c", APISecret: "s"}), true, false, false, true},
