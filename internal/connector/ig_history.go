@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -117,12 +118,14 @@ type igOpenPosition struct {
 	size         float64
 	level        float64
 	contractSize float64
+	currency     string
 	mark         float64
 	opened       time.Time
 }
 
 func igLedgerLines(txs []IGRawTransaction) ([]igLedgerLine, error) {
 	lines := make([]igLedgerLine, 0, len(txs))
+	mark := igDecimalMark(txs)
 	for _, t := range txs {
 		at, err := parseIGTime(t.DateUTC)
 		if err != nil {
@@ -134,7 +137,7 @@ func igLedgerLines(txs []IGRawTransaction) ([]igLedgerLine, error) {
 		}
 		l := igLedgerLine{at: at, raw: t}
 		switch {
-		case igDepositCodes[strings.ToUpper(strings.TrimSpace(t.TransactionType))]:
+		case isIGDeposit(t):
 			l.amount = math.Abs(amount)
 			l.deposit = l.amount
 		case isIGWithdrawal(t):
@@ -143,7 +146,7 @@ func igLedgerLines(txs []IGRawTransaction) ([]igLedgerLine, error) {
 		case isIGTradeLine(t):
 			l.amount = amount
 			l.deal = true
-			if tr, ok := igTradeFrom(t, at, at); ok {
+			if tr, ok := igTradeFrom(t, at, at, mark); ok {
 				l.trade = tr
 			}
 		default:
@@ -169,6 +172,11 @@ func igLedgerLines(txs []IGRawTransaction) ([]igLedgerLine, error) {
 func igClosedSlices(lines []igLedgerLine) ([]igHeld, map[string]float64, error) {
 	var held []igHeld
 	perName := map[string][]float64{}
+	raws := make([]IGRawTransaction, 0, len(lines))
+	for _, l := range lines {
+		raws = append(raws, l.raw)
+	}
+	mark := igDecimalMark(raws)
 	for _, l := range lines {
 		if !l.deal {
 			continue
@@ -181,12 +189,15 @@ func igClosedSlices(lines []igLedgerLine) ([]igHeld, map[string]float64, error) 
 		if err != nil {
 			return nil, nil, fmt.Errorf("ig deal line has an unreadable size: %w", err)
 		}
-		open, err := ParseIGDecimal(l.raw.OpenLevel)
+		open, err := ParseIGLevel(l.raw.OpenLevel, mark)
 		if err != nil {
 			return nil, nil, fmt.Errorf("ig deal line has an unreadable open level: %w", err)
 		}
-		h := igHeld{name: l.raw.InstrumentName, opened: opened, closed: l.at, size: size, openLevel: open}
-		if closeLevel, cerr := ParseIGDecimal(l.raw.CloseLevel); cerr == nil {
+		// The ledger appends the conversion rate of a foreign-currency P&L to
+		// the instrument name; the activity history and the open positions
+		// name the instrument alone.
+		h := igHeld{name: igInstrumentKey(l.raw.InstrumentName), opened: opened, closed: l.at, size: size, openLevel: open}
+		if closeLevel, cerr := ParseIGLevel(l.raw.CloseLevel, mark); cerr == nil {
 			if move := (closeLevel - open) * size; math.Abs(move) > igMinPointMove {
 				h.point = l.amount / move
 				perName[h.name] = append(perName[h.name], h.point)
@@ -209,10 +220,17 @@ func igClosedSlices(lines []igLedgerLine) ([]igHeld, map[string]float64, error) 
 // igOpenSlices values the positions still open. Where no closed deal of the
 // instrument gives a point value, one shared ratio over contract size makes
 // the open positions add up to the unrealised P&L the account reports.
+//
+// That ratio is the rate from the instruments' currency to the account's, and
+// the account reports one figure: it can be read for positions quoted in one
+// currency, off a move that is not nil. Short of that the positions keep no
+// point value, and a history holding one of them over a midnight is refused
+// until its deal closes and prices it.
 func igOpenSlices(open []igOpenPosition, points map[string]float64, profitLoss float64) []igHeld {
 	held := make([]igHeld, 0, len(open))
 	known, raw := 0.0, 0.0
 	var unknown []int
+	readable := true
 	for _, p := range open {
 		size := p.size
 		if !p.long {
@@ -223,17 +241,20 @@ func igOpenSlices(open []igOpenPosition, points map[string]float64, profitLoss f
 			h.point = math.Abs(pt)
 			known += h.point * (p.mark - p.level) * size
 		} else {
+			if p.mark <= 0 || (len(unknown) > 0 && p.currency != open[unknown[0]].currency) {
+				readable = false
+			}
 			unknown = append(unknown, len(held))
 			raw += (p.mark - p.level) * size * igContractSize(p.contractSize)
 		}
 		held = append(held, h)
 	}
-	ratio := 1.0
-	if math.Abs(raw) > igMinPointMove {
-		ratio = (profitLoss - known) / raw
+	if !readable || math.Abs(raw) <= igMinPointMove {
+		return held
 	}
+	ratio := (profitLoss - known) / raw
 	if ratio <= 0 {
-		ratio = 1
+		return held
 	}
 	for _, k := range unknown {
 		held[k].point = ratio * igContractSize(open[k].contractSize)
@@ -402,10 +423,6 @@ func (i *IG) GetHistoricalSnapshots(ctx context.Context, since time.Time) ([]*Hi
 	}
 	start = truncUTCDay(start)
 
-	acct, err := i.fetchSelectedAccount(ctx)
-	if err != nil {
-		return nil, err
-	}
 	txs, err := i.fetchTransactions(ctx, start, now)
 	if err != nil {
 		return nil, err
@@ -425,6 +442,14 @@ func (i *IG) GetHistoricalSnapshots(ctx context.Context, since time.Time) ([]*Hi
 	}
 
 	closed, points, err := igClosedSlices(lines)
+	if err != nil {
+		return nil, err
+	}
+	// Read after the ledger and beside the positions: the cash is walked back
+	// from this balance through that ledger, and the unrealised P&L is set
+	// against these positions' marks. A ledger of many pages takes minutes,
+	// in which a deal closes and the market moves.
+	acct, err := i.fetchSelectedAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -550,7 +575,7 @@ func (i *IG) resolveEpics(ctx context.Context, held []igHeld, idx []int) error {
 		}
 	}
 	if missing > 0 || ambiguous > 0 {
-		return fmt.Errorf("ig history cannot price %d positions held overnight (%d with no instrument code, %d with several): refusing an unvalued history", missing+ambiguous, missing, ambiguous)
+		return fmt.Errorf("ig history cannot price %d positions held overnight (%d with no instrument code, %d with several, %d markets named by the activity): refusing an unvalued history", missing+ambiguous, missing, ambiguous, len(byName))
 	}
 	return nil
 }
@@ -587,6 +612,7 @@ func (i *IG) fetchOpenPositions(ctx context.Context) ([]igOpenPosition, error) {
 				Size           float64 `json:"size"`
 				Level          float64 `json:"level"`
 				ContractSize   float64 `json:"contractSize"`
+				Currency       string  `json:"currency"`
 				CreatedDateUTC string  `json:"createdDateUTC"`
 			} `json:"position"`
 		} `json:"positions"`
@@ -615,12 +641,38 @@ func (i *IG) fetchOpenPositions(ctx context.Context) ([]igOpenPosition, error) {
 			size:         p.Position.Size,
 			level:        p.Position.Level,
 			contractSize: p.Position.ContractSize,
+			currency:     strings.ToUpper(strings.TrimSpace(p.Position.Currency)),
 			mark:         mark,
 			opened:       opened,
 		})
 	}
 	return out, nil
 }
+
+// The per-minute allowances of a key and of an account reset within the
+// minute.
+const igAllowanceWaits = 4
+
+var igAllowanceWait = 20 * time.Second
+
+// doAuthedPaced is doAuthed for the reads that make more requests in a row
+// than IG allows a key or an account in a minute, the history reconstruction
+// and the walk of the ledger's pages: a request refused on either allowance
+// is made again once it resets.
+func (i *IG) doAuthedPaced(ctx context.Context, version, path string, query url.Values, accountID string) ([]byte, error) {
+	body, err := i.doAuthed(ctx, version, path, query, accountID)
+	for wait := 0; err != nil && wait < igAllowanceWaits && igMinuteAllowanceBody(body); wait++ {
+		if serr := sleepCtx(ctx, igAllowanceWait); serr != nil {
+			return body, serr
+		}
+		body, err = i.doAuthed(ctx, version, path, query, accountID)
+	}
+	return body, err
+}
+
+// igZonedDate matches a date followed by a zone offset, its sign possibly
+// lost to a space, and captures the date.
+var igZonedDate = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)(?:[ +-]\d{2}:?\d{2}|Z)$`)
 
 // fetchActivityEpics maps market names to the epics the activity history
 // pairs them with over [from, to].
@@ -638,9 +690,9 @@ func (i *IG) fetchActivityEpics(ctx context.Context, from, to time.Time) (map[st
 
 	out := map[string]map[string]bool{}
 	for page := 0; page < igMaxActivityPages; page++ {
-		body, err := i.doAuthed(ctx, "3", path, q, accountID)
+		body, err := i.doAuthedPaced(ctx, "3", path, q, accountID)
 		if err != nil {
-			return nil, fmt.Errorf("fetch ig activity: %w", err)
+			return nil, fmt.Errorf("fetch ig activity page %d: %w", page+1, err)
 		}
 		var resp struct {
 			Activities []struct {
@@ -674,7 +726,18 @@ func (i *IG) fetchActivityEpics(ctx context.Context, from, to time.Time) (map[st
 		if at := strings.Index(path, "/history/"); at >= 0 {
 			path = path[at:]
 		}
-		q = next.Query()
+		// IG's link dates its bounds with a zone offset that its own endpoint
+		// refuses, however the "+" is escaped. A date without one is read in
+		// the same zone, so the offset is dropped.
+		q, err = url.ParseQuery(strings.ReplaceAll(next.RawQuery, "+", "%2B"))
+		if err != nil {
+			return nil, fmt.Errorf("parse ig activity paging: %w", err)
+		}
+		for _, bound := range []string{"from", "to"} {
+			if m := igZonedDate.FindStringSubmatch(q.Get(bound)); m != nil {
+				q.Set(bound, m[1])
+			}
+		}
 		q.Del("version")
 	}
 	return nil, fmt.Errorf("ig activity exceeds %d pages of %d: refusing a truncated instrument map", igMaxActivityPages, igActivityPageSize)
@@ -693,7 +756,7 @@ func (i *IG) fetchDailyBars(ctx context.Context, epic string, from, to time.Time
 	q.Set("to", truncUTCDay(to).Add(24*time.Hour-time.Second).Format(igTimeFormat))
 	q.Set("pageSize", "0")
 
-	body, err := i.doAuthed(ctx, "3", "/prices/"+url.PathEscape(epic), q, accountID)
+	body, err := i.doAuthedPaced(ctx, "3", "/prices/"+url.PathEscape(epic), q, accountID)
 	if err != nil {
 		switch {
 		case strings.Contains(string(body), "exceeded-account-historical-data-allowance"):

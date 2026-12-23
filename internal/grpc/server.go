@@ -60,6 +60,7 @@ type Server struct {
 	metricsSvc        *service.MetricsService
 	reportSvc         *service.ReportService
 	portfolioSvc      reportPortfolios
+	ownershipSvc      ownershipService
 	snapshotRepo      *repository.SnapshotRepo
 	userRepo          *repository.UserRepo
 	attestSvc         *attestation.Service
@@ -107,6 +108,7 @@ type Services struct {
 	MetricsSvc   *service.MetricsService
 	ReportSvc    *service.ReportService
 	PortfolioSvc reportPortfolios
+	OwnershipSvc ownershipService
 	SnapshotRepo *repository.SnapshotRepo
 	UserRepo     *repository.UserRepo
 	AttestSvc    *attestation.Service
@@ -125,6 +127,7 @@ func NewServer(logger *zap.Logger, svcs Services, opts ServerOptions) *Server {
 		metricsSvc:        svcs.MetricsSvc,
 		reportSvc:         svcs.ReportSvc,
 		portfolioSvc:      svcs.PortfolioSvc,
+		ownershipSvc:      svcs.OwnershipSvc,
 		snapshotRepo:      svcs.SnapshotRepo,
 		userRepo:          svcs.UserRepo,
 		attestSvc:         svcs.AttestSvc,
@@ -217,6 +220,10 @@ var methodsRequireJWT = map[string]bool{
 	"/enclave.EnclaveService/GetPerformanceMetrics": true,
 	"/enclave.EnclaveService/GetSnapshotTimeSeries": true,
 	"/enclave.EnclaveService/GetAggregatedMetrics":  true,
+
+	"/enclave.EnclaveService/ListConnectionOwnership":   true,
+	"/enclave.EnclaveService/RequestOwnershipChallenge": true,
+	"/enclave.EnclaveService/SubmitOwnershipProof":      true,
 }
 
 // resolveUserUID returns the authenticated caller UID (AUTH-002). When
@@ -285,7 +292,7 @@ func (s *Server) authInterceptor(
 	}
 
 	// Inject verified user UID into context — handlers must use this, not req.UserUid
-	ctx = auth.WithUserUID(ctx, claims.Sub)
+	ctx = auth.WithPlaces(auth.WithUserUID(ctx, claims.Sub), claims.Places)
 	return handler(ctx, req)
 }
 
@@ -352,16 +359,24 @@ func (s *Server) HealthCheck(ctx context.Context, req *pb.HealthCheckRequest) (*
 func (s *Server) CreateUserConnection(ctx context.Context, req *pb.CreateUserConnectionRequest) (*pb.CreateUserConnectionResponse, error) {
 	// AUTH-002: prefer the JWT-verified uid over the body-supplied one.
 	userUID := resolveUserUID(ctx, req.UserUid)
+	label := service.ConnectionLabel(req.Exchange, req.Label)
 
 	if err := validation.ValidateCreateConnection(&validation.CreateConnectionRequest{
 		UserUID:    userUID,
 		Exchange:   req.Exchange,
-		Label:      req.Label,
+		Label:      label,
 		APIKey:     req.ApiKey,
 		APISecret:  req.ApiSecret,
 		Passphrase: req.Passphrase,
 	}); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	var rebuildFrom time.Time
+	if req.RebuildHistory {
+		var err error
+		if rebuildFrom, err = validation.ParseRebuildFrom(req.RebuildFrom, time.Now()); err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
 	}
 
 	if s.connSvc == nil {
@@ -383,23 +398,29 @@ func (s *Server) CreateUserConnection(ctx context.Context, req *pb.CreateUserCon
 		}
 	}
 
-	err := s.connSvc.Create(ctx, &service.CreateConnectionRequest{
+	createReq := &service.CreateConnectionRequest{
 		UserUID:           userUID,
 		Exchange:          req.Exchange,
-		Label:             req.Label,
+		Label:             label,
 		APIKey:            req.ApiKey,
 		APISecret:         req.ApiSecret,
 		Passphrase:        req.Passphrase,
 		ExcludeFromReport: req.ExcludeFromReport,
 		RebuildHistory:    req.RebuildHistory,
-	})
-	if err != nil {
+		RebuildFrom:       rebuildFrom,
+		Places:            auth.PlacesFromContext(ctx),
+	}
+	if err := s.connSvc.Create(ctx, createReq); err != nil {
 		if errors.Is(err, service.ErrConnectionAlreadyExists) {
 			return &pb.CreateUserConnectionResponse{
 				Success: true,
 				UserUid: userUID,
 				Error:   service.ExistingConnectionNoopMessage,
 			}, nil
+		}
+		if code := service.PlaceRefusalCode(err); code != "" {
+			s.logger.Warn("create connection refused", zap.String("user_uid", userUID), zap.String("reason", code))
+			return &pb.CreateUserConnectionResponse{Success: false, UserUid: userUID, Error: code}, nil
 		}
 		s.logger.Error("create connection failed", zap.Error(err))
 		return &pb.CreateUserConnectionResponse{
@@ -413,7 +434,11 @@ func (s *Server) CreateUserConnection(ctx context.Context, req *pb.CreateUserCon
 		}, nil
 	}
 
-	return &pb.CreateUserConnectionResponse{Success: true, UserUid: userUID}, nil
+	return &pb.CreateUserConnectionResponse{
+		Success:                 true,
+		UserUid:                 userUID,
+		RebuildHistoryRequested: &createReq.RebuildHistory,
+	}, nil
 }
 
 // ProcessSyncJob implements EnclaveService.
@@ -502,11 +527,6 @@ func (s *Server) GetPerformanceMetrics(ctx context.Context, req *pb.PerformanceM
 	if err := validation.ValidateOptionalTimestampMillis(req.EndDate, "end_date"); err != nil {
 		return &pb.PerformanceMetricsResponse{Success: false, Error: err.Error()}, nil
 	}
-	if req.StartDate != 0 && req.EndDate != 0 {
-		if err := validation.ValidateTimestampRange(time.UnixMilli(req.StartDate), time.UnixMilli(req.EndDate)); err != nil {
-			return &pb.PerformanceMetricsResponse{Success: false, Error: err.Error()}, nil
-		}
-	}
 	exchange := strings.ToLower(rawExchange)
 
 	start := time.UnixMilli(req.StartDate)
@@ -516,6 +536,14 @@ func (s *Server) GetPerformanceMetrics(ctx context.Context, req *pb.PerformanceM
 	}
 	if req.EndDate == 0 {
 		end = time.Now()
+	}
+	// The defaults are resolved first: checked only when both bounds were
+	// given, one bound alone escaped the range cap.
+	if !start.Before(end) {
+		return &pb.PerformanceMetricsResponse{Success: false, Error: "start_date must be before end_date"}, nil
+	}
+	if err := validation.ValidateTimestampRange(start, end); err != nil {
+		return &pb.PerformanceMetricsResponse{Success: false, Error: err.Error()}, nil
 	}
 
 	excludedConnectionKeys := map[string]struct{}{}
@@ -575,6 +603,7 @@ func (s *Server) GetSnapshotTimeSeries(ctx context.Context, req *pb.SnapshotTime
 	if err := validation.ValidateOptionalTimestampMillis(req.EndDate, "end_date"); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	// A start alone asks for the whole record (the report period picker), so only a pair is capped.
 	if req.StartDate != 0 && req.EndDate != 0 {
 		if req.StartDate >= req.EndDate {
 			return nil, status.Error(codes.InvalidArgument, "end_date must be after start_date")
@@ -594,7 +623,7 @@ func (s *Server) GetSnapshotTimeSeries(ctx context.Context, req *pb.SnapshotTime
 		end = time.Now()
 	}
 
-	snapshots, err := s.snapshotRepo.GetByUserAndDateRange(ctx, userUID, start, end)
+	snapshots, err := service.MeasuredSnapshots(ctx, s.snapshotRepo, userUID, start, end)
 	if err != nil {
 		return nil, status.Error(codes.Internal, s.sanitizeErrorForClient(err))
 	}
@@ -838,7 +867,8 @@ func (s *Server) GenerateSignedReport(ctx context.Context, req *pb.ReportRequest
 		EnclaveMode:        currentEnclaveMode(),
 		AnnualizationDays:  int32(report.AnnualizationDays),
 	}
-	resp.ExchangeDetails = mapExchangeDetails(report.ExchangeDetails, report.Exchanges)
+	resp.ExchangeDetails = mapExchangeDetails(report.ExchangeDetails, report.Exchanges, report.PayloadVersion)
+	resp.OwnershipVerified = report.OwnershipEstablished()
 	resp.SignedPayload = s.signedPayload(report)
 	if payload := s.percentSignedPayload(report); payload != "" {
 		resp.PercentSignedPayload = payload
@@ -1004,7 +1034,7 @@ func (s *Server) resolveReportPeriod(
 		return time.Time{}, time.Time{}, fmt.Errorf("end_date must be after start_date")
 	}
 
-	snapshots, err := s.snapshotRepo.GetByUserAndDateRange(ctx, userUID, rangeStart, rangeEnd)
+	snapshots, err := service.MeasuredSnapshots(ctx, s.snapshotRepo, userUID, rangeStart, rangeEnd)
 	if err != nil {
 		return time.Time{}, time.Time{}, err
 	}

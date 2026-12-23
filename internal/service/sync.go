@@ -18,6 +18,7 @@ import (
 	"github.com/trackrecord/enclave/internal/errsanitize"
 	"github.com/trackrecord/enclave/internal/rebuilderclient"
 	"github.com/trackrecord/enclave/internal/repository"
+	"github.com/trackrecord/enclave/internal/shape"
 	"go.uber.org/zap"
 	"golang.org/x/sync/singleflight"
 )
@@ -84,6 +85,28 @@ func (s *SyncService) activityWindowStart(ctx context.Context, connMeta *reposit
 		if latest, err := s.snapshotRepo.GetLatestByUserExchangeLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label); err == nil && latest != nil {
 			last = latest.Timestamp.UTC()
 		}
+		// A sync rewriting today's own row reads from where the row before
+		// today left off, not from today's row: the pass that first wrote
+		// today read back to that row, past any missed days, and a rewrite
+		// starting a day back would drop those days' flows from the row.
+		if !last.IsZero() && !last.Before(startOfDay) {
+			last = time.Time{}
+			if prev, err := s.snapshotRepo.GetLatestByUserExchangeLabelBefore(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label, startOfDay); err == nil && prev != nil {
+				last = prev.Timestamp.UTC()
+			}
+			// A start older than the row before today belongs to a read that
+			// rows written since (a gap repair) now cover: starting there
+			// would book their flows a second time on today's row.
+			if start := s.sameDayWindowStart(ctx, connMeta, startOfDay); start != nil && !last.IsZero() && !start.Before(last) {
+				s.logger.Debug("same-day rewrite reads from where today's first write began",
+					zap.String("user_uid", connMeta.UserUID),
+					zap.String("exchange", connMeta.Exchange),
+					zap.String("label", connMeta.Label),
+					zap.Time("window_start", *start),
+				)
+				return *start
+			}
+		}
 	}
 
 	start, widened, clamped := resolveActivityWindow(startOfDay, last)
@@ -137,28 +160,69 @@ func resolveActivityWindow(startOfDay, lastSnapshot time.Time) (start time.Time,
 // mid-day: a ledger dated by day (IBKR Flex) stamps a flow at midnight, and a
 // window resuming mid-morning would drop it for good.
 var instantLedgerExchanges = map[string]bool{
+	"alpaca":      true, // filtered on created_at, not on the settlement date
 	"binance":     true,
 	"bitget":      true,
 	"bybit":       true,
 	"hyperliquid": true,
 	"ig":          true,
+	"ig_demo":     true,
+	"mt5":         true, // the connector reads deals the bridge dates ahead of the clock (mtDealClockSlack)
 	"okx":         true,
+	"polymarket":  true,
+	"predictfun":  true,
 }
 
 // lastLiveRead is when the sync that wrote the connection's latest snapshot
 // began, or nil when that is not known. sync_status keeps one stamp per
-// connection and only a completed sync sets it alongside a written row, so
-// anything else reads as unknown.
+// connection and on an instant ledger only a sync that wrote its row moves it
+// (recordSyncStatus), so it survives the attempts that failed or were skipped
+// since. A stamp left by an attempt that wrote nothing carries no window start
+// and reads as unknown.
 func (s *SyncService) lastLiveRead(ctx context.Context, connMeta *repository.ExchangeConnection) *time.Time {
 	if s.syncStatus == nil || connMeta == nil || !instantLedgerExchanges[normalizeExchange(connMeta.Exchange)] {
 		return nil
 	}
 	st, err := s.syncStatus.GetByUserExchangeLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label)
-	if err != nil || st.Status != "completed" || st.LastSyncTime == nil {
+	if err != nil || st.LastSyncTime == nil || (st.Status != "completed" && st.LastWindowStart == nil) {
 		return nil
 	}
 	read := st.LastSyncTime.UTC()
 	return &read
+}
+
+// sameDayWindowStart is where the pass that wrote today's row began reading,
+// for a sync about to rewrite that row, or nil when that is not known.
+//
+// Starting such a rewrite at the previous row's midnight re-reads the hours
+// that row already booked when it was itself written mid-day: deposit on X,
+// manual sync on X, manual sync on D, and the deposit lands on X and on D. The
+// stamp the midnight pass left says only when it ran, so the start is kept
+// beside it (sync_statuses.last_window_start). A rewrite records the start it
+// used, so repeated rewrites keep today's first start.
+//
+// Only an instant ledger can start mid-day (instantLedgerExchanges). A NULL
+// column, a stamp from before today, or a start outside the lookback falls
+// back to the previous row's midnight.
+func (s *SyncService) sameDayWindowStart(ctx context.Context, connMeta *repository.ExchangeConnection, startOfDay time.Time) *time.Time {
+	if s.syncStatus == nil || connMeta == nil || !instantLedgerExchanges[normalizeExchange(connMeta.Exchange)] {
+		return nil
+	}
+	st, err := s.syncStatus.GetByUserExchangeLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label)
+	// No status check: only a completed pass that wrote its row sets the
+	// start, any other stamp clears it, and a failed attempt keeps the stamp
+	// and the start of the pass that wrote today's row.
+	if err != nil || st.LastSyncTime == nil || st.LastWindowStart == nil {
+		return nil
+	}
+	if st.LastSyncTime.UTC().Before(startOfDay) {
+		return nil
+	}
+	start := st.LastWindowStart.UTC()
+	if !start.Before(startOfDay) || start.Before(startOfDay.Add(-maxActivityLookback)) {
+		return nil
+	}
+	return &start
 }
 
 // resumeAfterLastRead moves the window start to where the previous live read
@@ -230,9 +294,26 @@ type reconstructOpts struct {
 	// examined and stays. Zero means the rebuilder stated no horizon, and the
 	// prune falls back to owning the whole rebuilt history.
 	coveredFrom time.Time
+	// since is the first day asked of the external rebuilder, zero for its
+	// default window.
+	since time.Time
 	// written receives the days a real run upserted, without the connect-time
 	// row it superseded.
 	written func([]*repository.Snapshot)
+	// keepLiveDays stops an external rebuild, or a marked in-enclave one
+	// (markedReconstruction), at the connection's first live day: every
+	// rebuilt day dated on or after it is dropped before the witness gate and
+	// the upsert (dropDaysFromFirstLive, keepLiveDaysOfMarked). Set only by the admin
+	// reconstruct entrypoints. The connect-time backfill and the midnight
+	// recalibration leave it false on purpose: there the rebuilt rows upsert
+	// over the connect-day live row to retire its inception deposit.
+	keepLiveDays bool
+	// cut receives how keepLiveDays cut the series, when a live day is stored.
+	// For the dry-run answer, which otherwise shows only the kept days.
+	cut func(LiveDayCut)
+	// diagnostics receives what an in-enclave provider reports about its own
+	// run (connector.HistoryDiagnosticsReporter), failed or not.
+	diagnostics func(any)
 }
 
 // rebuiltDays are the dates, UTC midnight, a reconstruction wrote in this pass.
@@ -324,12 +405,12 @@ func reconstructsEverySync(exchange string) bool {
 // capital flows from the settled-balance residual rather than trusting the
 // broker's cashflow report alone (see doc/plan-balance-reconciled-cashflow.md).
 // An exchange belongs here only once its ledger is proven complete — realized
-// P&L + charges reconcile to ~0 residual over an account's life (the
-// cmd/ig-probe gate) — otherwise an under-reported fee would surface as a
+// P&L + charges reconcile to ~0 residual over an account's life —
+// otherwise an under-reported fee would surface as a
 // phantom withdrawal. IG earns it: its demo top-ups appear in NO transaction
 // endpoint, so only the balance reveals them. Add others one at a time, each
-// after its own reconciliation check.
-var balanceReconciledExchanges = []string{"ig"}
+// after its own reconciliation check. A demo connection is stored as ig_demo.
+var balanceReconciledExchanges = []string{"ig", "ig_demo"}
 
 func isBalanceReconciled(exchange string) bool {
 	e := strings.ToLower(exchange)
@@ -359,6 +440,14 @@ func (s *SyncService) everySyncReconstructSince(ctx context.Context, connMeta *r
 
 // SyncService orchestrates exchange synchronization.
 type SyncService struct {
+	// freeMarginPlans holds the free-margin rewrites a dry run computed,
+	// which apply writes (free_margin_rewrite.go). Zero value ready.
+	freeMarginPlans freeMarginPlanStore
+
+	// positionShapes holds the day's position reading per connection
+	// (shape.go). Zero value ready.
+	positionShapes shape.Daily
+
 	connSvc      *ConnectionService
 	snapshotRepo *repository.SnapshotRepo
 	syncStatus   *repository.SyncStatusRepo
@@ -391,12 +480,15 @@ type SyncService struct {
 	deferredRetries map[string]bool
 	// deferAfter stands in for time.AfterFunc in tests.
 	deferAfter func(time.Duration, func())
+	// notifyRun runs a late-write analytics ping (notifyAnalyticsAsync); nil
+	// = a goroutine of its own. Tests run it inline.
+	notifyRun func(func())
 
 	// backfills holds the connections whose statement backfill is running,
 	// keyed user|exchange|label, so a sync and an admin call never read the
 	// same year twice at once. Guarded by backfillMu.
 	backfillMu sync.Mutex
-	backfills  map[string]bool
+	backfills  map[string]*backfillClaim
 
 	// connectorGroup collapses concurrent builds of the SAME connector
 	// (E-M1, CONN-11 residue 2). getOrCreateConnector was check-then-create:
@@ -553,12 +645,18 @@ type SyncResult struct {
 	// RateLimited is the typed form of "the broker is pacing us, retry
 	// later". Error is sanitized before it is stored (egressSyncError), so
 	// the text no longer carries the connector's own words and the string
-	// predicate that used to arm the deferred retry stopped matching: from
-	// 2026-09-09 the loser of a shared Flex token race was recorded as
+	// predicate that used to arm the deferred retry stopped matching: the
+	// loser of a shared Flex token race was recorded as
 	// "get balance: sync failed" and never retried, and two accounts on one
 	// token took turns having a day. Set from the RAW error at the failure
 	// site, where the words are still there.
 	RateLimited bool `json:"rate_limited,omitempty"`
+
+	// CredentialsRejected marks a failure only the account holder can clear:
+	// the broker answered and refused the stored credential for good. Set
+	// from the RAW error at the failure site (isCredentialRejection), for the
+	// same reason as RateLimited: the sanitized text no longer says why.
+	CredentialsRejected bool `json:"credentials_rejected,omitempty"`
 
 	// CapabilityWarnings carries key-scope gaps the connector discovered
 	// while fetching the balance (connector.CapabilityWarner) — recorded in
@@ -572,12 +670,12 @@ type SyncResult struct {
 	// write status "pending" instead of "error": a planned re-sync a few
 	// hours out is a report, not a failure, and painting it red is exactly
 	// the "blame the user's credentials" pattern this codebase keeps
-	// re-learning (see CTO/PEA, 2026-08-27).
+	// re-learning.
 	RetryArmed bool `json:"retry_armed,omitempty"`
 
 	// Skipped marks a sync that intentionally wrote nothing because the
 	// broker's freshest statement predates the last trading day — stamping it
-	// with today's date would fabricate a phantom snapshot (audit 2026-08-01).
+	// with today's date would fabricate a phantom snapshot.
 	// The gap is honest: a deferred retry re-syncs once the statement window
 	// clears, and the nightly reconstruction fills the day regardless.
 	Skipped    bool   `json:"skipped,omitempty"`
@@ -589,6 +687,18 @@ type SyncResult struct {
 	// run; the caller starts it once the snapshot is saved
 	// (startBackfillIfDue).
 	backfillDue bool
+	// historyWritten marks a sync whose every-sync reconstruction wrote days,
+	// whatever became of the live row after it: those days are as new to
+	// analytics as the row would have been.
+	historyWritten bool
+	// connectionGone marks a connection deleted while it was read (dropGone).
+	connectionGone bool
+	// windowStart is where this pass's activity window began, recorded with
+	// the status of a pass that wrote its row (sameDayWindowStart).
+	windowStart time.Time
+	// readAt is taken just before this connection's balance is read. The
+	// next window of an instant ledger resumes there (lastLiveRead).
+	readAt time.Time
 }
 
 // SyncUser synchronizes all exchanges for a user (manual sync).
@@ -644,6 +754,10 @@ func (s *SyncService) SyncUser(ctx context.Context, userUID string) ([]*SyncResu
 	}
 
 	wg.Wait()
+	// A manual sync writes a connection's first snapshot, at any hour.
+	if wantsAnalyticsNotify(results...) {
+		s.notifyAnalyticsAsync(userUID, "manual sync")
+	}
 	return results, nil
 }
 
@@ -692,6 +806,9 @@ func (s *SyncService) SyncExchange(ctx context.Context, userUID, exchange string
 	for _, conn := range connections {
 		results = append(results, s.syncConnection(ctx, conn))
 	}
+	if wantsAnalyticsNotify(results...) {
+		s.notifyAnalyticsAsync(userUID, "manual sync")
+	}
 	return aggregateSyncResults(userUID, exchange, results)
 }
 
@@ -706,7 +823,72 @@ func (s *SyncService) SyncExchange(ctx context.Context, userUID, exchange string
 // Uses connSvc.repo.GetByUserExchangeLabel directly (TRIM-tolerant exact
 // lookup) instead of GetActiveConnections + filter, so a fresh capability
 // detection on the underlying pool can't mask a real row.
+//
+// It runs at any hour (admin sync-connection), so analytics is told about
+// what it wrote.
 func (s *SyncService) SyncConnectionScheduledByLabel(ctx context.Context, userUID, exchange, label string) *SyncResult {
+	result := s.syncConnectionByLabel(ctx, userUID, exchange, label)
+	if wantsAnalyticsNotify(result) {
+		s.notifyAnalyticsAsync(userUID, "connection re-synced")
+	}
+	return result
+}
+
+// SyncConnectionOnConnect takes a new or re-authorized connection's first live
+// snapshot: the post-create hook's sync. Analytics is told about it now unless
+// a history rebuild follows (rebuildFollows), or the statement backfill this
+// sync starts: either pings once it ends, and a ping before that would publish
+// the connection as imported with a single live day.
+func (s *SyncService) SyncConnectionOnConnect(ctx context.Context, userUID, exchange, label string, rebuildFollows bool) *SyncResult {
+	result := s.syncConnectionByLabel(ctx, userUID, exchange, label)
+	if !rebuildFollows && wantsAnalyticsNotify(result) {
+		s.notifyAnalyticsAsync(userUID, "first sync after connect")
+	}
+	return result
+}
+
+// SyncConnectionOnReconnect runs after an existing connection took new
+// credentials. A day that already has its row keeps it, or retyping a key
+// would choose when the day is measured (isManualSyncAllowed); only the
+// failure the new credentials answer is then cleared.
+func (s *SyncService) SyncConnectionOnReconnect(ctx context.Context, userUID, exchange, label string) *SyncResult {
+	result := &SyncResult{UserUID: userUID, Exchange: exchange, Label: label}
+	_, err := s.snapshotRepo.GetByUserExchangeLabelAndDate(ctx, userUID, exchange, label, calendarDay(time.Now().UTC()))
+	if errors.Is(err, repository.ErrNotFound) {
+		return s.SyncConnectionOnConnect(ctx, userUID, exchange, label, false)
+	}
+	if err != nil {
+		result.Error = egressSyncError("read today's snapshot", err)
+		return result
+	}
+	result.Skipped = true
+	if err := s.clearSyncFailure(ctx, userUID, exchange, label); err != nil {
+		result.Error = egressSyncError("clear sync failure", err)
+	}
+	return result
+}
+
+// clearSyncFailure ends a recorded failure without a sync: the stamps of the
+// pass that wrote the last row stay, since the next read resumes from them.
+func (s *SyncService) clearSyncFailure(ctx context.Context, userUID, exchange, label string) error {
+	if s.syncStatus == nil {
+		return nil
+	}
+	st, err := s.syncStatus.GetByUserExchangeLabel(ctx, userUID, exchange, label)
+	if errors.Is(err, repository.ErrNotFound) || (err == nil && st.Status != "error") {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read sync status: %w", err)
+	}
+	if err := s.syncStatus.UpdateStatus(ctx, userUID, exchange, label, "completed", ""); err != nil {
+		return fmt.Errorf("update sync status: %w", err)
+	}
+	s.notifyAnalyticsAsync(userUID, "connection reconnected")
+	return nil
+}
+
+func (s *SyncService) syncConnectionByLabel(ctx context.Context, userUID, exchange, label string) *SyncResult {
 	conn, err := s.connSvc.GetActiveConnectionByLabel(ctx, userUID, exchange, label)
 	if err != nil {
 		return &SyncResult{
@@ -768,7 +950,10 @@ func (s *SyncService) syncConnection(ctx context.Context, connMeta *repository.E
 		return result
 	}
 
-	if err := s.snapshotRepo.Upsert(ctx, result.snapshot); err != nil {
+	if err := s.saveOwned(ctx, connMeta, []*repository.Snapshot{result.snapshot}); errors.Is(err, errConnectionGone) {
+		result.dropGone()
+		return result
+	} else if err != nil {
 		result.Error = egressSyncError("save snapshot", err)
 		s.logger.Error("sync failed: save snapshot",
 			zap.String("user_uid", connMeta.UserUID),
@@ -889,7 +1074,8 @@ func (s *SyncService) SyncUserScheduledDueAtomic(ctx context.Context, userUID st
 
 	// Phase 3: Atomic save
 	if len(snapshots) > 0 {
-		if err := s.snapshotRepo.UpsertBatch(ctx, snapshots); err != nil {
+		gone, err := s.snapshotRepo.UpsertOwned(ctx, snapshots)
+		if err != nil {
 			s.logger.Error("atomic snapshot save failed - transaction rolled back",
 				zap.String("user_uid", userUID),
 				zap.Int("snapshots", len(snapshots)),
@@ -903,6 +1089,12 @@ func (s *SyncService) SyncUserScheduledDueAtomic(ctx context.Context, userUID st
 				}
 			}
 		} else {
+			for _, r := range results {
+				if r.snapshot != nil && slices.Contains(gone, r.snapshot.ConnectionID) {
+					s.logConnectionGone(userUID, r.Exchange, 1)
+					r.dropGone()
+				}
+			}
 			// Mark all with snapshots as success
 			for _, r := range results {
 				if r.snapshot != nil && r.Error == "" {
@@ -911,7 +1103,7 @@ func (s *SyncService) SyncUserScheduledDueAtomic(ctx context.Context, userUID st
 			}
 			s.logger.Info("atomic snapshot save completed",
 				zap.String("user_uid", userUID),
-				zap.Int("snapshots_saved", len(snapshots)),
+				zap.Int("snapshots_saved", len(snapshots)-len(gone)),
 			)
 		}
 	}
@@ -923,9 +1115,8 @@ func (s *SyncService) SyncUserScheduledDueAtomic(ctx context.Context, userUID st
 	// into Neon, so the dashboard showed no error, no banner, no hint — just an
 	// empty account, indefinitely. It only hits connections whose FIRST sync
 	// fails, which means it only ever hit brand-new users, at the exact moment
-	// they were deciding whether the product works (2026-08-23: a cTrader
-	// connection created at 15:21 was still silent two days and two daily
-	// passes later; the user wrote in to say nothing on the site worked).
+	// they were deciding whether the product works: a connection could stay
+	// silent through several daily passes with nothing on the site to say why.
 	//
 	// recordSyncStatus leaves lastSyncTime untouched on a failure, so this
 	// stays compatible with the retry paths below, which rely on a failed
@@ -958,6 +1149,13 @@ func (s *SyncService) SyncUserScheduledDueAtomic(ctx context.Context, userUID st
 				s.scheduleDeferredRetry(conn, rateLimitRetryDelay)
 			}
 		}
+	}
+
+	// The pass is analytics' nightly input only while it lands before the
+	// nightly copy. One that runs past it, on a night of slow statements, or
+	// that an operator starts by hand (admin sync-now), says what it wrote.
+	if lateForNightlyAnalytics(lateWriteClock()) && wantsAnalyticsNotify(results...) {
+		s.notifyAnalyticsAsync(userUID, "scheduled pass after the nightly copy")
 	}
 
 	return results, nil
@@ -1020,7 +1218,7 @@ func lastExpectedStatementDate(startOfDay time.Time) time.Time {
 // Connectors that don't report freshness (everything except statement-based
 // brokers) and statements without a parsable date fail open: empty reason.
 //
-// This is the root fix for the phantom-snapshot defect (audit 2026-08-01): the
+// This is the root fix for the phantom-snapshot defect: the
 // midnight sync used to write the statement's two-day-old equity under today's
 // date; on weekend dates the backfill never revisits the row, so the stale
 // value became a permanent fake ±N% zigzag in every derived metric.
@@ -1083,6 +1281,9 @@ func (s *SyncService) warnOnAberrantDailyMove(ctx context.Context, snap *reposit
 // is lost, and the next daily pass retries (a failed sync records no status, so
 // the connection stays "due"). Dedup'd per connection ID so repeated 1018s don't
 // stack timers.
+//
+// The retry lands hours after analytics' nightly copy, so each retry that
+// writes pings analytics for its user (finishDeferredRetry).
 func (s *SyncService) scheduleDeferredRetry(conn *repository.ExchangeConnection, delay time.Duration) {
 	if conn == nil {
 		return
@@ -1111,12 +1312,9 @@ func (s *SyncService) scheduleDeferredRetry(conn *repository.ExchangeConnection,
 	)
 
 	after(delay, func() {
-		defer func() {
-			s.deferMu.Lock()
-			delete(s.deferredRetries, conn.ID)
-			s.deferMu.Unlock()
-		}()
-		s.retryConnectionDeferred(conn)
+		wrote := false
+		defer func() { s.finishDeferredRetry(conn, wrote) }()
+		wrote = s.retryConnectionDeferred(conn)
 	})
 }
 
@@ -1128,14 +1326,18 @@ var deferredRetryTimeout = connector.FlexPollBudget() + 5*time.Minute
 // retryConnectionDeferred re-syncs one connection out-of-band and saves its
 // snapshot independently of the daily batch. It never schedules another deferral:
 // one retry per daily cycle bounds the work, and if it still fails the next daily
-// pass picks the connection up.
-func (s *SyncService) retryConnectionDeferred(conn *repository.ExchangeConnection) {
+// pass picks the connection up. Reports whether it wrote rows analytics has to
+// hear about (wantsAnalyticsNotify).
+func (s *SyncService) retryConnectionDeferred(conn *repository.ExchangeConnection) (wrote bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), deferredRetryTimeout)
 	defer cancel()
 
 	attempt := time.Now().UTC()
 	result := s.buildConnectionSnapshot(ctx, conn)
 	defer s.startBackfillIfDue(conn, result)
+	// Decided once the save below is settled, on every return: the every-sync
+	// reconstruction can have written days before a live read that failed.
+	defer func() { wrote = wantsAnalyticsNotify(result) }()
 	if result.Error != "" {
 		s.logger.Warn("deferred rate-limit retry still failing",
 			zap.String("user_uid", conn.UserUID),
@@ -1148,7 +1350,10 @@ func (s *SyncService) retryConnectionDeferred(conn *repository.ExchangeConnectio
 	if result.snapshot == nil {
 		return
 	}
-	if err := s.snapshotRepo.UpsertBatch(ctx, []*repository.Snapshot{result.snapshot}); err != nil {
+	if err := s.saveOwned(ctx, conn, []*repository.Snapshot{result.snapshot}); errors.Is(err, errConnectionGone) {
+		result.dropGone()
+		return
+	} else if err != nil {
 		s.logger.Error("deferred rate-limit retry save failed",
 			zap.String("user_uid", conn.UserUID),
 			zap.String("exchange", conn.Exchange),
@@ -1164,6 +1369,7 @@ func (s *SyncService) retryConnectionDeferred(conn *repository.ExchangeConnectio
 		zap.String("exchange", conn.Exchange),
 		zap.String("label", conn.Label),
 	)
+	return
 }
 
 // buildConnectionSnapshot builds a snapshot without saving (for atomic batch).
@@ -1185,11 +1391,17 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 		return result
 	}
 	rebuilt, backfill, rerr := s.reconstructIfEverySync(ctx, connMeta, conn, result)
+	if errors.Is(rerr, errConnectionGone) {
+		result.dropGone()
+		return result
+	}
 	result.backfillDue = backfill
+	result.historyWritten = len(rebuilt) > 0
 	if errors.Is(rerr, connector.ErrStatementNotPublished) {
 		s.deferStatement(ctx, conn, connMeta, result, statementNotPublishedReason())
 		return result
 	}
+	result.readAt = time.Now().UTC()
 	balance, ok := s.liveBalance(ctx, conn, connMeta, result, start)
 	if !ok {
 		return result
@@ -1210,18 +1422,39 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 	if !liveHoldsPreviousStatement(connMeta.Exchange) {
 		rebuilt = nil
 	}
-	act := s.readActivity(ctx, conn, connMeta, s.activityWindowStart(ctx, connMeta, startOfDay), now, rebuilt)
+	windowStart, err := s.flooredWindowStart(ctx, connMeta, startOfDay)
+	if err != nil {
+		result.Error = egressSyncError("read history floor", err)
+		return result
+	}
+	result.windowStart = windowStart
+	act := s.readActivity(ctx, conn, connMeta, result.windowStart, now, rebuilt)
 	// After the cashflow read: Bybit and OKX find their gaps there.
 	s.collectCapabilityWarnings(conn, connMeta, result)
+	s.logEquityBasis(conn, connMeta)
+	s.logBalanceCrossCheck(conn, connMeta)
+	s.logBalanceDegradations(conn, connMeta)
 	s.completeBreakdown(ctx, conn, connMeta, act.breakdown, balance)
+	native := liveNative{deposits: act.deposits, withdrawals: act.withdrawals}
 	// Everything below compares with stored rows, which are in USD: convert
 	// first.
 	fx, ok := s.convertLive(ctx, conn, connMeta, balance, &act, startOfDay, result)
 	if !ok {
 		return result
 	}
+	native.fx = fx
 
-	deposits, withdrawals := s.reconcileCapitalFlow(ctx, connMeta, startOfDay, act.trades, balance.Equity, balance.UnrealizedPnL, act.fundingCharges, act.deposits, act.withdrawals)
+	deposits, withdrawals, ok := s.reconcileCapitalFlow(ctx, connMeta, startOfDay, act.trades, balance.Equity, balance.UnrealizedPnL, act.reconciliationCharges(), act.deposits, act.withdrawals, native, !act.unread)
+	if !ok {
+		s.deferUnreadLedger(connMeta, result)
+		return result
+	}
+	// A ledger that was read states the flows exactly. The published PnL is
+	// only the fallback: its newest mark dips by unpaid winnings and leaves
+	// out maker rebates, and either reads as a flow.
+	if pp, ok := conn.(connector.CumulativePnLProvider); ok && !act.flowsStated {
+		deposits, withdrawals = s.flowsFromPublishedPnL(ctx, pp, connMeta, startOfDay, balance.Equity)
+	}
 	// UX-001: the first snapshot of a connection that reported no cashflow
 	// books the balance it already holds as a deposit, so its returns have a
 	// base and the equity curve an inception marker.
@@ -1230,10 +1463,11 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 	}
 
 	result.snapshot = &repository.Snapshot{
-		UserUID:   connMeta.UserUID,
-		Exchange:  connMeta.Exchange,
-		Label:     connMeta.Label,
-		Timestamp: startOfDay,
+		UserUID:      connMeta.UserUID,
+		Exchange:     connMeta.Exchange,
+		Label:        connMeta.Label,
+		ConnectionID: connMeta.ID,
+		Timestamp:    startOfDay,
 		// equity == realized + unrealized. The available cash is not the
 		// realized balance: on a margin account it can be deeply negative
 		// while the equity is positive.
@@ -1315,6 +1549,11 @@ func (s *SyncService) liveBalance(ctx context.Context, conn connector.Connector,
 	if err != nil {
 		result.Error = egressSyncError("get balance", err)
 		result.RateLimited = isRateLimitError(err.Error())
+		// Never cleared here: an expired IBKR token is named by the reconstruction
+		// that ran first, and this read only finds the token cooling down.
+		if isCredentialRejection(err.Error()) {
+			result.CredentialsRejected = true
+		}
 		s.logger.Error(classifySyncError("get balance: "+err.Error()), zap.String("exchange", connMeta.Exchange), zap.String("label", connMeta.Label), zap.String("step", "get_balance"), zap.Duration("elapsed", time.Since(start)), zap.Error(err))
 		return nil, false
 	}
@@ -1323,8 +1562,8 @@ func (s *SyncService) liveBalance(ctx context.Context, conn connector.Connector,
 }
 
 // skipStaleStatement refuses to stamp a statement older than the last
-// trading day with today's date, which fabricated phantom snapshots (audit
-// 2026-08-01). Writing nothing is honest: the reconstruction fills the day
+// trading day with today's date, which fabricated phantom snapshots. Writing
+// nothing is honest: the reconstruction fills the day
 // and the deferred retry picks up the fresh statement.
 func (s *SyncService) skipStaleStatement(ctx context.Context, conn connector.Connector, connMeta *repository.ExchangeConnection, result *SyncResult, startOfDay time.Time) bool {
 	reason := staleBalanceSkipReason(conn, startOfDay)
@@ -1363,11 +1602,45 @@ type liveActivity struct {
 	trades         []*connector.Trade
 	breakdown      *aggregatedBreakdown
 	fundingCharges float64
-	deposits       float64
-	withdrawals    float64
+	// reconCharges is the funding over [from, now], the window the balance
+	// reconciliation compares; fundingCharges, written on the row, covers the
+	// closed days of fundingWindow. A balance-reconciled venue (IG) books a
+	// charge in the balance the instant it is made, so its reconciliation
+	// needs the instant window or a same-day rewrite reads a charge as a
+	// withdrawal and the next row reads it back as a deposit.
+	reconCharges float64
+	deposits     float64
+	withdrawals  float64
 	// cashflows are the flows deposits and withdrawals were summed from,
 	// kept so a non-USD account can convert each at its own day's rate.
 	cashflows []*connector.Cashflow
+	// flowsStated is true once the venue's cashflow ledger was read, even
+	// empty. A venue without one may still derive its flows another way.
+	flowsStated bool
+	// unread is true when the read of the trades, the funding or the flows
+	// failed: what is missing would pass for a capital flow in the balance
+	// reconciliation.
+	unread bool
+}
+
+// reconciliationCharges is the funding the balance reconciliation subtracts:
+// the instant window's, not the closed days written on the row.
+func (a liveActivity) reconciliationCharges() float64 { return a.reconCharges }
+
+// fundingWindow is the funding a live row carries: whole closed UTC days,
+// [midnight of the activity window's start, midnight of now), the rule the
+// activity recount applies too (a row at D 00:00 carries [D-1 00:00, D
+// 00:00)). The fills and flows keep the instant-to-instant window; funding
+// cannot. Binance and Bybit stamp a settlement on the hour (00:00:00) and
+// post it seconds to minutes later, while the midnight pass reads from
+// 00:00:00 on and the next window resumes at that pass's start stamp:
+// a 00:00 settlement posted after the read fell before every later window
+// and was never counted. On whole days it belongs to the day it opens and
+// is read a day after it was posted. The windows are half-open and touch, so
+// each row counts once, and a pass that rewrites its own day reads the same
+// window again over the same row.
+func fundingWindow(from, now time.Time) (time.Time, time.Time) {
+	return calendarDay(from.UTC()), calendarDay(now.UTC())
 }
 
 // readActivity reads the window's trades, funding fees and cashflows, leaving
@@ -1376,7 +1649,21 @@ type liveActivity struct {
 func (s *SyncService) readActivity(ctx context.Context, conn connector.Connector, connMeta *repository.ExchangeConnection, from, now time.Time, booked rebuiltDays) liveActivity {
 	var act liveActivity
 	var swapSymbols []string
-	act.trades, _ = conn.GetTrades(ctx, from, now)
+	// A connector may hand back the fills it read before failing; they are
+	// kept. The gap itself reaches the sync status through the connector's
+	// CapabilityWarner marker (Binance Portfolio Margin: pm_trades_unreadable).
+	trades, terr := conn.GetTrades(ctx, from, now)
+	if terr != nil {
+		s.logger.Warn("trade fetch failed; the window's trades, volume and fees may be short",
+			zap.String("user_uid", connMeta.UserUID),
+			zap.String("exchange", connMeta.Exchange),
+			zap.String("label", connMeta.Label),
+			zap.Int("trades_read", len(trades)),
+			zap.Error(terr),
+		)
+		act.unread = true
+	}
+	act.trades = trades
 	act.trades = slices.DeleteFunc(act.trades, func(t *connector.Trade) bool { return booked.has(t.Timestamp) })
 	for _, t := range act.trades {
 		if t.MarketType == connector.MarketSwap {
@@ -1384,38 +1671,86 @@ func (s *SyncService) readActivity(ctx context.Context, conn connector.Connector
 		}
 	}
 	act.breakdown = s.aggregateTrades(act.trades)
+	if fl, ok := conn.(connector.FeeLedgerFetcher); ok {
+		if fees, err := fl.GetNetTradingFees(ctx, from, now); err != nil {
+			s.logger.Warn("fee ledger read failed; the window's fees are the fills' own",
+				zap.String("user_uid", connMeta.UserUID),
+				zap.String("exchange", connMeta.Exchange),
+				zap.String("label", connMeta.Label),
+				zap.Error(err),
+			)
+		} else {
+			act.breakdown.getOrCreateMarket(primaryMarketType(connMeta.Exchange)).fees += fees
+		}
+	}
 
 	if ffFetcher, ok := conn.(connector.FundingFeesFetcher); ok {
-		if fees, err := ffFetcher.GetFundingFees(ctx, swapSymbols, from); err == nil {
+		fFrom, fTo := fundingWindow(from, now)
+		if fees, err := ffFetcher.GetFundingFees(ctx, swapSymbols, fFrom); err != nil {
+			act.unread = true
+			s.logger.Debug("funding fee read failed; the window's funding is missing",
+				zap.String("user_uid", connMeta.UserUID),
+				zap.String("exchange", connMeta.Exchange),
+				zap.String("label", connMeta.Label),
+				zap.Error(err),
+			)
+		} else {
+			for _, f := range fees {
+				if !f.Timestamp.UTC().Before(from) {
+					act.reconCharges += f.Amount
+				}
+			}
+			fees = slices.DeleteFunc(fees, func(f *connector.FundingFee) bool {
+				ts := f.Timestamp.UTC()
+				return ts.Before(fFrom) || !ts.Before(fTo)
+			})
 			act.fundingCharges = applyFundingFees(act.breakdown, connMeta.Exchange, fees)
 		}
 	}
-	act.deposits, act.withdrawals, act.cashflows = s.readCashflows(ctx, conn, connMeta, from, booked)
+	s.readCashflows(ctx, conn, connMeta, from, booked, &act)
 	return act
 }
 
-// readCashflows sums the window's deposits and withdrawals, those filed under
-// a day in booked left out. A failed read is logged and leaves the window
-// without flows.
-func (s *SyncService) readCashflows(ctx context.Context, conn connector.Connector, connMeta *repository.ExchangeConnection, from time.Time, booked rebuiltDays) (deposits, withdrawals float64, cashflows []*connector.Cashflow) {
+// readCashflows sums the window's deposits and withdrawals into act, those
+// filed under a day in booked left out, and marks the ledger as read. A failed
+// read is logged and leaves the window without flows.
+func (s *SyncService) readCashflows(ctx context.Context, conn connector.Connector, connMeta *repository.ExchangeConnection, from time.Time, booked rebuiltDays, act *liveActivity) {
 	cfFetcher, ok := conn.(connector.CashflowFetcher)
 	if !ok {
-		return 0, 0, nil
+		return
 	}
 	cashflows, err := cfFetcher.GetCashflows(ctx, from)
 	if err != nil {
-		s.warnCashflowFetchFailed(connMeta, err)
-		return 0, 0, nil
+		if !errors.Is(err, connector.ErrNoCashflowLedger) {
+			s.warnCashflowFetchFailed(connMeta, err)
+			act.unread = true
+		}
+		return
 	}
-	cashflows = slices.DeleteFunc(cashflows, func(cf *connector.Cashflow) bool { return booked.has(cf.Timestamp) })
-	for _, cf := range cashflows {
+	act.cashflows = slices.DeleteFunc(cashflows, func(cf *connector.Cashflow) bool { return booked.has(cf.Timestamp) })
+	for _, cf := range act.cashflows {
 		if cf.Amount > 0 {
-			deposits += cf.Amount
+			act.deposits += cf.Amount
 		} else {
-			withdrawals -= cf.Amount
+			act.withdrawals -= cf.Amount
 		}
 	}
-	return deposits, withdrawals, cashflows
+	act.flowsStated = true
+}
+
+// deferUnreadLedger writes no row for a balance-reconciled connection whose
+// trades, funding or flows could not be read, and arms the retry. A row built
+// on a partial ledger is marked complete with the missing P&L or charges
+// booked as a deposit or a withdrawal, and the next row starts after it.
+func (s *SyncService) deferUnreadLedger(connMeta *repository.ExchangeConnection, result *SyncResult) {
+	result.Skipped = true
+	result.SkipReason = "ledger not read"
+	s.logger.Warn("skipping live snapshot: the ledger was not read and the balance reconciliation needs it whole",
+		zap.String("user_uid", connMeta.UserUID),
+		zap.String("exchange", connMeta.Exchange),
+		zap.String("label", connMeta.Label),
+	)
+	s.scheduleDeferredRetry(connMeta, rateLimitRetryDelay)
 }
 
 // completeBreakdown fills each market's equity from the connector when it
@@ -1556,21 +1891,78 @@ func syncStatusStamp(status string, attempt time.Time) *time.Time {
 }
 
 func (s *SyncService) recordSyncStatus(ctx context.Context, conn *repository.ExchangeConnection, result *SyncResult, lastAttempt time.Time) {
-	if s.syncStatus == nil || conn == nil || result == nil {
+	if s.syncStatus == nil || conn == nil || result == nil || result.connectionGone {
 		return
 	}
 
-	status := "error"
-	errMsg := result.Error
+	status, errMsg := syncStatusRow(result)
+
+	stamp := syncStatusStamp(status, lastAttempt)
+	// On an instant ledger the stamp is where the next read resumes: only a
+	// pass that wrote its row moves it, to the instant that row was read. A
+	// skipped or deferred attempt stamped here sent the retry back to the
+	// previous row's midnight, over hours that row had already booked.
+	if instantLedgerExchanges[normalizeExchange(conn.Exchange)] {
+		switch {
+		case status != "completed":
+			stamp = nil
+		case !result.readAt.IsZero():
+			stamp = &result.readAt
+		}
+	}
+
+	record := &repository.SyncStatus{
+		UserUID:      conn.UserUID,
+		Exchange:     conn.Exchange,
+		Label:        conn.Label,
+		LastSyncTime: stamp,
+		Status:       status,
+		TotalTrades:  result.TradeCount,
+		ErrorMessage: errMsg,
+	}
+	// Only a pass that wrote its row says where that row's read began; any
+	// other stamp is written with a NULL start (sameDayWindowStart).
+	if status == "completed" && result.snapshot != nil && !result.windowStart.IsZero() {
+		ws := result.windowStart.UTC()
+		record.LastWindowStart = &ws
+	}
+
+	if err := s.syncStatus.Upsert(ctx, record); err != nil {
+		s.logger.Warn("failed to persist sync status",
+			zap.String("user_uid", conn.UserUID),
+			zap.String("exchange", conn.Exchange),
+			zap.String("label", conn.Label),
+			zap.Error(err),
+		)
+	}
+}
+
+// syncStatusRow decides the status and errorMessage a sync result is recorded
+// with in sync_statuses. errorMessage carries machine-readable prefixes that
+// analytics mirrors into exchange_status (sync-status-mapping.ts): keep the
+// two vocabularies in step.
+func syncStatusRow(result *SyncResult) (status, errMsg string) {
+	status = "error"
+	errMsg = result.Error
 	switch {
+	case result.CredentialsRejected && !result.Success:
+		// The broker answered and refused the stored credential for good
+		// (an expired Flex token, a revoked key, a changed password). The
+		// sanitized text stays the generic one, because the same words at
+		// connect mean a typo rather than an expiry; the marker alone tells
+		// analytics this connection waits on its holder (needs_reauth), which
+		// is what the frontend emails them about. Ahead of the deferral
+		// cases: on IBKR the refusal comes with a "cooling down" on the live
+		// read, and no retry clears an expired token.
+		errMsg = "reauth_required: " + credentialsRejectedMsg
 	case result.Skipped:
 		// Surfaced as non-"completed" so a stale-statement skip is visible in
 		// sync_statuses instead of the silent success that hid the
 		// phantom-snapshot defect for months. The column is backed by the
 		// legacy Postgres enum SyncStatusEnum (pending|syncing|completed|error
 		// — absent from every current Prisma schema but still constraining the
-		// column), so a literal 'skipped_stale' is rejected (22P02, observed
-		// on the 2026-08-04 first run). 'pending' is the honest member: the
+		// column), so a literal 'skipped_stale' is rejected (22P02).
+		// 'pending' is the honest member: the
 		// day's fresh statement is not available yet and a retry is armed.
 		// The machine-readable marker lives in errorMessage.
 		status = "pending"
@@ -1604,25 +1996,7 @@ func (s *SyncService) recordSyncStatus(ctx context.Context, conn *repository.Exc
 			errMsg = "warning: " + strings.Join(result.CapabilityWarnings, ",")
 		}
 	}
-
-	record := &repository.SyncStatus{
-		UserUID:      conn.UserUID,
-		Exchange:     conn.Exchange,
-		Label:        conn.Label,
-		LastSyncTime: syncStatusStamp(status, lastAttempt),
-		Status:       status,
-		TotalTrades:  result.TradeCount,
-		ErrorMessage: errMsg,
-	}
-
-	if err := s.syncStatus.Upsert(ctx, record); err != nil {
-		s.logger.Warn("failed to persist sync status",
-			zap.String("user_uid", conn.UserUID),
-			zap.String("exchange", conn.Exchange),
-			zap.String("label", conn.Label),
-			zap.Error(err),
-		)
-	}
+	return status, errMsg
 }
 
 // reconcileCapitalFlow returns the snapshot's deposits/withdrawals. For eligible
@@ -1633,46 +2007,170 @@ func (s *SyncService) recordSyncStatus(ctx context.Context, conn *repository.Exc
 // otherwise cause. See doc/plan-balance-reconciled-cashflow.md. Falls back to
 // the reported figures when the exchange is not eligible, no prior snapshot
 // exists (first sync — inception-deposit handles that), or the lookup fails.
+//
+// The reconciliation runs in the account's own currency: the trades and the
+// charges are in it, and two days' balances converted at two days' rates
+// differ by the rate's move, which would read as a flow every day.
+//
+// It explains the balance's move since the previous row with the ledger read
+// since that row, so it needs that ledger whole. ok is false when ledgerRead
+// says a read failed: the caller writes no row.
 func (s *SyncService) reconcileCapitalFlow(
 	ctx context.Context,
 	connMeta *repository.ExchangeConnection,
 	before time.Time,
 	trades []*connector.Trade,
 	equity, unrealizedPnL, fundingCharges, reportedDeposits, reportedWithdrawals float64,
-) (deposits, withdrawals float64) {
+	native liveNative,
+	ledgerRead bool,
+) (deposits, withdrawals float64, ok bool) {
 	if !isBalanceReconciled(connMeta.Exchange) {
-		return reportedDeposits, reportedWithdrawals
+		return reportedDeposits, reportedWithdrawals, true
 	}
 	prev, err := s.snapshotRepo.GetLatestByUserExchangeLabelBefore(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label, before)
 	if err != nil || prev == nil {
-		return reportedDeposits, reportedWithdrawals
+		return reportedDeposits, reportedWithdrawals, true
+	}
+	if !ledgerRead {
+		return 0, 0, false
 	}
 
 	var realizedPnL float64
 	for _, tr := range trades {
 		realizedPnL += tr.RealizedPnL
 	}
+	rate := native.rate()
 	dep, wd := InferCapitalFlow(
-		ReconInputs{SettledBalance: prev.RealizedBalance},
+		ReconInputs{SettledBalance: nativeSettledBalance(prev, native.fx.currency, rate)},
 		ReconInputs{
-			SettledBalance: equity - unrealizedPnL,
+			SettledBalance: (equity - unrealizedPnL) / rate,
 			RealizedPnL:    realizedPnL,
 			Charges:        fundingCharges,
-			ReportedFlow:   reportedDeposits - reportedWithdrawals,
+			ReportedFlow:   native.deposits - native.withdrawals,
 		},
-		reconThreshold(equity),
+		reconThreshold(equity/rate),
 	)
-	if dep != reportedDeposits || wd != reportedWithdrawals {
+	if dep != native.deposits || wd != native.withdrawals {
 		s.logger.Info("capital flow reconciled from balance",
 			zap.String("exchange", connMeta.Exchange),
 			zap.String("label", connMeta.Label),
-			zap.Float64("reported_deposits", reportedDeposits),
-			zap.Float64("reported_withdrawals", reportedWithdrawals),
+			zap.Float64("reported_deposits", native.deposits),
+			zap.Float64("reported_withdrawals", native.withdrawals),
 			zap.Float64("reconciled_deposits", dep),
 			zap.Float64("reconciled_withdrawals", wd),
 		)
 	}
-	return dep, wd
+	return dep * rate, wd * rate, true
+}
+
+// liveNative is what a live reading's flows were in the account's own
+// currency, before convertLive, and how the reading was converted.
+type liveNative struct {
+	deposits, withdrawals float64
+	fx                    liveFX
+}
+
+// rate is the USD value of one unit of the account currency, 1 when the
+// reading was not converted.
+func (n liveNative) rate() float64 {
+	if n.fx.rate > 0 {
+		return n.fx.rate
+	}
+	return 1
+}
+
+// nativeSettledBalance is a stored row's settled balance in the account's
+// currency. A row with no conversion stamp was written before the conversion
+// existed, in that currency already; a stamped one is divided by its own
+// day's rate.
+func nativeSettledBalance(prev *repository.Snapshot, currency string, rate float64) float64 {
+	var g *repository.MarketMetrics
+	if prev.Breakdown != nil {
+		g = prev.Breakdown.Global
+	}
+	switch {
+	case g == nil || g.NativeCurrency == "":
+		return prev.RealizedBalance
+	case g.NativeCurrency == currency && g.FXRateToUSD > 0:
+		return prev.RealizedBalance / g.FXRateToUSD
+	default:
+		return prev.RealizedBalance / rate
+	}
+}
+
+// publishedPnLNoise is the share of equity below which a derived flow is read
+// as noise. The venue's PnL comes in hourly points and the read lands minutes
+// after one, so an active account drifts a few dollars between the two; booked,
+// that drift is a deposit or a withdrawal every day.
+const publishedPnLNoise = 0.0025
+
+// flowsFromPublishedPnL derives the capital flows of a venue that reports none:
+// whatever moved the equity since the previous read without moving the PnL the
+// venue publishes. The previous read is the latest stored row, at the instant
+// its sync read the account when that is known, since the connect-time row is
+// stamped at midnight but read hours later.
+//
+// A first sync has no previous read and leaves the inception rule to book the
+// starting equity. A PnL the venue cannot state at that instant books nothing
+// and says so, rather than turning the whole move into a flow.
+func (s *SyncService) flowsFromPublishedPnL(ctx context.Context, pp connector.CumulativePnLProvider, connMeta *repository.ExchangeConnection, startOfDay time.Time, equity float64) (deposits, withdrawals float64) {
+	prev, err := s.snapshotRepo.GetLatestByUserExchangeLabelBefore(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label, startOfDay)
+	if err != nil || prev == nil {
+		return 0, 0
+	}
+	measured := prev.Timestamp.UTC()
+	if read := s.lastLiveRead(ctx, connMeta); read != nil && !read.Before(measured) && read.Before(measured.Add(24*time.Hour)) && read.Before(startOfDay) {
+		measured = *read
+	} else if start := s.sameDayWindowStart(ctx, connMeta, startOfDay); start != nil && !start.Before(measured) && start.Before(measured.Add(24*time.Hour)) && !s.previousRowRebuilt(ctx, connMeta, prev) {
+		// A rewrite of today's row: the stamp is today's, but the pass that
+		// first wrote the row started where the previous row was read, and
+		// kept that instant. Measuring from the previous row's midnight
+		// instead puts the PnL made before its read on today's row as a flow.
+		// A row the rebuilder has since rewritten holds its midnight equity,
+		// not the equity of that read, so it keeps the midnight.
+		measured = *start
+	}
+	before, err := pp.CumulativePnL(ctx, measured)
+	if err == nil {
+		var now float64
+		if now, err = pp.CumulativePnL(ctx, time.Time{}); err == nil {
+			deposits, withdrawals = InferCapitalFlow(
+				ReconInputs{SettledBalance: prev.TotalEquity},
+				ReconInputs{SettledBalance: equity, RealizedPnL: now - before},
+				math.Max(reconThreshold(equity), publishedPnLNoise*math.Abs(equity)),
+			)
+		}
+	}
+	if err != nil {
+		s.logger.Warn("capital flow not derived; the window books no deposit or withdrawal",
+			zap.String("user_uid", connMeta.UserUID),
+			zap.String("exchange", connMeta.Exchange),
+			zap.String("label", connMeta.Label),
+			zap.Error(err),
+		)
+		return 0, 0
+	}
+	if deposits != 0 || withdrawals != 0 {
+		s.logger.Info("capital flow derived from the published pnl",
+			zap.String("exchange", connMeta.Exchange),
+			zap.String("label", connMeta.Label),
+			zap.Time("previous_read", measured),
+			zap.Float64("deposits", deposits),
+			zap.Float64("withdrawals", withdrawals),
+		)
+	}
+	return deposits, withdrawals
+}
+
+// previousRowRebuilt reports whether prev was written by the external
+// rebuilder (the midnight recalibration rewrites the connect-day row at its
+// midnight equity). A failed lookup answers true, which keeps the midnight.
+func (s *SyncService) previousRowRebuilt(ctx context.Context, connMeta *repository.ExchangeConnection, prev *repository.Snapshot) bool {
+	if prev.FromExternalRebuilder {
+		return true
+	}
+	rebuilt, err := s.snapshotRepo.IsFromExternalRebuilder(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label, prev.Timestamp)
+	return err != nil || rebuilt
 }
 
 // enrichBreakdownWithBalances populates equity and available_margin per market
@@ -1704,6 +2202,17 @@ func (s *SyncService) ReconstructHistoryOnConnect(ctx context.Context, userUID, 
 	s.reconstructHistoryFor(ctx, userUID, exchange, label, reconstructOpts{})
 }
 
+// ReconstructHistoryAdmin is the full reconstruction an operator asks for on an
+// existing connection (POST /api/v1/admin/reconstruct without a window). Same
+// routing as ReconstructHistoryOnConnect, except that an external rebuild
+// stops at the connection's first live day: by then the connection has days
+// the live sync measured, and the report starts the verifiable record right
+// after the last reconstructed row, so a rebuilt row written over a live day
+// takes that day out of the verified period.
+func (s *SyncService) ReconstructHistoryAdmin(ctx context.Context, userUID, exchange, label string, since time.Time) {
+	s.reconstructHistoryFor(ctx, userUID, exchange, label, reconstructOpts{keepLiveDays: true, since: since})
+}
+
 // ReconstructHistoryRange backfills ONLY the days in [from, to] (inclusive,
 // UTC midnights). Same routing and same credential handling as
 // ReconstructHistoryOnConnect — the only difference is that days outside the
@@ -1715,13 +2224,18 @@ func (s *SyncService) ReconstructHistoryOnConnect(ctx context.Context, userUID, 
 // reconstruct, so callers that mean "only these days" must pass both.
 // dryRun performs the full reconstruct but logs the resulting days instead of
 // writing them — use it before committing a splice into an existing timeline.
-func (s *SyncService) ReconstructHistoryRange(ctx context.Context, userUID, exchange, label string, from, to time.Time, dryRun bool) {
+//
+// Admin only, like ReconstructHistoryAdmin: an external rebuild writes no day
+// on or after the connection's first live day, inside the window or not.
+func (s *SyncService) ReconstructHistoryRange(ctx context.Context, userUID, exchange, label string, from, to time.Time, dryRun bool, since time.Time) {
 	s.reconstructHistoryFor(ctx, userUID, exchange, label, reconstructOpts{
 		window: dayWindow{
 			from: time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC),
 			to:   time.Date(to.Year(), to.Month(), to.Day(), 0, 0, 0, 0, time.UTC),
 		},
-		dryRun: dryRun,
+		dryRun:       dryRun,
+		keepLiveDays: true,
+		since:        since,
 	})
 }
 
@@ -1729,23 +2243,67 @@ func (s *SyncService) ReconstructHistoryRange(ctx context.Context, userUID, exch
 // the days it would have persisted, so they can be compared against what is
 // already stored. Synchronous, unlike ReconstructHistoryRange: the caller is
 // waiting for the answer, not for confirmation that work started.
-func (s *SyncService) DryRunReconstructRange(ctx context.Context, userUID, exchange, label string, from, to time.Time) []*repository.Snapshot {
+//
+// The cut is how the run stopped at the connection's first live day, nil when
+// no live day is stored: with it the caller can tell an empty answer cut whole
+// from a rebuild that returned nothing.
+func (s *SyncService) DryRunReconstructRange(ctx context.Context, userUID, exchange, label string, from, to, since time.Time) ([]*repository.Snapshot, *LiveDayCut) {
+	out, cut, _ := s.DryRunReconstruct(ctx, userUID, exchange, label, from, to, since)
+	return out, cut
+}
+
+// DryRunReconstruct is DryRunReconstructRange with what the provider reports
+// about its own run. A zero from and to previews the full reconstruction,
+// inception rule included, which a window leaves out.
+func (s *SyncService) DryRunReconstruct(ctx context.Context, userUID, exchange, label string, from, to, since time.Time) ([]*repository.Snapshot, *LiveDayCut, any) {
 	var out []*repository.Snapshot
+	var cut *LiveDayCut
+	var diagnostics any
 	s.reconstructHistoryFor(ctx, userUID, exchange, label, reconstructOpts{
 		window: dayWindow{
 			from: time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC),
 			to:   time.Date(to.Year(), to.Month(), to.Day(), 0, 0, 0, 0, time.UTC),
 		},
-		dryRun:  true,
-		collect: func(sn []*repository.Snapshot) { out = sn },
+		dryRun:       true,
+		collect:      func(sn []*repository.Snapshot) { out = sn },
+		keepLiveDays: true,
+		since:        since,
+		cut:          func(c LiveDayCut) { cut = &c },
+		diagnostics:  func(d any) { diagnostics = d },
 	})
-	return out
+	return out, cut, diagnostics
 }
 
+// reconstructHistoryFor pings analytics once when it ends, whatever it wrote,
+// unless it was a dry run. At connect it is also the ping for the live row the
+// first sync left to it (SyncConnectionOnConnect): pinging only after a
+// successful write left that row unmirrored whenever the rebuild failed or the
+// exchange had none, until the nightly copy. When a statement backfill is
+// already running it reads nothing itself and still pings; the backfill pings
+// again once it ends (startStatementBackfill).
 func (s *SyncService) reconstructHistoryFor(ctx context.Context, userUID, exchange, label string, opts reconstructOpts) {
+	if !opts.dryRun {
+		defer s.notifyHistoryRebuilt(context.WithoutCancel(ctx), userUID)
+	}
 	connMeta, err := s.connSvc.GetActiveConnectionByLabel(ctx, userUID, exchange, label)
 	if err != nil {
 		s.logger.Error("history backfill: connection lookup failed",
+			zap.String("user_uid", userUID),
+			zap.String("exchange", exchange),
+			zap.String("label", label),
+			zap.Error(err),
+		)
+		return
+	}
+	if opts.since, err = s.flooredRebuildStart(ctx, opts.since, connMeta); errors.Is(err, errNothingAboveFloor) {
+		s.logger.Info("history backfill skipped: the label's floor leaves no day to import",
+			zap.String("user_uid", userUID),
+			zap.String("exchange", exchange),
+			zap.String("label", label),
+		)
+		return
+	} else if err != nil {
+		s.logger.Error("history backfill: history floor not read, nothing imported",
 			zap.String("user_uid", userUID),
 			zap.String("exchange", exchange),
 			zap.String("label", label),
@@ -1783,6 +2341,8 @@ func (s *SyncService) reconstructHistoryFor(ctx context.Context, userUID, exchan
 // (SEC-ZK-001). Split from ReconstructHistoryOnConnect so this routing —
 // the decision that governs whether credentials leave the enclave — is
 // unit-testable without a DB-backed ConnectionService.
+//
+// It does not ping analytics; its caller does (reconstructHistoryFor).
 func (s *SyncService) reconstructHistory(ctx context.Context, connMeta *repository.ExchangeConnection, conn connector.Connector, creds *Credentials, opts reconstructOpts) {
 	if pp, ok := conn.(connector.PeriodHistoryProvider); ok {
 		// A statement broker reads its year a month at a time (the statement
@@ -1799,7 +2359,6 @@ func (s *SyncService) reconstructHistory(ctx context.Context, connMeta *reposito
 		// and there is no SyncResult to hang a warning on here — the caller is
 		// the post-create hook, not a sync.
 		_ = s.syncFromHistoricalProvider(ctx, connMeta, hsp, time.Time{}, opts)
-		s.notifyHistoryRebuilt(ctx, connMeta.UserUID)
 		return
 	}
 
@@ -1822,8 +2381,7 @@ func (s *SyncService) reconstructHistory(ctx context.Context, connMeta *reposito
 	// Dispatch only what the deployed rebuilder registers. Without this gate an
 	// unsupported exchange still shipped plaintext credentials out of the
 	// enclave for a call that can only answer HTTP 400 — egress with zero
-	// payoff (observed live: an okx connect on 2026-07-20, two log lines and
-	// nothing else). Warn, not error: the user's connection is fine, only the
+	// payoff. Warn, not error: the user's connection is fine, only the
 	// optional backfill is unavailable.
 	if !externalRebuilderSupports(connMeta.Exchange) {
 		s.logger.Warn("history backfill: exchange not supported by the deployed rebuilder, skipping",
@@ -1849,6 +2407,7 @@ func (s *SyncService) reconstructHistory(ctx context.Context, connMeta *reposito
 		zap.String("user_uid", connMeta.UserUID),
 		zap.String("exchange", connMeta.Exchange),
 		zap.Float64("end_equity_anchor", endEquity),
+		zap.String("since", rebuildSince(opts.since)),
 	)
 	res, err := s.rebuilder.Rebuild(ctx, rebuilderclient.RebuildRequest{
 		UserUID:  connMeta.UserUID,
@@ -1864,6 +2423,7 @@ func (s *SyncService) reconstructHistory(ctx context.Context, connMeta *reposito
 			Passphrase:    creds.Passphrase,
 		},
 		EndEquityOverride: endEquity,
+		Since:             rebuildSince(opts.since),
 	})
 	// LOG-CREDS-001: drop the local reference promptly. Best-effort — Go
 	// strings are immutable so the original heap allocation may live until
@@ -1884,27 +2444,70 @@ func (s *SyncService) reconstructHistory(ctx context.Context, connMeta *reposito
 		zap.Int64("rebuild_duration_ms", res.DurationMs),
 	)
 
+	if !opts.dryRun && !opts.window.isSet() && nothingBeforeConnection(res.Snapshots, connMeta.CreatedAt) {
+		if err := s.finalizeEmptyRebuild(ctx, connMeta); err != nil {
+			s.logger.Warn("history backfill: finalize failed, retried at midnight",
+				zap.String("user_uid", connMeta.UserUID),
+				zap.String("exchange", connMeta.Exchange),
+				zap.Error(err),
+			)
+		}
+		return
+	}
+
 	opts.coveredFrom = res.CoveredFrom
 	firstSync := s.isFirstSync(ctx, connMeta)
 	s.persistHistoricalSnapshots(ctx, connMeta, res.Snapshots, firstSync, sourceExternalRebuilder, opts)
-	s.notifyHistoryRebuilt(ctx, connMeta.UserUID)
+}
+
+// nothingBeforeConnection reports a rebuild that answered and found no funded
+// day before the one the connection was made on: the live rows already hold
+// the whole account. An empty answer is not one, it may be a failed read.
+func nothingBeforeConnection(days []*connector.HistoricalSnapshot, createdAt time.Time) bool {
+	days = withoutLeadingEmptyDays(days)
+	if len(days) == 0 || createdAt.IsZero() {
+		return false
+	}
+	connected := calendarDay(createdAt.UTC())
+	return !slices.ContainsFunc(days, func(d *connector.HistoricalSnapshot) bool {
+		return calendarDay(d.Date.UTC()).Before(connected)
+	})
+}
+
+// finalizeEmptyRebuild closes a rebuild that has nothing to import. Left open,
+// analytics shows the import as running for a day, and the midnight pass sends
+// the credentials out again for a connect day whose close rarely matches the
+// mid-day reading stored for it.
+func (s *SyncService) finalizeEmptyRebuild(ctx context.Context, connMeta *repository.ExchangeConnection) error {
+	if s.connSvc == nil {
+		return nil
+	}
+	if err := s.connSvc.MarkRebuildFinalized(ctx, connMeta.ID, time.Now().UTC()); err != nil {
+		return fmt.Errorf("mark finalized: %w", err)
+	}
+	s.logger.Info("history rebuild finalized: no day before the connection",
+		zap.String("user_uid", connMeta.UserUID),
+		zap.String("exchange", connMeta.Exchange),
+		zap.String("label", connMeta.Label),
+	)
+	return nil
 }
 
 // externalRebuilderExchanges lists the exchanges the deployed rebuilder
 // actually supports AND that we've validated end-to-end for midnight
-// recalibration. MUST stay a subset of the rebuilder's live registry
-// (track_record_site/history-rebuilder-go/cmd/rebuilder/main.go) — listing an
-// exchange the deployed rebuilder doesn't register makes it answer HTTP 400
-// "unsupported exchange" on every nightly tick (no MarkFinalized on failure →
-// retried forever). On 2026-05-28 the prod rebuilder registered only
-// hyperliquid, so lighter/mexc/alpaca connections produced 5 failed
-// recalibrations per tick. Re-add each exchange here only after it's both
+// recalibration. MUST stay a subset of the rebuilder's live registry —
+// listing an exchange the deployed rebuilder doesn't register makes it answer
+// HTTP 400 "unsupported exchange" on every nightly tick (no MarkFinalized on
+// failure → retried forever), one failed recalibration per connection per
+// tick. Re-add each exchange here only after it's both
 // (a) committed + deployed in the rebuilder registry and (b) confirmed to
 // honour EndEquityOverride with an MTM-walk offset that depends on endEquity.
 //
-// Exchanges NOT in this list (IBKR, MT5, …) use in-enclave history providers
-// whose daily-equity summaries come straight from the broker statement — no
-// MTM walk, no calibration drift, nothing to recalibrate.
+// Exchanges NOT in this list rebuild in-enclave or not at all. IBKR reads its
+// daily equity straight off the broker statement. MT5 walks its own deals:
+// the balance and the credit of each midnight are exact and anchored on the
+// account itself, the open positions are marked on hourly bars. Neither has a
+// calibration that drifts, so there is nothing to recalibrate at midnight.
 //
 // bitget: the rebuilder's walk is ABSOLUTE (account bills carry balance-after
 // values, statement-is-truth like IBKR) and deliberately ignores
@@ -1943,9 +2546,7 @@ func (s *SyncService) reconstructHistory(ctx context.Context, connMeta *reposito
 // rebuilder host reaches api.bybit.com directly and needs no tunnel. A key
 // IP-locked to the enclave egress will still be refused from the rebuilder.
 //
-// mexc: back in the list on 2026-08-28. It was dropped on 2026-05-28 because
-// the prod rebuilder did not register it yet; it has since 2026-07-08, and its
-// module now honours EndEquityOverride exactly like hyperliquid (calibrated
+// mexc: its module honours EndEquityOverride exactly like hyperliquid (calibrated
 // MTM walk anchored on the midnight snapshot), which is the condition (b)
 // above.
 //
@@ -1976,8 +2577,8 @@ const maxRebuildRetryDays = 7
 
 // recalibrationErrorAfterNights: one failed night is routine, a venue
 // hiccup the next night repairs. A second is raised to Error so errtrack
-// shows it before the retry window closes on it without a word (OPS-02: the
-// 2026-05-28 failures went unseen for days).
+// shows it before the retry window closes on it without a word (OPS-02:
+// failures used to go unseen for days).
 const recalibrationErrorAfterNights = 2
 
 // nightsUnfinalized counts the midnight passes a connection has been through
@@ -1998,7 +2599,7 @@ var ErrHistoryNotDeletable = errors.New("history reconstruction is not deletable
 // narrow contract and must not become a general gate.
 func historyReconstructedInEnclave(exchange string) bool {
 	switch strings.ToLower(exchange) {
-	case "ibkr", "ctrader":
+	case "ibkr", "ctrader", "polymarket", "predictfun", "mt5":
 		return true
 	default:
 		return false
@@ -2043,6 +2644,11 @@ func (s *SyncService) DeleteRebuiltHistory(ctx context.Context, userUID, exchang
 		zap.String("user_uid", userUID),
 		zap.String("exchange", exchange),
 		zap.Int64("snapshots", deleted))
+	// Analytics' mirror prunes the rows on its next copy; until then the
+	// deleted days stay in the user's stats.
+	if deleted > 0 {
+		s.notifyAnalyticsAsync(userUID, "rebuilt history deleted")
+	}
 	return deleted, nil
 }
 
@@ -2148,6 +2754,11 @@ func (s *SyncService) recalibrateOne(ctx context.Context, conn *repository.Excha
 		return fmt.Errorf("no usable midnight snapshot (equity zero or missing)")
 	}
 
+	since, err := s.flooredRebuildStart(ctx, time.Time{}, conn)
+	if err != nil {
+		return err
+	}
+
 	// 2. Decrypt credentials. Identical path to reconstructHistory.
 	creds, err := s.connSvc.GetDecryptedCredentialsByLabel(ctx, conn.UserUID, conn.Exchange, conn.Label)
 	if err != nil {
@@ -2169,6 +2780,7 @@ func (s *SyncService) recalibrateOne(ctx context.Context, conn *repository.Excha
 			Passphrase:    creds.Passphrase,
 		},
 		EndEquityOverride: latest.TotalEquity,
+		Since:             rebuildSince(since),
 	})
 	// LOG-CREDS-001: drop the local plaintext reference promptly. Best-effort
 	// (Go strings are immutable — the original heap allocation may live until
@@ -2176,6 +2788,14 @@ func (s *SyncService) recalibrateOne(ctx context.Context, conn *repository.Excha
 	creds = nil
 	if err != nil {
 		return fmt.Errorf("rebuilder request: %w", err)
+	}
+
+	if nothingBeforeConnection(res.Snapshots, conn.CreatedAt) {
+		if err := s.finalizeEmptyRebuild(ctx, conn); err != nil {
+			return err
+		}
+		s.notifyHistoryRebuilt(ctx, conn.UserUID)
+		return nil
 	}
 
 	// 4. Overwrite the previously-rebuilt snapshots with the recalibrated ones.
@@ -2186,7 +2806,9 @@ func (s *SyncService) recalibrateOne(ctx context.Context, conn *repository.Excha
 	// failure leaves rebuild_finalized_at NULL so the connection retries on the
 	// next tick (bounded by maxRebuildRetryDays) instead of being silently
 	// marked done with no recalibrated history written.
-	if err := s.persistHistoricalSnapshots(ctx, conn, res.Snapshots, false, sourceExternalRebuilder, reconstructOpts{coveredFrom: res.CoveredFrom}); err != nil {
+	if err := s.persistHistoricalSnapshots(ctx, conn, res.Snapshots, false, sourceExternalRebuilder, reconstructOpts{coveredFrom: res.CoveredFrom}); errors.Is(err, errConnectionGone) {
+		return nil
+	} else if err != nil {
 		return fmt.Errorf("persist recalibrated snapshots: %w", err)
 	}
 
@@ -2233,6 +2855,9 @@ func (s *SyncService) syncFromHistoricalProvider(ctx context.Context, connMeta *
 	}
 
 	historicalSnapshots, err := provider.GetHistoricalSnapshots(ctx, since)
+	if r, ok := provider.(connector.HistoryDiagnosticsReporter); ok && opts.diagnostics != nil {
+		opts.diagnostics(r.HistoryDiagnostics())
+	}
 	if err != nil {
 		if errors.Is(err, connector.ErrFlexTokenBusy) {
 			// Planned pacing on a shared Flex token, not a failure — the
@@ -2260,6 +2885,7 @@ func (s *SyncService) syncFromHistoricalProvider(ctx context.Context, connMeta *
 			zap.String("exchange", connMeta.Exchange),
 			zap.Error(err),
 		)
+		s.logHistoryCoverage(connMeta, provider, 0)
 		// E-M4: every caller used to discard this. The live snapshot still
 		// got written and the sync was recorded "completed", so a
 		// reconstruction failing every night — the boundary self-heal for
@@ -2268,21 +2894,7 @@ func (s *SyncService) syncFromHistoricalProvider(ctx context.Context, connMeta *
 		return err
 	}
 
-	if r, ok := provider.(connector.HistoryCoverageReporter); ok {
-		c := r.HistoryCoverage()
-		s.logger.Info("history reconstruction coverage",
-			zap.String("user_uid", connMeta.UserUID),
-			zap.String("exchange", connMeta.Exchange),
-			zap.String("label", connMeta.Label),
-			zap.Int("ledger_lines", c.LedgerLines),
-			zap.Time("oldest_line", c.OldestLine),
-			zap.Int("held_positions", c.HeldPositions),
-			zap.Int("instruments", c.Instruments),
-			zap.Int("price_points", c.PricePoints),
-			zap.Int("price_allowance_left", c.PriceAllowanceLeft),
-			zap.Int("days", len(historicalSnapshots)),
-		)
-	}
+	s.logHistoryCoverage(connMeta, provider, len(historicalSnapshots))
 
 	// In USD before the gate compares it with stored days and anything is
 	// written (fx.go).
@@ -2297,8 +2909,29 @@ func (s *SyncService) syncFromHistoricalProvider(ctx context.Context, connMeta *
 		return err
 	}
 
-	s.persistHistoricalSnapshots(ctx, connMeta, historicalSnapshots, firstSync, sourceInEnclave, opts)
-	return nil
+	return s.persistHistoricalSnapshots(ctx, connMeta, historicalSnapshots, firstSync, sourceInEnclave, opts)
+}
+
+// logHistoryCoverage logs what a provider that counts its reads went through.
+// Counts only: after a refused reconstruction they are all there is to go on.
+func (s *SyncService) logHistoryCoverage(connMeta *repository.ExchangeConnection, provider connector.HistoricalSnapshotProvider, days int) {
+	r, ok := provider.(connector.HistoryCoverageReporter)
+	if !ok {
+		return
+	}
+	c := r.HistoryCoverage()
+	s.logger.Info("history reconstruction coverage",
+		zap.String("user_uid", connMeta.UserUID),
+		zap.String("exchange", connMeta.Exchange),
+		zap.String("label", connMeta.Label),
+		zap.Int("ledger_lines", c.LedgerLines),
+		zap.Time("oldest_line", c.OldestLine),
+		zap.Int("held_positions", c.HeldPositions),
+		zap.Int("instruments", c.Instruments),
+		zap.Int("price_points", c.PricePoints),
+		zap.Int("price_allowance_left", c.PriceAllowanceLeft),
+		zap.Int("days", days),
+	)
 }
 
 // checkAgainstStoredDays holds a reconstruction to the days already stored for
@@ -2324,6 +2957,11 @@ func (s *SyncService) checkAgainstStoredDays(ctx context.Context, connMeta *repo
 	}
 	if rerr != nil {
 		return snapshots, nil
+	}
+	if source == sourceInEnclave && markedReconstruction(connMeta.Exchange) {
+		// Its own earlier rows are stored without a flag saying so, and a
+		// reconstruction is no witness against itself.
+		mine = liveMeasurements(mine)
 	}
 	if from, to, ok := rewritesInAnotherCurrency(snapshots, mine, connMeta.Exchange, connMeta.Label); ok {
 		// No stored day can witness it: the old ones are in another unit, and
@@ -2356,6 +2994,10 @@ func (s *SyncService) checkAgainstStoredDays(ctx context.Context, connMeta *repo
 			)
 			return snapshots, nil
 		}
+	}
+
+	if source == sourceExternalRebuilder && !opts.window.isSet() {
+		mine = withoutConfirmedConnectDay(snapshots, mine, connMeta.CreatedAt)
 	}
 
 	day, measured, bad := contradictedDayOf(snapshots, mine, liveHoldsPreviousStatement(connMeta.Exchange))
@@ -2437,6 +3079,13 @@ func noteReconstructionFailure(result *SyncResult, err error) {
 		return
 	}
 	result.CapabilityWarnings = append(result.CapabilityWarnings, "history_reconstruction_failed")
+	// On IBKR the reconstruction spends the token's Flex slot first, so an
+	// expired token is refused HERE in its own words and the live balance
+	// that follows only sees the token gate's "cooling down". Missed here, the
+	// connection read as rate limited every night, forever.
+	if isCredentialRejection(err.Error()) {
+		result.CredentialsRejected = true
+	}
 }
 
 // persistHistoricalSnapshots is the upsert loop shared between the
@@ -2454,6 +3103,11 @@ func (s *SyncService) persistHistoricalSnapshots(
 	// Today is owned by the live branch — never reconstruct it.
 	now := time.Now().UTC()
 	todayKey := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+
+	historicalSnapshots, floor, err := s.dropBeforeFloor(ctx, connMeta, historicalSnapshots)
+	if err != nil {
+		return err
+	}
 
 	// Gap repair: drop everything outside the requested days BEFORE anything
 	// else, so the expansion log, the inception rule and the upsert all see
@@ -2487,6 +3141,32 @@ func (s *SyncService) persistHistoricalSnapshots(
 		return nil
 	}
 
+	// Admin reconstruction: the days the live sync measured stay as measured.
+	// Cut before the inception rule and the witness, so both see only the days
+	// this run may write. An in-enclave rebuild writes the same origin flag as
+	// the live branch on the production schema, so this cut is for external
+	// rebuilds; a marked one tells its rows apart by their breakdown, below.
+	if opts.keepLiveDays && source == sourceExternalRebuilder {
+		kept, err := s.dropDaysFromFirstLive(ctx, connMeta, snapshots, opts)
+		if err != nil {
+			return err
+		}
+		if len(kept) == 0 {
+			return nil
+		}
+		snapshots = kept
+	}
+	if opts.keepLiveDays && source == sourceInEnclave && markedReconstruction(connMeta.Exchange) {
+		kept, err := s.keepLiveDaysOfMarked(ctx, connMeta, snapshots, opts)
+		if err != nil {
+			return err
+		}
+		if len(kept) == 0 {
+			return nil
+		}
+		snapshots = kept
+	}
+
 	// A bounded repair window cannot be the account's inception by
 	// construction — it targets days surrounded by existing history. Skipping
 	// keeps UX-001 from stamping the window's first day as starting capital,
@@ -2514,7 +3194,7 @@ func (s *SyncService) persistHistoricalSnapshots(
 		)
 	}
 
-	snapshots, err := s.checkAgainstStoredDays(ctx, connMeta, snapshots, source, opts, todayKey)
+	snapshots, err = s.checkAgainstStoredDays(ctx, connMeta, snapshots, source, opts, todayKey)
 	if err != nil {
 		return err
 	}
@@ -2559,9 +3239,18 @@ func (s *SyncService) persistHistoricalSnapshots(
 	// at connection time and is never re-attempted — so absorb a transient DB
 	// blip with a bounded retry rather than permanently leaving the connection
 	// without history. IBKR re-runs every sync and self-heals regardless.
+	gone := false
 	err = retryWithBackoff(ctx, 3, time.Second, func() error {
-		return s.snapshotRepo.UpsertBatch(ctx, snapshots)
+		err := s.saveOwned(ctx, connMeta, snapshots)
+		if errors.Is(err, errConnectionGone) {
+			gone = true
+			return nil
+		}
+		return err
 	})
+	if gone {
+		return errConnectionGone
+	}
 	if err != nil {
 		s.logger.Error("history reconstruction failed — transaction rolled back, no snapshots written",
 			zap.String("user_uid", connMeta.UserUID),
@@ -2598,6 +3287,7 @@ func (s *SyncService) persistHistoricalSnapshots(
 		if opts.window.isSet() {
 			pruneFrom = opts.window.from
 		}
+		pruneFrom = laterOf(pruneFrom, floor)
 		switch pruned, perr := s.snapshotRepo.PruneRebuiltDaysOutside(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label, pruneFrom, keep); {
 		case perr != nil && !errors.Is(perr, repository.ErrOriginUnavailable):
 			// The series that matters is written; a stale day left behind is
@@ -2627,6 +3317,140 @@ func (s *SyncService) persistHistoricalSnapshots(
 		zap.Int("total_days", len(historicalSnapshots)),
 	)
 	return nil
+}
+
+// dropDaysFromFirstLive keeps the rebuilt days dated strictly before the
+// connection's first live day and drops the rest (keepLiveDays). The stored
+// rows must be read: without them nothing tells which days were measured, and
+// writing anyway is the overwrite this guard exists to prevent.
+func (s *SyncService) dropDaysFromFirstLive(ctx context.Context, connMeta *repository.ExchangeConnection, rebuilt []*repository.Snapshot, opts reconstructOpts) ([]*repository.Snapshot, error) {
+	existing, err := s.snapshotRepo.GetByUserAndDateRange(ctx, connMeta.UserUID, time.Unix(0, 0).UTC(), time.Now().UTC().Add(24*time.Hour))
+	if err != nil {
+		s.logger.Error("history reconstruction not written — stored days unreadable, live days cannot be kept",
+			zap.String("user_uid", connMeta.UserUID),
+			zap.String("exchange", connMeta.Exchange),
+			zap.String("label", connMeta.Label),
+			zap.Error(err),
+		)
+		return nil, fmt.Errorf("read stored snapshots before keeping the live days: %w", err)
+	}
+	mine := make([]*repository.Snapshot, 0, len(existing))
+	for _, e := range existing {
+		if e.Exchange == connMeta.Exchange && e.Label == connMeta.Label {
+			mine = append(mine, e)
+		}
+	}
+	cut := cutAtFirstLiveDay(rebuilt, mine)
+	if cut.firstLive.IsZero() {
+		return rebuilt, nil
+	}
+	if opts.cut != nil {
+		opts.cut(LiveDayCut{
+			FirstLiveDay:        cut.firstLive,
+			DaysKept:            len(cut.kept),
+			DaysDropped:         cut.dropped,
+			DaysDroppedOverLive: cut.overLive,
+			MaxRelativeGap:      cut.maxGap,
+		})
+	}
+	fields := []zap.Field{
+		zap.String("user_uid", connMeta.UserUID),
+		zap.String("exchange", connMeta.Exchange),
+		zap.String("label", connMeta.Label),
+		zap.String("first_live_day", cut.firstLive.Format("2006-01-02")),
+		zap.Int("days_kept", len(cut.kept)),
+		zap.Int("days_dropped", cut.dropped),
+		zap.Int("days_dropped_over_live", cut.overLive),
+		zap.Float64("max_relative_gap", cut.maxGap),
+	}
+	// The kept days never meet a measured day, so the witness cannot judge
+	// them: the dropped days that do meet one are the only evidence the
+	// rebuild describes this account. A basis difference (Binance PM, 0.14%)
+	// passes; a rebuild of another wallet set, a fifth off, does not.
+	if cut.overLive > 0 && cut.maxGap > liveDayCutTolerance {
+		if opts.dryRun {
+			s.logger.Warn("history reconstruction DRY RUN — contradicts the live days it stops at (series follows)", fields...)
+			return cut.kept, nil
+		}
+		s.logger.Error("history reconstruction rejected — contradicts the live days it stops at",
+			append(fields,
+				zap.Int("days_discarded", len(rebuilt)),
+				zap.String("hint", "the rebuild did not reproduce the days the live sync measured; nothing was written"))...)
+		return nil, fmt.Errorf("reconstruction contradicts the measured equity by %.2f%% after %s",
+			cut.maxGap*100, cut.firstLive.Format("2006-01-02"))
+	}
+	s.logger.Info("history reconstruction stopped at the first live day", fields...)
+	return cut.kept, nil
+}
+
+// liveDayCutTolerance is how far a rebuilt day may sit from the live day it is
+// dropped in favour of before the whole admin reconstruction is refused. Wider
+// than reproductionTolerance on purpose: those days are not written, so a
+// difference of equity basis between the two instruments is no reason to
+// refuse the days before them; a different account is.
+const liveDayCutTolerance = 0.02
+
+// LiveDayCut reports how an admin reconstruction was cut at the connection's
+// first live day, for the dry-run answer.
+type LiveDayCut struct {
+	FirstLiveDay        time.Time
+	DaysKept            int
+	DaysDropped         int
+	DaysDroppedOverLive int
+	MaxRelativeGap      float64
+	// Overlap pairs each dropped day with the live day it met, and
+	// InceptionHandedOver says the first live row gives up its connect-time
+	// inception deposit. Marked in-enclave reconstructions only.
+	Overlap             []LiveDayOverlap
+	InceptionHandedOver bool
+}
+
+// liveDayCut is a rebuilt series split at the connection's first live day.
+type liveDayCut struct {
+	firstLive time.Time // UTC midnight; zero when no live day is stored
+	kept      []*repository.Snapshot
+	dropped   int
+	overLive  int     // dropped days that fall on a stored live day
+	maxGap    float64 // largest |rebuilt - live| / live over those days
+}
+
+// cutAtFirstLiveDay keeps the rebuilt days dated strictly before the first
+// stored live day. A live day is what the witness counts as measured: neither
+// reconstructed flag, and funded (contradictedDayOf).
+func cutAtFirstLiveDay(rebuilt, stored []*repository.Snapshot) liveDayCut {
+	live := make(map[time.Time]float64, len(stored))
+	var first time.Time
+	for _, e := range stored {
+		if e.IsHistorical || e.FromExternalRebuilder || e.TotalEquity <= 0 {
+			continue
+		}
+		day := e.Timestamp.UTC().Truncate(24 * time.Hour)
+		live[day] = e.TotalEquity
+		if first.IsZero() || day.Before(first) {
+			first = day
+		}
+	}
+	c := liveDayCut{firstLive: first}
+	if first.IsZero() {
+		c.kept = rebuilt
+		return c
+	}
+	c.kept = make([]*repository.Snapshot, 0, len(rebuilt))
+	for _, r := range rebuilt {
+		day := r.Timestamp.UTC().Truncate(24 * time.Hour)
+		if day.Before(first) {
+			c.kept = append(c.kept, r)
+			continue
+		}
+		c.dropped++
+		if m, ok := live[day]; ok {
+			c.overLive++
+			if g := math.Abs(r.TotalEquity-m) / m; g > c.maxGap {
+				c.maxGap = g
+			}
+		}
+	}
+	return c
 }
 
 // applyInceptionDeposit stamps the inception-deposit convention (UX-001) on a
@@ -2688,6 +3512,40 @@ func (s *SyncService) applyInceptionDeposit(ctx context.Context, connMeta *repos
 // rebuilder's own gate carried sat far above both, which is why it published a
 // day off by a fifth.
 const reproductionTolerance = 0.001
+
+// withoutConfirmedConnectDay drops the connect day from the stored days when the
+// next midnight's live row confirms its rebuilt close. The row of that day was
+// read mid-day, so an account that moved since contradicts every rebuild. Both
+// rows booking a flow keeps it a witness: the midnight row resumed at the
+// connect-time read, and a full day written beside it books the evening twice.
+func withoutConfirmedConnectDay(rebuilt, stored []*repository.Snapshot, createdAt time.Time) []*repository.Snapshot {
+	if createdAt.IsZero() {
+		return stored
+	}
+	connected := calendarDay(createdAt.UTC())
+	on := func(days []*repository.Snapshot, day time.Time) *repository.Snapshot {
+		i := slices.IndexFunc(days, func(sn *repository.Snapshot) bool { return calendarDay(sn.Timestamp.UTC()).Equal(day) })
+		if i < 0 {
+			return nil
+		}
+		return days[i]
+	}
+	closing, midnight := on(rebuilt, connected), on(stored, connected.AddDate(0, 0, 1))
+	if closing == nil || midnight == nil || midnight.IsHistorical || midnight.FromExternalRebuilder || midnight.TotalEquity <= 0 {
+		return stored
+	}
+	if math.Abs(closing.TotalEquity-midnight.TotalEquity)/midnight.TotalEquity > liveDayCutTolerance {
+		return stored
+	}
+	if booksFlow(closing) && booksFlow(midnight) {
+		return stored
+	}
+	return slices.DeleteFunc(slices.Clone(stored), func(sn *repository.Snapshot) bool {
+		return calendarDay(sn.Timestamp.UTC()).Equal(connected)
+	})
+}
+
+func booksFlow(sn *repository.Snapshot) bool { return sn.Deposits != 0 || sn.Withdrawals != 0 }
 
 // contradictedDay reports the first day a reconstruction disagrees with a day
 // we measured directly, and by how much.
@@ -2794,11 +3652,10 @@ func contradictedDayOf(rebuilt, existing []*repository.Snapshot, lagged bool) (*
 // derives availableBalance from the wallet while equity is the margin balance,
 // and MT5 reports free margin against the account balance — so an account
 // sitting on an unrealized loss came out with more margin free than it owned.
-// Measured 2026-08-31: 240 MT5 rows and 90 Binance rows, every one of them off
-// by exactly the unrealized loss. A venue that genuinely lends beyond equity
-// (an MT5 credit line) is flattened to equity here too; representing that would
-// take a field of its own rather than a free-margin figure the dashboard reads
-// against equity.
+// Every offending row was off by exactly the unrealized loss. A venue that
+// genuinely lends beyond equity (an MT5 credit line) is flattened to equity
+// here too; representing that would take a field of its own rather than a
+// free-margin figure the dashboard reads against equity.
 func clampAvailableMargin(available, equity float64) float64 {
 	if available > equity {
 		return equity
@@ -3022,31 +3879,20 @@ func buildHistoricalSnapshots(
 }
 
 // isFirstSync returns true only when this connection has NEVER produced any
-// snapshot — neither via a live sync (sync_status row) nor via a historical
-// rebuild (snapshot_data rows). Without the second check, a freshly re-added
-// connection that just got 156 days of rebuilt history would still appear as
-// "first sync" on the next daily run, causing the inception-deposit convention
-// (UX-001) to fire a SECOND time and inflate today's deposits to today's full
-// equity (visible as a $5K spike at the right edge of the equity chart).
+// snapshot, live or rebuilt. It reads snapshot_data, not sync_statuses: a first
+// attempt that failed leaves a status row and no snapshot, and the first row
+// written afterwards still needs its inception deposit (UX-001). Rebuilt rows
+// count too, or a re-added connection with rebuilt history would book its
+// whole equity as a deposit a second time on the next daily run.
 //
-// Falls back to "not first" if neither repo is wired or both lookups error —
-// better to under-log than to spuriously claim "first".
+// Falls back to "not first" when the repo is not wired or the lookup errors:
+// a missed inception marker is better than a spurious deposit.
 func (s *SyncService) isFirstSync(ctx context.Context, connMeta *repository.ExchangeConnection) bool {
-	if s.syncStatus == nil {
+	if s.snapshotRepo == nil {
 		return false
 	}
-	// Primary: sync_status row presence (live sync ever completed).
-	if _, err := s.syncStatus.GetByUserExchangeLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label); err != repository.ErrNotFound {
-		return false
-	}
-	// Fallback: historical snapshots from the rebuilder already exist, so the
-	// inception deposit was set by applyInceptionDeposit — don't re-apply.
-	if s.snapshotRepo != nil {
-		if hasAny, err := s.snapshotRepo.ExistsForUserExchangeLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label); err == nil && hasAny {
-			return false
-		}
-	}
-	return true
+	hasAny, err := s.snapshotRepo.ExistsForUserExchangeLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label)
+	return err == nil && !hasAny
 }
 
 // logHistoryExpansion compares the earliest day Flex returned to the earliest
@@ -3305,6 +4151,7 @@ func (s *SyncService) getOrCreateConnector(exchange, userUID, label string, cred
 				defer cancel()
 				return s.connSvc.GuardBrokerAccounts(ctx, userUID, exchange, label, accounts, past)
 			})
+			s.connSvc.holdToAccount(conn, userUID, exchange, label)
 		}
 		if rg, ok := conn.(connector.RefreshGuarded); ok && s.connSvc != nil && isTokenGuarded(exchange) {
 			rg.SetRefreshGuard(s.connSvc.TokenGuard(userUID, exchange, label))
@@ -3413,7 +4260,7 @@ func (a *aggregatedBreakdown) hasAnyEquity() bool {
 // assigned to this bucket so breakdown_by_market.global is never nil.
 func primaryMarketType(exchange string) string {
 	switch strings.ToLower(exchange) {
-	case "alpaca", "ibkr", "saxo", "saxo_sim":
+	case "alpaca", "ibkr", "tastytrade", "saxo", "saxo_sim":
 		return connector.MarketStocks
 	case "ctrader", "mt4", "mt5", "ig", "ig_demo":
 		return connector.MarketCFD
@@ -3435,7 +4282,7 @@ func (m *marketAgg) hasData() bool {
 	// equity of its own (a position opened last window and still held charges
 	// funding every night). Omitting it dropped the whole bucket at
 	// persistence, so the cost was fetched and then thrown away.
-	return m.trades > 0 || m.equity > 0 || m.availableMargin > 0 || m.fundingFees != 0
+	return m.trades > 0 || m.equity > 0 || m.availableMargin > 0 || m.fundingFees != 0 || m.fees != 0
 }
 
 // fundingMarketType names the bucket an exchange's funding charges belong in —
@@ -3644,4 +4491,95 @@ func aggregateSyncResults(userUID, exchange string, results []*SyncResult) *Sync
 	}
 
 	return out
+}
+
+// logEquityBasis logs, once per sync, the basis the connector valued part of
+// the account on and the residual to the venue's own figure for it (Binance
+// Portfolio Margin: the pool at market value against actualEquity), and why
+// the venue's figure was kept when it was. The exchange is named, the account
+// is not, and the residual is the only figure in the line.
+func (s *SyncService) logEquityBasis(conn connector.Connector, connMeta *repository.ExchangeConnection) {
+	r, ok := conn.(connector.EquityBasisReporter)
+	if !ok {
+		return
+	}
+	note, ok := r.EquityBasisNote()
+	if !ok {
+		return
+	}
+	fields := []zap.Field{
+		zap.String("exchange", connMeta.Exchange),
+		zap.String("check", note.Name),
+		zap.String("basis", note.Basis),
+		zap.Float64("residual_usd", note.Residual),
+		zap.Float64("residual_share", note.ResidualShare),
+	}
+	if note.Fallback != "" {
+		fields = append(fields, zap.String("fallback", note.Fallback))
+	}
+	s.logger.Info("equity basis", fields...)
+}
+
+// logBalanceCrossCheck logs, once per sync, the venue's own figure for part
+// of the equity next to what the connector measured (Binance Portfolio
+// Margin Pro: actualEquity against the pool). Operators read the residual;
+// nothing is stored.
+func (s *SyncService) logBalanceCrossCheck(conn connector.Connector, connMeta *repository.ExchangeConnection) {
+	cc, ok := conn.(connector.BalanceCrossChecker)
+	if !ok {
+		return
+	}
+	check, ok := cc.BalanceCrossCheck()
+	if !ok {
+		return
+	}
+	residual := check.Measured - check.Reference
+	share := 0.0
+	if check.Reference != 0 {
+		share = residual / check.Reference
+	}
+	s.logger.Info("balance cross-check",
+		zap.String("user_uid", connMeta.UserUID),
+		zap.String("exchange", connMeta.Exchange),
+		zap.String("label", connMeta.Label),
+		zap.String("check", check.Name),
+		zap.Float64("measured", check.Measured),
+		zap.Float64("reference", check.Reference),
+		zap.Float64("residual", residual),
+		zap.Float64("residual_share", share),
+	)
+}
+
+// logBalanceDegradations logs, at Warn, each cause the connector's balance
+// read fell back to a coarser reading for. The exchange is named, the account
+// is not: the causes are for operators, and no marker reaches the user.
+func (s *SyncService) logBalanceDegradations(conn connector.Connector, connMeta *repository.ExchangeConnection) {
+	dr, ok := conn.(connector.BalanceDegradationReporter)
+	if !ok {
+		return
+	}
+	for _, cause := range dr.BalanceDegradations() {
+		s.logger.Warn("balance read degraded",
+			zap.String("exchange", connMeta.Exchange),
+			zap.String("cause", cause),
+		)
+	}
+}
+
+// rebuildStart is the first day a rebuild asks for: the caller's, else the one
+// stored on the connection. A rebuild that states no horizon prunes the rebuilt
+// days it does not produce, so falling back to the default window would delete
+// the older days a deeper rebuild wrote.
+func rebuildStart(asked time.Time, conn *repository.ExchangeConnection) time.Time {
+	if asked.IsZero() && conn.RebuildFrom != nil {
+		return conn.RebuildFrom.UTC()
+	}
+	return asked
+}
+
+func rebuildSince(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format("2006-01-02")
 }

@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,13 +16,13 @@ import (
 )
 
 // TestHandoffE2E_ProductionServer wires the *real* HandoffServer (not a
-// mock) to the *real* FetchMasterKey client and verifies the full
-// round-trip works. The OperatorPubkey is swapped for a test keypair
-// via SetOperatorPubkeyForTest to bypass the placeholder.
+// mock) to the *real* FetchMasterKey client. The OperatorPubkey is swapped
+// for a test keypair via SetOperatorPubkeyForTest to bypass the placeholder.
 //
-// This is the single test that proves: client → handoff endpoint →
-// server-side allowlist check → server-side attestation chain check →
-// server-side ECIES encrypt → client decrypts → master key bytes match.
+// Allowlist, measurement, nonce and report_data binding all pass, and the
+// successor's JSON claims every attestation flag. The server must still
+// refuse at the attestation chain step and never read the master key, until
+// it verifies a raw SEV-SNP report itself.
 func TestHandoffE2E_ProductionServer(t *testing.T) {
 	// 1. Operator keypair (Ed25519) — swap into the package var.
 	opPub, opPriv, err := ed25519.GenerateKey(rand.Reader)
@@ -33,7 +34,7 @@ func TestHandoffE2E_ProductionServer(t *testing.T) {
 
 	// 2. Fixed master key the predecessor will hand off.
 	masterKey := bytes.Repeat([]byte{0xCA}, 32)
-	exporter := &fakeExporter{key: masterKey}
+	exporter := &countingExporter{key: masterKey}
 
 	// 3. Successor's ECIES keypair — privkey lives "in the TEE", only
 	// the test holds it because we are simulating both sides.
@@ -82,11 +83,14 @@ func TestHandoffE2E_ProductionServer(t *testing.T) {
 		ClientVersion: "go-enclave-vN+1-e2e",
 		HTTPClient:    httpSrv.Client(),
 	})
-	if err != nil {
-		t.Fatalf("FetchMasterKey: %v", err)
+	if err == nil {
+		t.Fatalf("handoff served on flag-only attestation (%d key bytes)", len(got))
 	}
-	if !bytes.Equal(got, masterKey) {
-		t.Fatalf("master key mismatch:\nwant=%x\ngot =%x", masterKey, got)
+	if !strings.Contains(err.Error(), "status=403") || !strings.Contains(err.Error(), "attestation rejected") {
+		t.Errorf("FetchMasterKey error = %v, want a 403 from the attestation step", err)
+	}
+	if exporter.calls != 0 {
+		t.Errorf("master key read %d times", exporter.calls)
 	}
 }
 

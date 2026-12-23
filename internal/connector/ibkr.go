@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -51,7 +52,7 @@ func LastStatementDay(now time.Time) time.Time {
 
 // statementPeriod pulls [from, to] in to weekdays. IBKR answers 1003,
 // "Statement is not available", to a period ending on a Saturday, as if none of
-// its days had a statement (seen 2026-10-27); a weekend holds no statement day,
+// its days had a statement; a weekend holds no statement day,
 // so nothing is lost. ok is false when no weekday is left.
 func statementPeriod(from, to time.Time) (time.Time, time.Time, bool) {
 	f := from.UTC()
@@ -84,7 +85,7 @@ var (
 
 	// flexTokenStates paces each Flex TOKEN. IBKR's 1018 rate limit is per
 	// token, but the cache and singleflight above are keyed token:queryID, so
-	// a user with two accounts on one token (CTO+PEA, two query IDs) raced
+	// a user with two accounts on one token (two query IDs) raced
 	// both requests into IBKR within the same millisecond, every midnight, and
 	// the loser burned a second request on its follow-up GetBalance for good
 	// measure. The gate makes the loser fail locally, instantly and typed,
@@ -117,11 +118,11 @@ const flexReportCacheTTL = 5 * time.Minute
 const flexTokenCooldown = time.Minute
 
 // A failure is not paced the same way, because IBKR counts FAILURES and not
-// just requests. On 2026-09-15 a token answering 1001 ("could not be generated
-// at this time, please try again shortly") was asked nine times in forty
-// minutes and came back 1025, "too many failed attempts, please review your
-// configuration", a code in no published IBKR table, which took a customer's
-// account off the air until the lock lifted. Taking IBKR's invitation to retry
+// just requests. A token answering 1001 ("could not be generated at this
+// time, please try again shortly") that is asked again every few minutes comes
+// back 1025, "too many failed attempts, please review your configuration", a
+// code in no published IBKR table, and the account stays off the air until the
+// lock lifts. Taking IBKR's invitation to retry
 // shortly at face value is what spent the token's credit.
 //
 // So the wait doubles after each consecutive failure, and the day has a hard
@@ -306,6 +307,8 @@ type IBKR struct {
 	// statementWarning names a multi-account report narrowed to one account
 	// (statementReport); kept apart for the same reason as currencyWarning.
 	statementWarning string
+
+	tradesShape *TradesShape
 
 	// accountGuard, when set, vets the accounts every statement is narrowed
 	// to before any figure is read from it; measuredAccounts are the last
@@ -780,13 +783,17 @@ func (i *IBKR) GetBalance(ctx context.Context) (*Balance, error) {
 	return i.parseBalanceFromReport(report)
 }
 
+// ErrFlexNoNAVSection marks a Flex query that does not include the Net Asset
+// Value (NAV) in Base section, which every equity figure is read from.
+var ErrFlexNoNAVSection = errors.New("ibkr flex query has no Net Asset Value (NAV) in Base section; add it to the query")
+
 func (i *IBKR) parseBalanceFromReport(report []byte) (*Balance, error) {
 	var flex struct {
 		XMLName        xml.Name `xml:"FlexQueryResponse"`
 		FlexStatements struct {
 			FlexStatement struct {
 				AccountID           string `xml:"accountId,attr"`
-				EquitySummaryInBase struct {
+				EquitySummaryInBase *struct {
 					EquitySummaryByReportDateInBase []struct {
 						ReportDate           string `xml:"reportDate,attr"`
 						Currency             string `xml:"currency,attr"`
@@ -814,7 +821,12 @@ func (i *IBKR) parseBalanceFromReport(report []byte) (*Balance, error) {
 		return nil, fmt.Errorf("parse flex report: %w", err)
 	}
 
-	summaries := flex.FlexStatements.FlexStatement.EquitySummaryInBase.EquitySummaryByReportDateInBase
+	nav := flex.FlexStatements.FlexStatement.EquitySummaryInBase
+	if nav == nil {
+		// Without the section the account reads as worth zero.
+		return nil, ErrFlexNoNAVSection
+	}
+	summaries := nav.EquitySummaryByReportDateInBase
 	i.cachedBalanceAsOf = time.Time{}
 	if len(summaries) == 0 {
 		return &Balance{Currency: "USD"}, nil
@@ -845,6 +857,7 @@ func (i *IBKR) parseBalanceFromReport(report []byte) (*Balance, error) {
 		i.currencyWarning = ""
 	}
 	i.accountCurrency = currency
+	i.tradesShape = flexTradesShape(report)
 	total, _ := strconv.ParseFloat(summary.Total, 64)
 	cash, _ := strconv.ParseFloat(summary.Cash, 64)
 	unrealized, _ := strconv.ParseFloat(summary.UnrealizedPnL, 64)
@@ -1069,8 +1082,7 @@ func (i *IBKR) GetHistoricalSnapshotsForPeriod(ctx context.Context, from, to tim
 // "Deposits/Withdrawals" (slash). This parser matched only the slash, so an
 // ordinary wire deposit under the modern spelling was dropped without a
 // trace — the equity stepped up with no recorded inflow, and the step read
-// as a trading gain (a fresh account showed a +9,758 "gain" that was its
-// own funding, 2026-08-25).
+// as a trading gain: a fresh account showed its own funding as profit.
 var flexCapitalTypes = map[string]bool{
 	"Deposits":               true,
 	"Withdrawals":            true,
@@ -1585,7 +1597,7 @@ func flexConversionRates(report []byte, base string) map[string]map[string]float
 // and whether that had to be inferred.
 //
 // The Currency field of Equity Summary is the answer when a query selects it.
-// Ours did not ask for it until 2026-09-16, so an existing account's statement
+// Ours did not always ask for it, so an older query's statement
 // is simply silent, and silence has been read as dollars: accounts that can
 // hold nothing but euros have been served in dollars.
 //
@@ -1667,6 +1679,58 @@ func accountCurrency(declared string, report []byte) (ccy string, inferred bool)
 // and a statement that does carry the attribute always wins over this.
 const flexDefaultOptionMultiplier = 100
 
+// flexTradeTimeLayout is the Flex default (yyyyMMdd, HHmmss, ; separator) the
+// setup guide asks the query to keep.
+const flexTradeTimeLayout = "20060102;150405"
+
+// TradesShape implements TradesShaper.
+func (i *IBKR) TradesShape() *TradesShape {
+	return i.tradesShape
+}
+
+func flexTradesShape(report []byte) *TradesShape {
+	var flex struct {
+		FlexStatements struct {
+			FlexStatement struct {
+				Trades *struct {
+					Trade []struct {
+						DateTime string `xml:"dateTime,attr"`
+					} `xml:"Trade"`
+				} `xml:"Trades"`
+			} `xml:"FlexStatement"`
+		} `xml:"FlexStatements"`
+	}
+	if err := xml.Unmarshal(report, &flex); err != nil {
+		return nil
+	}
+	trades := flex.FlexStatements.FlexStatement.Trades
+	if trades == nil {
+		return &TradesShape{}
+	}
+	out := &TradesShape{Section: true, Rows: len(trades.Trade)}
+	for _, t := range trades.Trade {
+		if _, err := time.Parse(flexTradeTimeLayout, t.DateTime); err != nil {
+			out.UnreadableTimes++
+			if out.TimeFormat == "" {
+				out.TimeFormat = maskDigits(t.DateTime)
+			}
+		}
+	}
+	return out
+}
+
+func maskDigits(s string) string {
+	if len(s) > 32 {
+		s = s[:32]
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.IsDigit(r) {
+			return 'd'
+		}
+		return r
+	}, s)
+}
+
 func (i *IBKR) parseTradesFromReport(report []byte, start, end time.Time) ([]*Trade, error) {
 	var flex struct {
 		XMLName        xml.Name `xml:"FlexQueryResponse"`
@@ -1709,8 +1773,7 @@ func (i *IBKR) parseTradesFromReport(report []byte, start, end time.Time) ([]*Tr
 		if hasExecution && t.LevelOfDetail != "" && !strings.EqualFold(t.LevelOfDetail, "EXECUTION") {
 			continue
 		}
-		// Parse datetime (format: YYYYMMDD;HHMMSS)
-		ts, err := time.Parse("20060102;150405", t.DateTime)
+		ts, err := time.Parse(flexTradeTimeLayout, t.DateTime)
 		if err != nil {
 			continue
 		}

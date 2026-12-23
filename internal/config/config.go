@@ -97,8 +97,8 @@ type Config struct {
 	// ENCLAVE_JWT_EXPECTED_ISSUER.
 	JWTExpectedIssuer string
 
-	// RebuilderServiceURL points at the history-rebuilder-service (lives in
-	// track_record_site/history-rebuilder-service). The enclave POSTs a job
+	// RebuilderServiceURL points at the history-rebuilder-service. The
+	// enclave POSTs a job
 	// here on connection creation for non-IBKR exchanges (Hyperliquid &
 	// future crypto), passing the decrypted credentials to a NON-ZK service.
 	// Empty = no-op (dev environments without the rebuilder, IBKR-only
@@ -128,8 +128,11 @@ type Config struct {
 	MTBridgeHMACSecret string
 
 	// HistorySyncNotifyURL, when set, is the base URL the enclave POSTs a
-	// best-effort "history rebuilt" ping to after a connection's historical
-	// backfill completes. The enclave appends the userUID to the path
+	// best-effort ping to whenever a user's snapshots change outside the
+	// midnight pass analytics' nightly copy reads: a historical backfill or
+	// reconstruction, a deferred rate-limit retry, a manual or connect-time
+	// sync, a midnight pass that lands after 00:14 UTC, an admin rewrite of
+	// stored rows. The enclave appends the userUID to the path
 	// (<url>/<userUID>). It carries NO credentials and triggers nothing
 	// inside the enclave — it only lets a downstream service (analytics)
 	// run a per-user sync without waiting for its daily cron. Empty = no-op.
@@ -146,6 +149,18 @@ type Config struct {
 	// missing variable. Parsed from CTRADER_CLIENT_ID / CTRADER_CLIENT_SECRET.
 	CTraderClientID     string
 	CTraderClientSecret string
+
+	// PredictFunAPIKey is the application key predict.fun requires on every
+	// mainnet request. Read by the connector itself and mirrored here so the
+	// boot can say it is missing: without it every predict.fun connect and
+	// sync is refused. From PREDICTFUN_API_KEY.
+	PredictFunAPIKey string
+
+	// PredictFunTransferIndexKey is the key of the indexed BNB Chain node that
+	// lists an account's USDT transfers. Read by the connector itself and
+	// mirrored here so the boot can say it is missing: without it predict.fun
+	// connects and syncs, but no history is rebuilt. From NODEREAL_API_KEY.
+	PredictFunTransferIndexKey string
 
 	// SaxoAppKey / SaxoAppSecret are the Saxo application credentials every
 	// token refresh signs with; SaxoRedirectURI is sent along when set, for an
@@ -165,6 +180,14 @@ type Config struct {
 	// pre-existing behaviour and keeps the ping working against a receiver
 	// that does not check one yet. Parsed from HISTORY_SYNC_NOTIFY_TOKEN.
 	HistorySyncNotifyToken string
+
+	// OwnershipProofDomain is the bare host[:port] of the web app where users
+	// sign the wallet ownership challenge (e.g. app.example.com). It is written
+	// into every challenge, and wallets warn when it differs from the page
+	// asking for the signature. CORS_ORIGIN cannot stand in for it: it is a
+	// list, or "*". Production refuses to boot without it; development falls
+	// back to "localhost". Parsed from OWNERSHIP_PROOF_DOMAIN.
+	OwnershipProofDomain string
 
 	// HandoffPeerURL, when non-empty, points at the URL of the previous
 	// running enclave's handoff endpoint (B2). Set ONLY during the
@@ -290,6 +313,11 @@ func Load() *Config {
 
 		CTraderClientID:     strings.TrimSpace(getEnv("CTRADER_CLIENT_ID", "")),
 		CTraderClientSecret: strings.TrimSpace(getEnv("CTRADER_CLIENT_SECRET", "")),
+		PredictFunAPIKey:    strings.TrimSpace(getEnv("PREDICTFUN_API_KEY", "")),
+
+		PredictFunTransferIndexKey: strings.TrimSpace(getEnv("NODEREAL_API_KEY", "")),
+
+		OwnershipProofDomain: strings.TrimSpace(getEnv("OWNERSHIP_PROOF_DOMAIN", "")),
 
 		SaxoAppKey:      strings.TrimSpace(getEnv("SAXO_APP_KEY", "")),
 		SaxoAppSecret:   strings.TrimSpace(getEnv("SAXO_APP_SECRET", "")),

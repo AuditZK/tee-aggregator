@@ -57,8 +57,8 @@ func dailyOf(t *testing.T, payload []byte) []map[string]any {
 
 func TestPayloadSignsEachDaysActivity(t *testing.T) {
 	report := reportWithActivity(t, "")
-	if report.PayloadVersion != "1.10" {
-		t.Fatalf("payload version %q, want 1.10", report.PayloadVersion)
+	if report.PayloadVersion != PayloadVersion {
+		t.Fatalf("payload version %q, want %s", report.PayloadVersion, PayloadVersion)
 	}
 	payload, err := CanonicalPayload(report)
 	if err != nil {

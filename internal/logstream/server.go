@@ -106,10 +106,14 @@ func (s *Server) Start(ctx context.Context) error {
 	corsOrigins := s.corsOrigins
 	s.mu.RUnlock()
 
+	// No ReadTimeout or WriteTimeout: /logs/stream holds its response open.
 	s.server = &http.Server{
-		Addr:      fmt.Sprintf(":%d", s.port),
-		Handler:   corsMiddleware(corsOrigins, mux),
-		TLSConfig: tlsCfg,
+		Addr:              fmt.Sprintf(":%d", s.port),
+		Handler:           corsMiddleware(corsOrigins, mux),
+		TLSConfig:         tlsCfg,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	s.logger.Info("log stream server starting",
@@ -162,20 +166,15 @@ func (s *Server) Broadcast(entry LogEntry) {
 		s.logs = s.logs[len(s.logs)-maxBufferedLogs:]
 	}
 
-	// Copy clients to avoid holding lock during send
-	clients := make([]chan LogEntry, 0, len(s.clients))
+	// The send stays under the lock: a client that disconnects closes its
+	// channel under it, and a send on a closed channel panics the process.
 	for ch := range s.clients {
-		clients = append(clients, ch)
-	}
-	s.mu.Unlock()
-
-	for _, ch := range clients {
 		select {
 		case ch <- entry:
 		default:
-			// Client is slow, skip
 		}
 	}
+	s.mu.Unlock()
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

@@ -33,15 +33,22 @@ func (s *ReportService) loadReportRates(ctx context.Context, ccy string, snapsho
 	if s.benchmarkSvc == nil {
 		return nil, fmt.Errorf("report in %s: fx service not available", ccy)
 	}
-	from := storedMeasuredOn(snapshots[0].Exchange, snapshots[0].Timestamp)
-	to := truncDay(snapshots[len(snapshots)-1].Timestamp)
+	from, to := reportRateWindow(snapshots, start, end)
+	return loadFXRates(ctx, s.benchmarkSvc, map[string]bool{ccy: true}, from, to)
+}
+
+// reportRateWindow is the span of days whose rate a report needs. snapshots are
+// sorted and dated by the day they describe.
+func reportRateWindow(snapshots []*repository.Snapshot, start, end time.Time) (from, to time.Time) {
+	from = truncDay(snapshots[0].Timestamp)
+	to = truncDay(snapshots[len(snapshots)-1].Timestamp)
 	if !start.IsZero() && truncDay(start).Before(from) {
 		from = truncDay(start)
 	}
 	if !end.IsZero() && truncDay(end).After(to) {
 		to = truncDay(end)
 	}
-	return loadFXRates(ctx, s.benchmarkSvc, map[string]bool{ccy: true}, from, to)
+	return from, to
 }
 
 // snapshotsInCurrency values the report's USD snapshots in ccy, each at the
@@ -56,7 +63,7 @@ func snapshotsInCurrency(snapshots []*repository.Snapshot, rates fxRates, ccy st
 		if !ok {
 			cut := truncDay(snap.Timestamp)
 			if now.Sub(cut) > fxTailGrace {
-				return nil, fmt.Errorf("no final exchange rate for %s on %s", ccy, dayKey(storedMeasuredOn(snap.Exchange, snap.Timestamp)))
+				return nil, fmt.Errorf("no final exchange rate for %s on %s", ccy, dayKey(cut))
 			}
 			return beforeDay(out, cut), nil
 		}
@@ -81,7 +88,7 @@ func snapshotRate(snap *repository.Snapshot, rates fxRates, ccy string) (float64
 		strings.EqualFold(b.Global.NativeCurrency, ccy) {
 		return b.Global.FXRateToUSD, true
 	}
-	return rates.rate(ccy, storedMeasuredOn(snap.Exchange, snap.Timestamp))
+	return rates.rate(ccy, truncDay(snap.Timestamp))
 }
 
 // beforeDay keeps the snapshots dated before day: a day is dropped whole, not

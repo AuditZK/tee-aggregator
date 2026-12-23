@@ -117,7 +117,7 @@ func TestHyperliquidGetBalance_StableOnlySkipsPriceFetch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetBalance: %v", err)
 	}
-	if bal.Equity != 1050 { // 1000 + (300−250): the 2026-05-24 hold guard, unchanged
+	if bal.Equity != 1050 { // 1000 + (300−250): the hold guard, unchanged
 		t.Errorf("equity = %v, want 1050", bal.Equity)
 	}
 	if metaCalls != 0 {

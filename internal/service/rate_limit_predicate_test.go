@@ -55,7 +55,7 @@ func TestIsRateLimitError(t *testing.T) {
 }
 
 // The deferred retry is armed from the stored result, and the stored result
-// carries a sanitized Error. Between 2026-09-09 and 2026-09-20 that text was
+// carries a sanitized Error. For a while that text was
 // "get balance: sync failed" for the loser of a shared Flex token race, the
 // predicate saw nothing to match, and the loser waited for the next midnight
 // pass, where it lost or won by turns. The flag is set where the raw error

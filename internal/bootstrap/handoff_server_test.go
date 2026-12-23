@@ -2,22 +2,26 @@ package bootstrap
 
 import (
 	"bytes"
-	"crypto/aes"
-	"crypto/cipher"
+	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/trackrecord/enclave/internal/attestation"
-	"golang.org/x/crypto/hkdf"
+	"github.com/trackrecord/enclave/pkg/reportverify"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // fakeExporter is a stub MasterKeyExporter for tests.
@@ -73,45 +77,6 @@ func makeECIESKeypair(t *testing.T) (string, *ecdh.PrivateKey) {
 	return pem, priv
 }
 
-// decryptHandoffResponse decrypts a HandoffResponse using the recipient's
-// ECDH private key — mirrors what the real handoff client does in
-// production.
-func decryptHandoffResponse(t *testing.T, priv *ecdh.PrivateKey, resp *HandoffResponse) []byte {
-	t.Helper()
-	ephBytes, err := base64.StdEncoding.DecodeString(resp.EphemeralPubkeyBase64)
-	if err != nil {
-		t.Fatalf("decode eph pub: %v", err)
-	}
-	iv, err := base64.StdEncoding.DecodeString(resp.IVBase64)
-	if err != nil {
-		t.Fatalf("decode iv: %v", err)
-	}
-	ct, err := base64.StdEncoding.DecodeString(resp.MasterKeyCiphertextBase64)
-	if err != nil {
-		t.Fatalf("decode ct: %v", err)
-	}
-	ephPub, err := ecdh.P256().NewPublicKey(ephBytes)
-	if err != nil {
-		t.Fatalf("parse eph pub: %v", err)
-	}
-	shared, err := priv.ECDH(ephPub)
-	if err != nil {
-		t.Fatalf("ecdh: %v", err)
-	}
-	r := hkdf.New(sha256.New, shared, nil, []byte("enclave-e2e-encryption"))
-	aesKey := make([]byte, 32)
-	if _, err := r.Read(aesKey); err != nil {
-		t.Fatalf("hkdf: %v", err)
-	}
-	block, _ := aes.NewCipher(aesKey)
-	gcm, _ := cipher.NewGCM(block)
-	pt, err := gcm.Open(nil, iv, ct, nil)
-	if err != nil {
-		t.Fatalf("aes open: %v", err)
-	}
-	return pt
-}
-
 // buildSignedAllowlist generates a fresh signed allowlist using the
 // supplied signing key.
 func buildSignedAllowlist(t *testing.T, priv ed25519.PrivateKey, measurements []string, issuedAt time.Time) []byte {
@@ -134,27 +99,35 @@ func buildSignedAllowlist(t *testing.T, priv ed25519.PrivateKey, measurements []
 	return raw
 }
 
-func TestHandoffServer_HappyPath(t *testing.T) {
-	// Skipped: the production server verifies the signed allowlist against the
-	// package-level OperatorPubkey constant, which a unit test cannot override
-	// (Go has no constant patching). The allowlist signature path is covered by
-	// signed_allowlist_test.go; the full handoff path is covered by the Phase 7
-	// E2E test, which supplies a real OperatorPubkey via a test build. The body
-	// below is kept as the reference sketch of that full path.
-	t.Skip("full happy path requires test-only OperatorPubkey override; covered by E2E test (Phase 7)")
+// countingExporter records whether the master key was ever read.
+type countingExporter struct {
+	key   []byte
+	calls int
+}
 
-	// Setup: an operator signing key + a fresh master key + a successor's
-	// ECIES keypair.
-	_, opPriv, _ := makeTestKeypair(t)
-	masterKey := bytes.Repeat([]byte{0xAA}, 32)
-	exporter := &fakeExporter{key: masterKey}
-	successorE2EPEM, successorPriv := makeECIESKeypair(t)
+func (c *countingExporter) ExportMasterKey() ([]byte, error) {
+	c.calls++
+	return append([]byte(nil), c.key...), nil
+}
+
+// A request whose allowlist, measurement, nonce and report_data binding are
+// all valid, and whose JSON claims every attestation flag, is still refused at
+// the attestation chain step: flags set by the caller are not evidence, and
+// the master key is never read.
+func TestHandoffServer_RefusesFlagOnlyAttestation(t *testing.T) {
+	_, opPriv, opPubSSH := makeTestKeypair(t)
+	restore := SetOperatorPubkeyForTest(opPubSSH)
+	defer restore()
+
+	exporter := &countingExporter{key: bytes.Repeat([]byte{0xAA}, 32)}
+	successorE2EPEM, _ := makeECIESKeypair(t)
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
-
 	measurement := "1206abcdef1234567890"
 
+	core, logs := observer.New(zap.DebugLevel)
 	server, err := NewHandoffServer(HandoffServerOptions{
 		KeyExporter: exporter,
+		Logger:      zap.New(core),
 		NowFn:       func() time.Time { return now },
 	})
 	if err != nil {
@@ -175,16 +148,77 @@ func TestHandoffServer_HappyPath(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/handoff", bytes.NewReader(body))
 	server.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403; body=%s", rec.Code, rec.Body.String())
 	}
-	var resp HandoffResponse
+	var resp HandoffErrorResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode resp: %v", err)
 	}
-	got := decryptHandoffResponse(t, successorPriv, &resp)
-	if !bytes.Equal(got, masterKey) {
-		t.Errorf("recovered master key mismatch:\nwant=%x\ngot =%x", masterKey, got)
+	if resp.Error != "attestation rejected" {
+		t.Errorf("error = %q, want the attestation step to refuse", resp.Error)
+	}
+	if exporter.calls != 0 {
+		t.Errorf("master key read %d times", exporter.calls)
+	}
+	steps := logs.FilterMessage("handoff rejected").All()
+	if len(steps) != 1 || steps[0].ContextMap()["step"] != "verify attestation chain" {
+		t.Fatalf("rejection steps = %v, want one at verify attestation chain", steps)
+	}
+	if got := steps[0].ContextMap()["error"]; got != ErrRawReportVerificationRequired.Error() {
+		t.Errorf("rejection error = %v", got)
+	}
+}
+
+func TestVerifyAttestationChain_IgnoresCallerFlags(t *testing.T) {
+	server, _ := NewHandoffServer(HandoffServerOptions{KeyExporter: &fakeExporter{key: bytes.Repeat([]byte{0x01}, 32)}})
+	att := makeAttestationFor(t, "1206abcdef1234567890", "FP", "PEM", "SPK", []byte{0x01})
+	err := server.verifyAttestationChain(context.Background(), att)
+	if !errors.Is(err, ErrRawReportVerificationRequired) {
+		t.Fatalf("verifyAttestationChain = %v, want ErrRawReportVerificationRequired", err)
+	}
+}
+
+// computeExpectedReportData must reproduce what the enclave writes into its
+// own report: the SEC-102 layout with 8-byte big-endian length prefixes and
+// the nonce field always present, then 32 zero bytes. Checked against an
+// independent rendering of the layout and against pkg/reportverify.
+func TestComputeExpectedReportData_MatchesEnclaveLayout(t *testing.T) {
+	cases := []struct {
+		name                string
+		tlsFP, e2e, signing string
+		nonce               []byte
+	}{
+		{"with nonce", "AB:CD", "-----BEGIN PUBLIC KEY-----\nX\n-----END PUBLIC KEY-----\n", "SPK", bytes.Repeat([]byte{0x42}, 32)},
+		{"empty nonce", "AB:CD", "PEM", "SPK", nil},
+		{"empty fields", "", "", "", []byte{0x01}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := sha256.New()
+			for _, field := range [][]byte{[]byte(tc.tlsFP), []byte(tc.e2e), []byte(tc.signing), tc.nonce} {
+				var l [8]byte
+				binary.BigEndian.PutUint64(l[:], uint64(len(field)))
+				h.Write(l[:])
+				h.Write(field)
+			}
+			want := hex.EncodeToString(h.Sum(nil)) + strings.Repeat("00", 32)
+
+			got := computeExpectedReportData(&attestation.AttestationReport{
+				TLSBinding:    &attestation.TLSBinding{Fingerprint: tc.tlsFP},
+				E2EEncryption: &attestation.E2EInfo{PublicKey: tc.e2e},
+				ReportSigning: &attestation.SigningInfo{PublicKey: tc.signing},
+			}, tc.nonce)
+			if got != want {
+				t.Fatalf("computeExpectedReportData = %s\nwant                       %s", got, want)
+			}
+			if rv := reportverify.ExpectedReportData(tc.tlsFP, tc.e2e, tc.signing, tc.nonce) + strings.Repeat("00", 32); got != rv {
+				t.Errorf("differs from reportverify: %s vs %s", got, rv)
+			}
+			if ad := attestation.ReportDataDigest(tc.tlsFP, tc.e2e, tc.signing, tc.nonce) + strings.Repeat("00", 32); got != ad {
+				t.Errorf("differs from attestation.ReportDataDigest: %s vs %s", got, ad)
+			}
+		})
 	}
 }
 

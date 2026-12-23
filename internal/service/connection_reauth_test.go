@@ -117,9 +117,8 @@ func TestReauthRefusalSurvivesLogRedaction(t *testing.T) {
 	}
 }
 
-// The re-authorization path is OAuth-only: for a key-based exchange,
-// connecting the same label twice stays an already-exists conflict that the
-// gateway turns into a 409.
+// The re-authorization path is OAuth-only: a key-based exchange goes through
+// replaceAccountScopedCredentials instead.
 func TestIsOAuthExchange(t *testing.T) {
 	if !isOAuthExchange("ctrader") {
 		t.Fatal("ctrader is the OAuth broker; re-auth must be routed for it")

@@ -99,9 +99,9 @@ func newCTraderBalanceServer(t *testing.T, opts *ctraderBalanceOpts) *CTrader {
 func TestCTraderGetBalance_EquityIncludesUnrealizedPnL(t *testing.T) {
 	c := newCTraderBalanceServer(t, &ctraderBalanceOpts{
 		positions: []map[string]any{{
-			"positionId":  264207985,
+			"positionId":  80000001,
 			"tradeData":   map[string]any{"symbolId": 1, "volume": 10000000, "tradeSide": 1},
-			"price":       1.15229,
+			"price":       1.1001,
 			"usedMargin":  100000,
 			"moneyDigits": 2,
 		}},
@@ -109,7 +109,7 @@ func TestCTraderGetBalance_EquityIncludesUnrealizedPnL(t *testing.T) {
 			"ctidTraderAccountId": 12345,
 			"moneyDigits":         2,
 			"positionUnrealizedPnL": []map[string]any{{
-				"positionId":         264207985,
+				"positionId":         80000001,
 				"grossUnrealizedPnL": 13000,
 				"netUnrealizedPnL":   12345, // 123.45
 			}},

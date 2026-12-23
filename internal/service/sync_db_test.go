@@ -153,6 +153,10 @@ type scriptedConnector struct {
 	// cashflowWarning is raised only while the cashflows are read, the way
 	// Bybit and OKX find their gaps.
 	cashflowWarning string
+	// tradesErr fails the trade read, raising tradesWarning the way Binance
+	// raises pm_trades_unreadable.
+	tradesErr     error
+	tradesWarning string
 
 	mu    sync.Mutex
 	reads int
@@ -180,7 +184,12 @@ func (c *scriptedConnector) GetPositions(context.Context) ([]*connector.Position
 }
 
 func (c *scriptedConnector) GetTrades(context.Context, time.Time, time.Time) ([]*connector.Trade, error) {
-	return nil, nil
+	if c.tradesWarning != "" {
+		c.mu.Lock()
+		c.warnings = append(c.warnings, c.tradesWarning)
+		c.mu.Unlock()
+	}
+	return nil, c.tradesErr
 }
 
 func (c *scriptedConnector) TestConnection(context.Context) error { return nil }
@@ -275,6 +284,31 @@ func TestDBWarningsFoundWhileReadingCashflowsReachTheStatus(t *testing.T) {
 	}
 }
 
+func TestDBFailedTradeReadKeepsTheSyncAndStoresTheMarker(t *testing.T) {
+	for _, p := range syncPaths {
+		t.Run(p.name, func(t *testing.T) {
+			h := newDBHarness(t)
+			h.seedConnection(t, "binance", "main", dbKey, dbSecret)
+			h.plant(dbKey, dbSecret, &scriptedConnector{
+				exchange:      "binance",
+				balances:      []connector.Balance{{Equity: 1000, Available: 1000}},
+				tradesErr:     errors.New("portfolio margin trades: UM fills BTCUSDT: -1000"),
+				tradesWarning: "pm_trades_unreadable",
+			})
+
+			if res := p.run(h, "binance", "main"); !res.Success {
+				t.Fatalf("sync failed: %+v", res)
+			}
+			if snap := h.snapshotToday(t, "binance", "main"); snap.TotalEquity != 1000 {
+				t.Errorf("equity = %v, want the snapshot written at 1000", snap.TotalEquity)
+			}
+			if st := h.status(t, "binance", "main"); st.Status != "completed" || st.ErrorMessage != "warning: pm_trades_unreadable" {
+				t.Errorf("status = %q / %q, want completed with the trades marker", st.Status, st.ErrorMessage)
+			}
+		})
+	}
+}
+
 func TestDBFirstSyncWithoutCashflowBooksInceptionDeposit(t *testing.T) {
 	for _, p := range syncPaths {
 		t.Run(p.name, func(t *testing.T) {
@@ -290,6 +324,53 @@ func TestDBFirstSyncWithoutCashflowBooksInceptionDeposit(t *testing.T) {
 			}
 			if snap := h.snapshotToday(t, "binance", "main"); snap.Deposits != 1000 {
 				t.Errorf("deposits = %v, want the 1000 equity booked as inception deposit", snap.Deposits)
+			}
+		})
+	}
+}
+
+// A failed first attempt leaves a status row but no snapshot: the first row
+// written afterwards still books the inception deposit. A stored rebuilt day
+// already carries it, so the first live row then books none.
+func TestDBInceptionDepositFollowsStoredSnapshots(t *testing.T) {
+	cases := []struct {
+		name         string
+		failFirst    bool
+		rebuiltDay   bool
+		wantDeposits float64
+	}{
+		{"first attempt failed", true, false, 1000},
+		{"rebuilt history stored", false, true, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDBHarness(t)
+			h.seedConnection(t, "bybit", "main", dbKey, dbSecret)
+			c := &scriptedConnector{
+				exchange: "bybit",
+				balances: []connector.Balance{{Equity: 1000, Available: 1000}},
+			}
+			h.plant(dbKey, dbSecret, c)
+			if tc.rebuiltDay {
+				if err := h.snaps.Upsert(h.ctx, &repository.Snapshot{
+					UserUID: dbUser, Exchange: "bybit", Label: "main", Timestamp: startOfTodayUTC().Add(-24 * time.Hour),
+					TotalEquity: 1000, RealizedBalance: 1000, Deposits: 1000, FromExternalRebuilder: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.failFirst {
+				c.balanceErr = errors.New("synthetic upstream failure")
+				if res := h.sync.SyncConnectionScheduledByLabel(h.ctx, dbUser, "bybit", "main"); res.Success {
+					t.Fatal("first attempt should fail")
+				}
+				c.balanceErr = nil
+			}
+			if res := h.sync.SyncConnectionScheduledByLabel(h.ctx, dbUser, "bybit", "main"); !res.Success {
+				t.Fatalf("sync failed: %+v", res)
+			}
+			if snap := h.snapshotToday(t, "bybit", "main"); snap.Deposits != tc.wantDeposits {
+				t.Errorf("deposits = %v, want %v", snap.Deposits, tc.wantDeposits)
 			}
 		})
 	}
@@ -528,10 +609,10 @@ func TestDBPersistOAuthTokensRoundTrip(t *testing.T) {
 }
 
 // The pass after a connect reads from the moment the connect read began, so
-// the trades made that morning are not counted on both days. IG dates every
-// ledger line to the second, which is what makes resuming mid-day safe.
+// the trades made that morning are not counted on both days. IG and MT5 date
+// every ledger line to the second, which is what makes resuming mid-day safe.
 func TestDBActivityWindowResumesAfterTheConnectRead(t *testing.T) {
-	for _, exchange := range []string{"bybit", "ig"} {
+	for _, exchange := range []string{"bybit", "ig", "mt5"} {
 		t.Run(exchange, func(t *testing.T) {
 			h := newDBHarness(t)
 			h.seedConnection(t, exchange, "main", dbKey, dbSecret)

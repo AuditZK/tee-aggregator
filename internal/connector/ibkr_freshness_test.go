@@ -9,8 +9,8 @@ const flexTwoSummaries = `<FlexQueryResponse queryName="q" type="AF">
   <FlexStatements count="1">
     <FlexStatement accountId="U1234567">
       <EquitySummaryInBase>
-        <EquitySummaryByReportDateInBase reportDate="20260729" currency="EUR" total="14128.85" cash="11.45" stock="14117.40" unrealizedPnL="0"/>
-        <EquitySummaryByReportDateInBase reportDate="20260730" currency="EUR" total="15314.30" cash="11.46" stock="15302.84" unrealizedPnL="0"/>
+        <EquitySummaryByReportDateInBase reportDate="20260729" currency="EUR" total="8950.85" cash="7.45" stock="8943.40" unrealizedPnL="0"/>
+        <EquitySummaryByReportDateInBase reportDate="20260730" currency="EUR" total="9800.30" cash="7.46" stock="9792.84" unrealizedPnL="0"/>
       </EquitySummaryInBase>
     </FlexStatement>
   </FlexStatements>
@@ -29,7 +29,7 @@ const flexNoReportDate = `<FlexQueryResponse queryName="q" type="AF">
 // The balance returned by GetBalance is the newest summary IN THE STATEMENT,
 // which can be two days old. BalanceAsOf must expose that summary's
 // reportDate so the sync layer can refuse to stamp it with today's date
-// (phantom-snapshot defect, audit 2026-08-01).
+// (phantom-snapshot defect).
 func TestIBKRParseBalance_RecordsReportDate(t *testing.T) {
 	i := &IBKR{}
 
@@ -37,8 +37,8 @@ func TestIBKRParseBalance_RecordsReportDate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if bal.Equity != 15314.30 {
-		t.Fatalf("equity = %v, want 15314.30 (latest summary)", bal.Equity)
+	if bal.Equity != 9800.30 {
+		t.Fatalf("equity = %v, want 9800.30 (latest summary)", bal.Equity)
 	}
 	want := time.Date(2026, 7, 30, 0, 0, 0, 0, time.UTC)
 	if got := i.BalanceAsOf(); !got.Equal(want) {

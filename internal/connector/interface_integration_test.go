@@ -16,8 +16,15 @@ func TestAllConnectorsImplementInterface(t *testing.T) {
 	var _ Connector = (*IBKR)(nil)
 	var _ Connector = (*Alpaca)(nil)
 	var _ Connector = (*TradeStation)(nil)
+	var _ Connector = (*Tastytrade)(nil)
 	var _ Connector = (*Hyperliquid)(nil)
 	var _ Connector = (*Lighter)(nil)
+	var _ Connector = (*Polymarket)(nil)
+	var _ FeeLedgerFetcher = (*Polymarket)(nil)
+	var _ Connector = (*PredictFun)(nil)
+	var _ CumulativePnLProvider = (*PredictFun)(nil)
+	var _ CashflowFetcher = (*PredictFun)(nil)
+	var _ HistoricalSnapshotProvider = (*PredictFun)(nil)
 	var _ Connector = (*CTrader)(nil)
 	var _ Connector = (*IG)(nil)
 	var _ Connector = (*Saxo)(nil)
@@ -29,6 +36,7 @@ func TestAllConnectorsImplementInterface(t *testing.T) {
 	var _ Connector = (*Gate)(nil)
 	var _ Connector = (*BingX)(nil)
 	var _ Connector = (*Huobi)(nil)
+	var _ Connector = (*Bitstamp)(nil)
 }
 
 // TestOptionalInterfaces verifies which connectors implement optional interfaces
@@ -44,8 +52,11 @@ func TestOptionalInterfaces(t *testing.T) {
 		{"Deribit", NewDeribit(&Credentials{APIKey: "k", APISecret: "s"}), true, true, true, true},
 		{"IBKR", NewIBKR(&Credentials{APIKey: "t", APISecret: "q"}), true, true, false, true},
 		{"Alpaca", NewAlpaca(&Credentials{APIKey: "k", APISecret: "s"}), true, false, false, true},
+		{"Tastytrade", NewTastytrade(&Credentials{APIKey: "a.b.c", APISecret: "s"}), true, false, false, true},
 		{"Hyperliquid", NewHyperliquid(&Credentials{WalletAddress: "0x1"}), true, true, true, true},
 		{"Lighter", NewLighter(&Credentials{WalletAddress: "0x1"}), true, true, false, true},
+		{"Polymarket", NewPolymarket(&Credentials{WalletAddress: "0x1"}), true, false, false, true},
+		{"PredictFun", NewPredictFun(&Credentials{WalletAddress: "0x1"}), true, false, false, true},
 		{"MEXC", NewMEXC(&Credentials{APIKey: "k", APISecret: "s"}), true, true, true, false},
 		// Bybit reads its capital flows from the unified transaction log, like
 		// the other crypto venues; without the fetcher every snapshot carried

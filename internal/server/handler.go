@@ -16,12 +16,21 @@ import (
 	"github.com/trackrecord/enclave/internal/config"
 	"github.com/trackrecord/enclave/internal/connector"
 	"github.com/trackrecord/enclave/internal/encryption"
+	"github.com/trackrecord/enclave/internal/errsanitize"
 	"github.com/trackrecord/enclave/internal/repository"
 	"github.com/trackrecord/enclave/internal/service"
 	tlspkg "github.com/trackrecord/enclave/internal/tls"
 	"github.com/trackrecord/enclave/internal/validation"
 	"go.uber.org/zap"
 )
+
+// placeRefusalStatus is the status of a refusal PlaceRefusalCode names.
+func placeRefusalStatus(err error) int {
+	if errors.Is(err, service.ErrPlanPlacesExceeded) {
+		return http.StatusForbidden
+	}
+	return http.StatusConflict
+}
 
 // resolveUserUID returns the authenticated caller UID (AUTH-001). When
 // jwtRequired has verified a bearer token it injects claims.Sub into ctx via
@@ -49,6 +58,15 @@ func resolveUserUID(ctx context.Context, bodyUID string) string {
 // message is the sentinel's own wording, which is what the frontend's IP rule
 // (broker-error-messages.ts) matches on.
 func connectCreateFailure(err error) (int, string) {
+	if code := service.PlaceRefusalCode(err); code != "" {
+		return placeRefusalStatus(err), code
+	}
+	if message := brokerAccountRefusal(err); message != "" {
+		return http.StatusConflict, message
+	}
+	if errors.Is(err, service.ErrAccountUnread) {
+		return http.StatusServiceUnavailable, errsanitize.MsgAccountUnread
+	}
 	switch {
 	case errors.Is(err, connector.ErrUnknownServer):
 		return http.StatusBadRequest, connector.ErrUnknownServer.Error()
@@ -106,6 +124,7 @@ type Handler struct {
 	snapshotRepo *repository.SnapshotRepo
 	userRepo     *repository.UserRepo
 	portfolioSvc portfolioService
+	ownershipSvc ownershipService
 
 	// New services for attestation, TLS, and E2E encryption
 	tlsKeygen *tlspkg.KeyGenerator
@@ -122,6 +141,7 @@ type HandlerOptions struct {
 	SnapshotRepo *repository.SnapshotRepo
 	UserRepo     *repository.UserRepo
 	PortfolioSvc portfolioService
+	OwnershipSvc ownershipService
 	TLSKeygen    *tlspkg.KeyGenerator
 	AttestSvc    *attestation.Service
 	ECIESSvc     *encryption.ECIESService
@@ -143,6 +163,7 @@ func NewHandlerWithOptions(opts HandlerOptions) *Handler {
 		snapshotRepo: opts.SnapshotRepo,
 		userRepo:     opts.UserRepo,
 		portfolioSvc: opts.PortfolioSvc,
+		ownershipSvc: opts.OwnershipSvc,
 		tlsKeygen:    opts.TLSKeygen,
 		attestSvc:    opts.AttestSvc,
 		eciesSvc:     opts.ECIESSvc,
@@ -356,6 +377,8 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		// SEC-ZK-001: explicit opt-in for historical reconstruction. See the
 		// twin field on the legacy /api/v1/connection handler for rationale.
 		RebuildHistory bool `json:"rebuild_history"`
+		// YYYY-MM month the rebuild starts from; read only with rebuild_history.
+		RebuildFrom string `json:"rebuild_from"`
 	}
 
 	if err := readJSON(w, r, &req); err != nil {
@@ -454,10 +477,7 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		passphrase = *creds.Passphrase
 	}
 
-	label := strings.TrimSpace(req.Label)
-	if label == "" {
-		label = strings.TrimSpace(req.Exchange) + " account"
-	}
+	label := service.ConnectionLabel(req.Exchange, req.Label)
 
 	// Upsert user
 	if h.userRepo != nil {
@@ -481,8 +501,16 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	rebuildFrom, err := parseRebuildFrom(req.RebuildHistory, req.RebuildFrom)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"success": false,
+			"error":   err.Error(),
+		})
+		return
+	}
 
-	err = h.connSvc.Create(r.Context(), &service.CreateConnectionRequest{
+	createReq := &service.CreateConnectionRequest{
 		UserUID:           userUID,
 		Exchange:          req.Exchange,
 		Label:             label,
@@ -491,7 +519,10 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		Passphrase:        passphrase,
 		ExcludeFromReport: req.ExcludeFromReport,
 		RebuildHistory:    req.RebuildHistory,
-	})
+		RebuildFrom:       rebuildFrom,
+		Places:            auth.PlacesFromContext(r.Context()),
+	}
+	err = h.connSvc.Create(r.Context(), createReq)
 	if err != nil {
 		if errors.Is(err, service.ErrConnectionAlreadyExists) {
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -505,9 +536,9 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		// Credential-test failures are the CALLER's problem, not the server's:
 		// surface them as 400 with the real reason, mirroring the gRPC error
 		// mapping (grpc/server.go). The generic 500 hid "your API key is
-		// invalid" behind "failed to create connection", which sent a user
-		// into a retry loop on 2026-08-04 (regenerating keys, hitting rate
-		// limits) instead of fixing the key once.
+		// invalid" behind "failed to create connection", which sends a user
+		// into a retry loop (regenerating keys, hitting rate limits) instead
+		// of fixing the key once.
 		status, message := connectCreateFailure(err)
 		if status == http.StatusInternalServerError {
 			h.logger.Error("create connection from E2E failed", zap.Error(err))
@@ -532,7 +563,19 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		"user_uid": userUID,
 		"exchange": req.Exchange,
 		"message":  "Credentials encrypted and stored in enclave",
+
+		"rebuildHistoryRequested": createReq.RebuildHistory,
 	})
+}
+
+// parseRebuildFrom reads rebuild_from only when the rebuild was asked for:
+// otherwise the month is never used, and a leftover form value must not refuse
+// the connection.
+func parseRebuildFrom(rebuildHistory bool, month string) (time.Time, error) {
+	if !rebuildHistory {
+		return time.Time{}, nil
+	}
+	return validation.ParseRebuildFrom(month, time.Now())
 }
 
 func hexDecode(s string) ([]byte, error) {
@@ -594,6 +637,8 @@ func (h *Handler) CreateUserConnection(w http.ResponseWriter, r *http.Request) {
 		// silently trigger a plaintext-credential POST to the rebuilder. The
 		// frontend toggle sends true when the user pre-checks "rebuild history".
 		RebuildHistory bool `json:"rebuild_history"`
+		// YYYY-MM month the rebuild starts from; read only with rebuild_history.
+		RebuildFrom string `json:"rebuild_from"`
 	}
 
 	if err := readJSON(w, r, &req); err != nil {
@@ -615,15 +660,24 @@ func (h *Handler) CreateUserConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	label := service.ConnectionLabel(req.Exchange, req.Label)
 	if err := validation.ValidateCreateConnection(&validation.CreateConnectionRequest{
 		UserUID:             userUID,
 		Exchange:            req.Exchange,
-		Label:               req.Label,
+		Label:               label,
 		APIKey:              req.APIKey,
 		APISecret:           req.APISecret,
 		Passphrase:          req.Passphrase,
 		SyncIntervalMinutes: req.SyncIntervalMinutes,
 	}); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"success": false,
+			"error":   err.Error(),
+		})
+		return
+	}
+	rebuildFrom, err := parseRebuildFrom(req.RebuildHistory, req.RebuildFrom)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"success": false,
 			"error":   err.Error(),
@@ -651,17 +705,20 @@ func (h *Handler) CreateUserConnection(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	err := h.connSvc.Create(r.Context(), &service.CreateConnectionRequest{
+	createReq := &service.CreateConnectionRequest{
 		UserUID:             userUID,
 		Exchange:            req.Exchange,
-		Label:               req.Label,
+		Label:               label,
 		APIKey:              req.APIKey,
 		APISecret:           req.APISecret,
 		Passphrase:          req.Passphrase,
 		SyncIntervalMinutes: req.SyncIntervalMinutes,
 		ExcludeFromReport:   req.ExcludeFromReport,
 		RebuildHistory:      req.RebuildHistory,
-	})
+		RebuildFrom:         rebuildFrom,
+		Places:              auth.PlacesFromContext(r.Context()),
+	}
+	err = h.connSvc.Create(r.Context(), createReq)
 
 	if err != nil {
 		if errors.Is(err, service.ErrConnectionAlreadyExists) {
@@ -704,6 +761,8 @@ func (h *Handler) CreateUserConnection(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success":  true,
 		"user_uid": userUID,
+
+		"rebuildHistoryRequested": createReq.RebuildHistory,
 	})
 }
 
@@ -990,7 +1049,7 @@ func (h *Handler) GetSnapshots(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	snapshots, err := h.snapshotRepo.GetByUserAndDateRange(r.Context(), userUID, start, end)
+	snapshots, err := service.MeasuredSnapshots(r.Context(), h.snapshotRepo, userUID, start, end)
 	if err != nil {
 		h.logger.Error("snapshot fetch failed", zap.String("user_uid", userUID), zap.Error(err))
 		writeJSON(w, http.StatusInternalServerError, map[string]any{

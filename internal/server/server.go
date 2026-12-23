@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -50,6 +51,10 @@ type Server struct {
 	reflowSvc cashflowReflower
 	// recountSvc does the same for the admin recount-activity endpoint.
 	recountSvc activityRecounter
+	// freeMarginSvc does the same for the admin rewrite-free-margin endpoint.
+	freeMarginSvc freeMarginRewriter
+	// shapeSvc does the same for the shape and balance endpoints.
+	shapeSvc shapeReader
 
 	// handoffHandler, when non-nil, exposes the B2 handoff endpoint
 	// at POST /api/v1/admin/handoff. Successor enclaves use this to
@@ -129,11 +134,17 @@ func (s *Server) Start(ctx context.Context) error {
 	// Gated routes: carry user data or mutate state. Must go through jwtRequired
 	// when ENCLAVE_JWT_SECRET is set (SEC-002). In dev mode, jwtRequired logs
 	// a warning and passes the request through.
-	mux.HandleFunc("/api/v1/credentials/connect", credRateLimiter.Middleware(s.jwtRequired(s.handler.ConnectCredentials)))
+	mux.HandleFunc("/api/v1/credentials/connect", credRateLimiter.Middleware(s.connectJWTRequired(s.handler.ConnectCredentials)))
 
 	// Portfolios: the JWT is the only source of the user (see Handler.Portfolios).
 	mux.HandleFunc(portfoliosPath, s.jwtRequired(s.handler.Portfolios))
 	mux.HandleFunc(portfoliosPath+"/", s.jwtRequired(s.handler.Portfolios))
+
+	// Wallet ownership proof: rate-limited per user in the service, since every
+	// request reaches the enclave from the same gateway address.
+	mux.HandleFunc(ownershipPath, s.jwtRequired(s.handler.ConnectionOwnership))
+	mux.HandleFunc(ownershipChallengePath, s.jwtRequired(s.handler.ConnectionOwnership))
+	mux.HandleFunc(ownershipProofPath, s.jwtRequired(s.handler.ConnectionOwnership))
 
 	// Admin endpoints: enforced localhost-only (SEC-001). The `localhostOnly`
 	// wrapper inspects r.RemoteAddr (not X-Forwarded-For, which is spoofable
@@ -147,6 +158,12 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/api/v1/admin/reflow", s.localhostOnly(s.handleAdminReflow))
 	mux.HandleFunc("/api/v1/admin/convert-to-usd", s.localhostOnly(s.handleAdminConvertToUSD))
 	mux.HandleFunc("/api/v1/admin/recount-activity", s.localhostOnly(s.handleAdminRecountActivity))
+	mux.HandleFunc("/api/v1/admin/rewrite-free-margin", s.localhostOnly(s.handleAdminRewriteFreeMargin))
+	mux.HandleFunc("/api/v1/admin/trade-shape", s.localhostOnly(s.handleAdminTradeShape))
+	mux.HandleFunc("/api/v1/admin/position-shape", s.localhostOnly(s.handleAdminPositionShape))
+	mux.HandleFunc("/api/v1/admin/flow-shape", s.localhostOnly(s.handleAdminFlowShape))
+	mux.HandleFunc("/api/v1/admin/funding-shape", s.localhostOnly(s.handleAdminFundingShape))
+	mux.HandleFunc("/api/v1/admin/balance", s.localhostOnly(s.handleAdminBalance))
 
 	// B2 handoff: deliberately NOT gated by localhostOnly because the
 	// successor enclave runs in a different container with a non-loopback
@@ -313,6 +330,13 @@ func (s *Server) handleAdminSyncConnection(w http.ResponseWriter, r *http.Reques
 // rewriting up to 90 days of already-correct live snapshots. Both bounds are
 // required together; passing only one is rejected rather than silently
 // widening to a full reconstruct.
+//
+// Whatever the mode, an external rebuild or an MT5 one writes no day on or
+// after the connection's first live day (service.ReconstructHistoryAdmin):
+// those days stay as the live sync measured them.
+//
+// dry_run=1 answers with the days instead of writing them, with or without a
+// window.
 func (s *Server) handleAdminReconstruct(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST only"})
@@ -363,13 +387,19 @@ func (s *Server) handleAdminReconstruct(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	// dry_run only makes sense with an explicit window — it exists to inspect a
-	// splice before committing it.
-	dryRun := q.Get("dry_run") == "1" || q.Get("dry_run") == "true"
-	if dryRun && fromStr == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "dry_run requires from and to"})
-		return
+	// since asks the rebuilder to start further back than its default window.
+	var since time.Time
+	if sinceStr := q.Get("since"); sinceStr != "" {
+		var err error
+		if since, err = validation.ParseHistoryStart(sinceStr, time.Now()); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
 	}
+
+	// Without a window a dry run previews the full reconstruction, the
+	// inception rule included.
+	dryRun := q.Get("dry_run") == "1" || q.Get("dry_run") == "true"
 
 	if s.handler == nil || s.handler.syncSvc == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "sync service not available"})
@@ -383,6 +413,7 @@ func (s *Server) handleAdminReconstruct(w http.ResponseWriter, r *http.Request) 
 		zap.String("from", fromStr),
 		zap.String("to", toStr),
 		zap.Bool("dry_run", dryRun),
+		zap.Time("since", since),
 	)
 	// A dry run answers the caller rather than the log: logredact masks every
 	// money field, on purpose, so the days would arrive empty. Synchronous for
@@ -391,11 +422,18 @@ func (s *Server) handleAdminReconstruct(w http.ResponseWriter, r *http.Request) 
 		extendWriteDeadline(w, adminReconstructTimeout)
 		ctx, cancel := context.WithTimeout(r.Context(), adminReconstructTimeout)
 		defer cancel()
-		days := s.handler.syncSvc.DryRunReconstructRange(ctx, userUID, exchange, label, from, to)
+		days, cut, diagnostics := s.handler.syncSvc.DryRunReconstruct(ctx, userUID, exchange, label, from, to, since)
 		rows := dryRunRows(days)
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"success": true, "dry_run": true, "count": len(rows), "days": rows,
-		})
+		}
+		if cut != nil {
+			resp["live_day_cut"] = liveDayCutJSON(cut)
+		}
+		if diagnostics != nil {
+			resp["diagnostics"] = diagnostics
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 
@@ -403,10 +441,10 @@ func (s *Server) handleAdminReconstruct(w http.ResponseWriter, r *http.Request) 
 		ctx, cancel := context.WithTimeout(context.Background(), adminReconstructTimeout)
 		defer cancel()
 		if fromStr == "" {
-			s.handler.syncSvc.ReconstructHistoryOnConnect(ctx, userUID, exchange, label)
+			s.handler.syncSvc.ReconstructHistoryAdmin(ctx, userUID, exchange, label, since)
 			return
 		}
-		s.handler.syncSvc.ReconstructHistoryRange(ctx, userUID, exchange, label, from, to, dryRun)
+		s.handler.syncSvc.ReconstructHistoryRange(ctx, userUID, exchange, label, from, to, dryRun, since)
 	}()
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "dry_run": dryRun, "message": "reconstruction triggered, check logs"})
 }
@@ -414,7 +452,7 @@ func (s *Server) handleAdminReconstruct(w http.ResponseWriter, r *http.Request) 
 // handleAdminReconstructDeep extends a connection's history back to a date
 // older than its venue's rolling window, a month per statement.
 //
-// Usage: POST /api/v1/admin/reconstruct-deep?user_uid=X&exchange=ibkr&label=Y&from=2022-10-11[&dry_run=1][&rewrite=1]
+// Usage: POST /api/v1/admin/reconstruct-deep?user_uid=X&exchange=ibkr&label=Y&from=2024-01-02[&dry_run=1][&rewrite=1]
 //
 // A dry run answers with the days instead of writing them, for the same reason
 // as handleAdminReconstruct's. rewrite reads through yesterday, over the
@@ -534,6 +572,39 @@ func (s *Server) handleAdminUnpinBrokerAccounts(w http.ResponseWriter, r *http.R
 // The breakdown carries the per-market free margin, which a stored day can
 // lack while its equity is right: margin used is read from it and applied to
 // the stored equity, never the rebuilt equity itself.
+// liveDayCutJSON is how a dry run stopped at the connection's first live day.
+// Counts and a ratio only, no balance.
+func liveDayCutJSON(c *service.LiveDayCut) map[string]any {
+	out := map[string]any{
+		"first_live_day":         c.FirstLiveDay.Format("2006-01-02"),
+		"days_kept":              c.DaysKept,
+		"days_dropped":           c.DaysDropped,
+		"days_dropped_over_live": c.DaysDroppedOverLive,
+		"max_relative_gap":       c.MaxRelativeGap,
+	}
+	if len(c.Overlap) == 0 {
+		return out
+	}
+	overlap := make([]map[string]any, 0, len(c.Overlap))
+	for _, o := range c.Overlap {
+		overlap = append(overlap, map[string]any{
+			"day":                 o.Day.Format("2006-01-02"),
+			"rebuilt_equity":      o.RebuiltEquity,
+			"live_equity":         o.LiveEquity,
+			"equity_gap":          o.RebuiltEquity - o.LiveEquity,
+			"rebuilt_realized":    o.RebuiltRealized,
+			"live_realized":       o.LiveRealized,
+			"rebuilt_deposits":    o.RebuiltDeposits,
+			"live_deposits":       o.LiveDeposits,
+			"rebuilt_withdrawals": o.RebuiltWithdrawals,
+			"live_withdrawals":    o.LiveWithdrawals,
+		})
+	}
+	out["overlap"] = overlap
+	out["inception_handed_over"] = c.InceptionHandedOver
+	return out
+}
+
 func dryRunRows(days []*repository.Snapshot) []map[string]any {
 	rows := make([]map[string]any, 0, len(days))
 	for _, d := range days {
@@ -776,7 +847,7 @@ func (s *Server) recounter() activityRecounter {
 // connector's current reading of its fills. Equity and flows are never
 // touched. A dry run unless apply=1.
 //
-// Usage: POST /api/v1/admin/recount-activity?user_uid=X&exchange=bybit&label=Y&from=2026-09-13&to=2026-10-06[&apply=1]
+// Usage: POST /api/v1/admin/recount-activity?user_uid=X&exchange=bybit&label=Y&from=2024-01-02&to=2024-02-01[&apply=1]
 func (s *Server) handleAdminRecountActivity(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST only"})
@@ -821,6 +892,79 @@ func (s *Server) handleAdminRecountActivity(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "apply": apply, "count": len(days), "days": days})
 }
 
+// freeMarginRewriter is the slice of the sync service the free-margin rewrite
+// endpoint needs.
+type freeMarginRewriter interface {
+	RewriteRebuiltFreeMargin(ctx context.Context, userUID, exchange, label string, from, to time.Time, apply bool) (*service.FreeMarginRewrite, error)
+}
+
+func (s *Server) freeMarginRewriter() freeMarginRewriter {
+	if s.freeMarginSvc != nil {
+		return s.freeMarginSvc
+	}
+	if s.handler == nil || s.handler.syncSvc == nil {
+		return nil
+	}
+	return s.handler.syncSvc
+}
+
+// handleAdminRewriteFreeMargin rewrites the free margin (available_margin of
+// spot, swap and global) of a connection's REBUILT days between from and to
+// from the margin held the history rebuilder replays from the positions.
+// Live-measured days, equity, flows and activity are never touched. A dry run
+// unless apply=1; apply writes the numbers of the last dry run of the same
+// connection and window (12 hours), without calling the rebuilder again.
+//
+// Usage: POST /api/v1/admin/rewrite-free-margin?user_uid=X&exchange=binance&label=Y&from=2024-01-02&to=2024-02-01[&apply=1]
+func (s *Server) handleAdminRewriteFreeMargin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST only"})
+		return
+	}
+	q := r.URL.Query()
+	userUID, exchange, label := q.Get("user_uid"), q.Get("exchange"), q.Get("label")
+	if err := validation.ValidateUserUID(userUID); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if err := validation.ValidateExchange(exchange); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if err := validation.ValidateLabel(label); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	from, ferr := time.Parse("2006-01-02", q.Get("from"))
+	to, terr := time.Parse("2006-01-02", q.Get("to"))
+	if ferr != nil || terr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "from and to are required, YYYY-MM-DD"})
+		return
+	}
+	apply := q.Get("apply") == "1"
+
+	rewriter := s.freeMarginRewriter()
+	if rewriter == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "sync service not available"})
+		return
+	}
+	// The dry run waits on a full rebuild.
+	extendWriteDeadline(w, adminReconstructTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), adminReconstructTimeout)
+	defer cancel()
+	out, err := rewriter.RewriteRebuiltFreeMargin(ctx, userUID, exchange, label, from, to, apply)
+	if errors.Is(err, service.ErrFreeMarginNoDryRun) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		s.log().Error("admin rewrite-free-margin failed", zap.Error(err))
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": s.sanitizeErr(err), "result": out})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "result": out})
+}
+
 // adminReconstructTimeout outlasts the rebuilder call it waits on: expiring
 // first would abort, mid-page, a rebuild the rebuilder may still finish.
 const adminReconstructTimeout = rebuilderclient.RequestTimeout + 5*time.Minute
@@ -857,6 +1001,16 @@ func extendWriteDeadline(w http.ResponseWriter, d time.Duration) {
 //   - injects the verified `sub` into the request context via auth.WithUserUID
 //     so downstream handlers can prefer the JWT-asserted UID over body fields.
 func (s *Server) jwtRequired(next http.HandlerFunc) http.HandlerFunc {
+	return s.jwtRequiredWith("", next)
+}
+
+// connectJWTRequired is jwtRequired for the credential-connect route, the only
+// one the terminal's token opens.
+func (s *Server) connectJWTRequired(next http.HandlerFunc) http.HandlerFunc {
+	return s.jwtRequiredWith(auth.ConnectAudience, next)
+}
+
+func (s *Server) jwtRequiredWith(alsoAudience string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if len(s.jwtSecret) == 0 {
 			s.logger.Warn("REST JWT auth skipped (ENCLAVE_JWT_SECRET not set)",
@@ -884,6 +1038,7 @@ func (s *Server) jwtRequired(next http.HandlerFunc) http.HandlerFunc {
 
 		claims, err := auth.VerifyHS256WithOptions(tokenStr, s.jwtSecret, auth.VerifyOptions{
 			ExpectedIssuer: s.jwtExpectedIssuer,
+			AlsoAudience:   alsoAudience,
 		})
 		if err != nil {
 			s.logger.Warn("REST JWT verification failed",
@@ -896,7 +1051,7 @@ func (s *Server) jwtRequired(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
-		r = r.WithContext(auth.WithUserUID(r.Context(), claims.Sub))
+		r = r.WithContext(auth.WithPlaces(auth.WithUserUID(r.Context(), claims.Sub), claims.Places))
 		next(w, r)
 	}
 }

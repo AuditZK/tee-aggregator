@@ -58,8 +58,10 @@ type Saxo struct {
 	local        saxoLocalGuard
 
 	clientMu     sync.Mutex
+	clientID     string
 	clientKey    string
 	baseCurrency string
+	accountGuard func(accounts []string, past bool) error
 
 	txMu   sync.Mutex
 	txMemo *saxoTxMemo
@@ -419,6 +421,7 @@ func saxoReadAll[T any](ctx context.Context, s *Saxo, op, path string, query url
 // --- account ----------------------------------------------------------------
 
 type saxoClientDetails struct {
+	ClientID        string `json:"ClientId"`
 	ClientKey       string `json:"ClientKey"`
 	DefaultCurrency string `json:"DefaultCurrency"`
 }
@@ -428,7 +431,7 @@ func (s *Saxo) ensureClient(ctx context.Context) (saxoClientDetails, error) {
 	defer s.clientMu.Unlock()
 
 	if s.clientKey != "" {
-		return saxoClientDetails{ClientKey: s.clientKey, DefaultCurrency: s.baseCurrency}, nil
+		return saxoClientDetails{ClientID: s.clientID, ClientKey: s.clientKey, DefaultCurrency: s.baseCurrency}, nil
 	}
 
 	body, err := s.get(ctx, "read saxo client", "/port/v1/clients/me", nil)
@@ -443,9 +446,26 @@ func (s *Saxo) ensureClient(ctx context.Context) (saxoClientDetails, error) {
 		return saxoClientDetails{}, errors.New("read saxo client: no ClientKey, no trading account behind this login")
 	}
 
+	s.clientID = strings.TrimSpace(details.ClientID)
 	s.clientKey = details.ClientKey
 	s.baseCurrency = details.DefaultCurrency
 	return details, nil
+}
+
+// SetAccountGuard implements AccountScoped.
+func (s *Saxo) SetAccountGuard(guard func(accounts []string, past bool) error) {
+	s.accountGuard = guard
+}
+
+// MeasuredAccounts implements AccountScoped with the client number Saxo shows
+// its holder. Nothing documents the opaque ClientKey as lasting.
+func (s *Saxo) MeasuredAccounts() []string {
+	s.clientMu.Lock()
+	defer s.clientMu.Unlock()
+	if s.clientID == "" {
+		return nil
+	}
+	return []string{s.clientID}
 }
 
 func (s *Saxo) TestConnection(ctx context.Context) error {
@@ -462,6 +482,15 @@ func (s *Saxo) TestConnection(ctx context.Context) error {
 // realised balance the sync derives lands on CashBalance.
 func (s *Saxo) GetBalance(ctx context.Context) (*Balance, error) {
 	s.resetWarnings()
+	details, err := s.ensureClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if s.accountGuard != nil {
+		if err := s.accountGuard(s.MeasuredAccounts(), false); err != nil {
+			return nil, err
+		}
+	}
 
 	body, err := s.get(ctx, "read saxo balance", "/port/v1/balances/me", nil)
 	if err != nil {
@@ -489,12 +518,7 @@ func (s *Saxo) GetBalance(ctx context.Context) (*Balance, error) {
 		available = *resp.CashAvailableForTrading
 	}
 
-	currency := resp.Currency
-	if currency == "" {
-		if details, cerr := s.ensureClient(ctx); cerr == nil {
-			currency = details.DefaultCurrency
-		}
-	}
+	currency := firstNonEmpty(resp.Currency, details.DefaultCurrency)
 
 	return &Balance{
 		Available:     available,
@@ -898,77 +922,4 @@ func (s *Saxo) CapabilityWarnings() []string {
 	s.warnMu.Lock()
 	defer s.warnMu.Unlock()
 	return slices.Clone(s.warnings)
-}
-
-// --- probe surface ------------------------------------------------------------
-
-// SaxoRawTransaction is one ledger row as Saxo typed it, for checking the
-// classification against a real account.
-type SaxoRawTransaction struct {
-	TransactionType string
-	Event           string
-	FundingSubType  string
-	AmountType      string
-	Date            string
-	Amount          float64
-	Intraday        bool
-}
-
-// RawTransactions returns the ledger for the booking days [from, to].
-func (s *Saxo) RawTransactions(ctx context.Context, from, to time.Time) ([]SaxoRawTransaction, error) {
-	rows, err := s.transactions(ctx, saxoDay(from), saxoDay(to))
-	if err != nil {
-		return nil, err
-	}
-	out := make([]SaxoRawTransaction, 0, len(rows))
-	for _, r := range rows {
-		amountType := ""
-		if len(r.Bookings) > 0 {
-			amountType = r.Bookings[0].AmountType
-		}
-		out = append(out, SaxoRawTransaction{
-			TransactionType: r.TransactionType,
-			Event:           r.Event,
-			FundingSubType:  r.FundingSubType,
-			AmountType:      amountType,
-			Date:            r.Date,
-			Amount:          r.amount(),
-			Intraday:        r.IsIntradayData,
-		})
-	}
-	return out, nil
-}
-
-// SaxoSeriesPoint is one day of a Saxo performance series.
-type SaxoSeriesPoint struct {
-	Date  string  `json:"Date"`
-	Value float64 `json:"Value"`
-}
-
-// TransferSeries returns Saxo's own daily cash and securities transfer series
-// over [from, to], an independent account of the capital the ledger moved.
-func (s *Saxo) TransferSeries(ctx context.Context, from, to time.Time) (cash, securities []SaxoSeriesPoint, err error) {
-	details, err := s.ensureClient(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	q := url.Values{}
-	q.Set("ClientKey", details.ClientKey)
-	q.Set("FromDate", saxoDay(from).Format(time.DateOnly))
-	q.Set("ToDate", saxoDay(to).Format(time.DateOnly))
-	q.Set("FieldGroups", "Balance_CashTransfer,Balance_SecurityTransfer")
-	body, err := s.get(ctx, "read saxo performance", "/hist/v4/performance/timeseries", q)
-	if err != nil {
-		return nil, nil, err
-	}
-	var resp struct {
-		Balance struct {
-			CashTransfer     []SaxoSeriesPoint `json:"CashTransfer"`
-			SecurityTransfer []SaxoSeriesPoint `json:"SecurityTransfer"`
-		} `json:"Balance"`
-	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, nil, fmt.Errorf("decode saxo performance: %w", err)
-	}
-	return resp.Balance.CashTransfer, resp.Balance.SecurityTransfer, nil
 }

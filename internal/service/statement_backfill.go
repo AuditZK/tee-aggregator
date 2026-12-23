@@ -87,6 +87,35 @@ func statementBackfillRange(now time.Time) (from, to time.Time) {
 	return last.AddDate(0, 0, -(connector.IBKRStatementMaxDays - 1)), connector.LastStatementDay(last)
 }
 
+// statementBackfillWindow is the range a connection's backfill reads: from the
+// month its holder chose at connect, else the year of statements. Only the
+// connection's own read carries the month, so it is looked up again here.
+func (s *SyncService) statementBackfillWindow(connMeta *repository.ExchangeConnection, now time.Time) (from, to time.Time) {
+	from, to = statementBackfillRange(now)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stored, err := s.connSvc.GetActiveConnectionByLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label)
+	if err != nil {
+		s.logger.Warn("statement backfill: chosen start not read; reading the year",
+			zap.String("user_uid", connMeta.UserUID),
+			zap.String("exchange", connMeta.Exchange),
+			zap.String("label", connMeta.Label),
+			zap.Error(err),
+		)
+		return from, to
+	}
+	return chosenBackfillStart(stored.RebuildFrom, from), to
+}
+
+// chosenBackfillStart is the first day of the month chosen at connect, or
+// fallback when none was.
+func chosenBackfillStart(chosen *time.Time, fallback time.Time) time.Time {
+	if chosen == nil || chosen.IsZero() {
+		return fallback
+	}
+	return calendarDay(chosen.UTC())
+}
+
 // historyBackfilled reports whether the connection's year of statements has
 // been read. Until it has, the daily sync writes no reconstruction: its window
 // would open the history on a day that is not the account's first, and the
@@ -105,27 +134,62 @@ func (s *SyncService) historyBackfilled(ctx context.Context, connMeta *repositor
 	return done
 }
 
+// backfillClaim is a running backfill of one connection, or another read that
+// holds its claim (a deep or admin reconstruction, a dry run of either).
+type backfillClaim struct {
+	// pingOwed is set by a sync that found the claim held when it went to
+	// start the backfill: it wrote a live row and left its analytics ping to
+	// the backfill (wantsAnalyticsNotify), which this holder may not be.
+	pingOwed bool
+}
+
+func backfillKey(connMeta *repository.ExchangeConnection) string {
+	return connMeta.UserUID + "|" + strings.ToLower(connMeta.Exchange) + "|" + connMeta.Label
+}
+
 // claimBackfill marks a connection's backfill as running, or reports that one
 // already is.
 func (s *SyncService) claimBackfill(connMeta *repository.ExchangeConnection) bool {
-	key := connMeta.UserUID + "|" + strings.ToLower(connMeta.Exchange) + "|" + connMeta.Label
+	return s.claimBackfillOrOwe(connMeta, false)
+}
+
+// claimBackfillOrOwe claims the connection's backfill; when the claim is held,
+// owe marks it as owing the caller's analytics ping, in the same critical
+// section, so the holder cannot release in between.
+func (s *SyncService) claimBackfillOrOwe(connMeta *repository.ExchangeConnection, owe bool) bool {
+	key := backfillKey(connMeta)
 	s.backfillMu.Lock()
 	defer s.backfillMu.Unlock()
 	if s.backfills == nil {
-		s.backfills = make(map[string]bool)
+		s.backfills = make(map[string]*backfillClaim)
 	}
-	if s.backfills[key] {
+	if held := s.backfills[key]; held != nil {
+		held.pingOwed = held.pingOwed || owe
 		return false
 	}
-	s.backfills[key] = true
+	s.backfills[key] = &backfillClaim{}
 	return true
 }
 
+// releaseBackfill frees the claim and sends the analytics ping a sync left to
+// it, if one did. Every sync that saw the claim held wrote before this.
 func (s *SyncService) releaseBackfill(connMeta *repository.ExchangeConnection) {
-	key := connMeta.UserUID + "|" + strings.ToLower(connMeta.Exchange) + "|" + connMeta.Label
+	if s.freeBackfill(connMeta) {
+		s.notifyAnalyticsAsync(connMeta.UserUID, "a sync's ping left to a backfill claim")
+	}
+}
+
+// freeBackfill frees the claim and reports whether a sync left its analytics
+// ping to it.
+func (s *SyncService) freeBackfill(connMeta *repository.ExchangeConnection) (pingOwed bool) {
+	key := backfillKey(connMeta)
 	s.backfillMu.Lock()
+	defer s.backfillMu.Unlock()
+	if held := s.backfills[key]; held != nil {
+		pingOwed = held.pingOwed
+	}
 	delete(s.backfills, key)
-	s.backfillMu.Unlock()
+	return pingOwed
 }
 
 // startBackfillIfDue starts the statement backfill a sync found due, once the
@@ -138,16 +202,30 @@ func (s *SyncService) startBackfillIfDue(connMeta *repository.ExchangeConnection
 	}
 }
 
-// startStatementBackfill reads the connection's year in the background. It
+// startStatementBackfill reads the connection's history in the background. It
 // shares the cached connector with the daily syncs: its period reads write
 // nothing on it.
+//
+// It pings analytics however it ends: the sync that started it, and any sync
+// that found it running, left their own ping to it (wantsAnalyticsNotify), and
+// a failed year still leaves their live rows to mirror. The ping follows the
+// release of the claim, so every sync that saw the claim held wrote before it.
+// When another read holds the claim, the sync's ping is owed to that read
+// instead (releaseBackfill): a dry run or a failed deep reconstruction would
+// not send one of its own.
 func (s *SyncService) startStatementBackfill(connMeta *repository.ExchangeConnection) {
-	if !s.claimBackfill(connMeta) {
+	if !s.claimBackfillOrOwe(connMeta, true) {
 		return
 	}
 	go func() {
-		defer s.releaseBackfill(connMeta)
-		ctx, cancel := context.WithTimeout(context.Background(), statementBackfillTimeout)
+		defer func() {
+			// This one pings whatever a sync left owed: freeBackfill, not
+			// releaseBackfill, so the ping goes out once.
+			s.freeBackfill(connMeta)
+			s.notifyHistoryRebuilt(context.Background(), connMeta.UserUID)
+		}()
+		from, to := s.statementBackfillWindow(connMeta, time.Now())
+		ctx, cancel := context.WithTimeout(context.Background(), DeepHistoryTimeout(from, to))
 		defer cancel()
 		creds, err := s.connSvc.GetDecryptedCredentialsByLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label)
 		if err != nil {
@@ -173,8 +251,7 @@ func (s *SyncService) startStatementBackfill(connMeta *repository.ExchangeConnec
 		if !ok {
 			return
 		}
-		from, to := statementBackfillRange(time.Now())
-		if err := s.backfillStatements(ctx, connMeta, provider, from, to, reconstructOpts{}); err != nil {
+		if err := s.backfillStatements(ctx, connMeta, provider, from, to, reconstructOpts{}); err != nil && !errors.Is(err, errConnectionGone) {
 			s.logger.Error("statement backfill failed",
 				zap.String("user_uid", connMeta.UserUID),
 				zap.String("exchange", connMeta.Exchange),
@@ -182,9 +259,7 @@ func (s *SyncService) startStatementBackfill(connMeta *repository.ExchangeConnec
 				zap.Error(err),
 				zap.String("hint", "retried by the connection's next sync"),
 			)
-			return
 		}
-		s.notifyHistoryRebuilt(ctx, connMeta.UserUID)
 	}()
 }
 
@@ -199,6 +274,11 @@ func (s *SyncService) startStatementBackfill(connMeta *repository.ExchangeConnec
 // full run, neither dry nor windowed, records the backfill as done. The caller
 // holds claimBackfill.
 func (s *SyncService) backfillStatements(ctx context.Context, connMeta *repository.ExchangeConnection, provider connector.PeriodHistoryProvider, from, to time.Time, opts reconstructOpts) error {
+	floor, err := s.historyFloor(ctx, connMeta)
+	if err != nil {
+		return err
+	}
+	from = laterOf(from, floor)
 	r := &statementReader{s: s, provider: provider, maxReads: statementBackfillMaxReads * historyYears(from, to)}
 	var read [][]*connector.HistoricalSnapshot
 	for end := to; !end.Before(from); {
@@ -394,7 +474,9 @@ func (s *SyncService) readStatementPeriod(ctx context.Context, provider connecto
 }
 
 // reconstructFromStatements is the connect-time and admin reconstruction of a
-// statement broker: the full backfill, or only the days of opts.window.
+// statement broker: the full backfill, or only the days of opts.window. Its
+// caller pings analytics when it returns (reconstructHistoryFor), skipped or
+// not.
 func (s *SyncService) reconstructFromStatements(ctx context.Context, connMeta *repository.ExchangeConnection, provider connector.PeriodHistoryProvider, opts reconstructOpts) {
 	if !s.claimBackfill(connMeta) {
 		s.logger.Info("statement backfill already running, reconstruction skipped",
@@ -416,14 +498,12 @@ func (s *SyncService) reconstructFromStatements(ctx context.Context, connMeta *r
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), statementBackfillTimeout)
 		defer cancel()
 	}
-	if err := s.backfillStatements(ctx, connMeta, provider, from, to, opts); err != nil {
+	if err := s.backfillStatements(ctx, connMeta, provider, from, to, opts); err != nil && !errors.Is(err, errConnectionGone) {
 		s.logger.Error("statement reconstruction failed",
 			zap.String("user_uid", connMeta.UserUID),
 			zap.String("exchange", connMeta.Exchange),
 			zap.String("label", connMeta.Label),
 			zap.Error(err),
 		)
-		return
 	}
-	s.notifyHistoryRebuilt(ctx, connMeta.UserUID)
 }

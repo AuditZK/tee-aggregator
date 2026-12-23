@@ -63,6 +63,16 @@ func NewBenchmarkService(baseURL, internalToken string) *BenchmarkService {
 	}
 }
 
+// benchmarkStart is where the closes of a report starting on day are read from:
+// the return of its first session needs the close of the one before, which a
+// run of closed days can push back.
+func benchmarkStart(day time.Time) time.Time {
+	if day.IsZero() {
+		return day
+	}
+	return day.Add(-measuredDayReach)
+}
+
 // DailyReturnsByDate fetches the benchmark's daily return series from the
 // central benchmark-service, keyed by date ("YYYY-MM-DD", the day the return
 // realizes on). Returns are decimals, the same unit as the report's daily
@@ -97,6 +107,29 @@ func (s *BenchmarkService) dailyReturnsIn(ctx context.Context, benchmark string,
 		}
 	}
 	return series, nil
+}
+
+// alignWithIndex pairs the days of a report with the index's own, over the span
+// the index covers. A day without a close is a closed market: the index returned
+// 0 while the account may have moved. Leaving those days out kept 251 sessions
+// a year of a stock index and annualised them as 365 days.
+func alignWithIndex(days []dailyReturn, index map[string]float64) (portfolio, benchmark []float64) {
+	first, last := "", ""
+	for day := range index {
+		if first == "" || day < first {
+			first = day
+		}
+		if day > last {
+			last = day
+		}
+	}
+	for _, d := range days {
+		if first != "" && d.date >= first && d.date <= last {
+			portfolio = append(portfolio, d.netReturn)
+			benchmark = append(benchmark, index[d.date])
+		}
+	}
+	return portfolio, benchmark
 }
 
 // CalculateFromSeries computes benchmark comparison metrics from two

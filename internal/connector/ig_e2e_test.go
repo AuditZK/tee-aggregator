@@ -37,8 +37,18 @@ type igFakeServer struct {
 	// reconstruction reads; positionsJSON replaces the default open position.
 	positionsJSON string
 	activities    []map[string]any
-	bars          map[string][]map[string]any
-	priceHits     atomic.Int32
+	// activityPaged serves the activities one per page, each page linking to
+	// the next the way IG does: a date with a zone offset, its "+" unescaped.
+	// activityLinkOffset is how the link writes that "+".
+	activityPaged      bool
+	activityLinkOffset string
+	// activityThrottle refuses that many activity requests on the key's
+	// per-minute allowance before serving again.
+	activityThrottle atomic.Int32
+	// activityThrottleAccount refuses on the account's allowance instead.
+	activityThrottleAccount bool
+	bars                    map[string][]map[string]any
+	priceHits               atomic.Int32
 
 	logins     atomic.Int32
 	authedReqs atomic.Int32
@@ -104,6 +114,10 @@ func (f *igFakeServer) handler() http.HandlerFunc {
 			f.writeTransactionPage(w, r)
 
 		case "/history/activity":
+			if f.activityPaged {
+				f.writeActivityPage(w, r)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"activities": f.activities, "metadata": map[string]any{"paging": map[string]any{"size": len(f.activities)}}})
 
 		default:
@@ -119,6 +133,32 @@ func (f *igFakeServer) handler() http.HandlerFunc {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}
+}
+
+func (f *igFakeServer) writeActivityPage(w http.ResponseWriter, r *http.Request) {
+	if f.activityThrottle.Add(-1) >= 0 {
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprintf(w, `{"errorCode":"error.public-api.exceeded-%s-allowance"}`, map[bool]string{true: "account", false: "api-key"}[f.activityThrottleAccount])
+		return
+	}
+	// IG refuses a bound that carries an offset, whatever the escaping.
+	for _, bound := range []string{"from", "to"} {
+		if v := r.URL.Query().Get(bound); len(v) != len("2006-01-02T15:04:05") {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprintf(w, `{"errorCode":"Unable to parse datetime=%s"}`, strings.ReplaceAll(v, "+", " "))
+			return
+		}
+	}
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	next := ""
+	if page+1 < len(f.activities) {
+		o := f.activityLinkOffset
+		next = fmt.Sprintf("/history/activity?version=3&from=2031-07-16T00:00:00%s01:00&to=2031-07-20T00:00:00%s01:00&detailed=true&pageSize=1&page=%d", o, o, page+1)
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"activities": f.activities[page : page+1],
+		"metadata":   map[string]any{"paging": map[string]any{"size": 1, "next": next}},
+	})
 }
 
 func (f *igFakeServer) writeTransactionPage(w http.ResponseWriter, r *http.Request) {
@@ -616,5 +656,61 @@ func TestIGEndToEndConcurrentColdStart(t *testing.T) {
 
 	if got := fake.logins.Load(); got != 1 {
 		t.Fatalf("logins = %d, want 1 — concurrent cold start must not stampede IG's login allowance", got)
+	}
+}
+
+// IG links an activity page to the next with bounds that carry a zone offset,
+// which its own endpoint refuses however the "+" is escaped. The history of an
+// account with more than one page of activity failed on the second page.
+func TestIGActivityPagingKeepsTheZoneOffset(t *testing.T) {
+	activity := func(name, epic string) map[string]any {
+		return map[string]any{"epic": epic, "details": map[string]any{"marketName": name}}
+	}
+	for name, offset := range map[string]string{"bare plus": "+", "space": " ", "escaped space": "%20", "escaped plus": "%2B"} {
+		t.Run(name, func(t *testing.T) {
+			fake := &igFakeServer{activityPaged: true, activityLinkOffset: offset, activities: []map[string]any{
+				activity("Market A", "EPIC.A"), activity("Market B", "EPIC.B"), activity("Market C", "EPIC.C"),
+			}}
+			ig := newIGFake(t, fake)
+			from := time.Date(2031, 7, 16, 0, 0, 0, 0, time.UTC)
+			epics, err := ig.fetchActivityEpics(context.Background(), from, from.AddDate(0, 0, 4))
+			if err != nil {
+				t.Fatalf("fetchActivityEpics: %v", err)
+			}
+			for _, market := range []string{"Market A", "Market B", "Market C"} {
+				if len(epics[market]) != 1 {
+					t.Errorf("%s: epics = %v, want the one of its page", market, epics[market])
+				}
+			}
+		})
+	}
+}
+
+// A long activity history runs past the key's per-minute allowance: the page
+// IG refuses is asked again once the allowance resets, and a key that stays
+// refused fails the read.
+func TestIGActivityPagingWaitsForTheKeyAllowance(t *testing.T) {
+	defer func(d time.Duration) { igAllowanceWait = d }(igAllowanceWait)
+	igAllowanceWait = time.Millisecond
+	activity := map[string]any{"epic": "EPIC.A", "details": map[string]any{"marketName": "Market A"}}
+	from := time.Date(2031, 7, 16, 0, 0, 0, 0, time.UTC)
+
+	fake := &igFakeServer{activityPaged: true, activityLinkOffset: "+", activities: []map[string]any{activity}}
+	fake.activityThrottle.Store(2)
+	epics, err := newIGFake(t, fake).fetchActivityEpics(context.Background(), from, from.AddDate(0, 0, 4))
+	if err != nil || len(epics["Market A"]) != 1 {
+		t.Fatalf("after two refusals: %v, %v", epics, err)
+	}
+
+	account := &igFakeServer{activityPaged: true, activityLinkOffset: "+", activityThrottleAccount: true, activities: []map[string]any{activity}}
+	account.activityThrottle.Store(1)
+	if epics, err := newIGFake(t, account).fetchActivityEpics(context.Background(), from, from.AddDate(0, 0, 4)); err != nil || len(epics["Market A"]) != 1 {
+		t.Fatalf("after a refusal on the account allowance: %v, %v", epics, err)
+	}
+
+	stuck := &igFakeServer{activityPaged: true, activityLinkOffset: "+", activities: []map[string]any{activity}}
+	stuck.activityThrottle.Store(100)
+	if _, err := newIGFake(t, stuck).fetchActivityEpics(context.Background(), from, from.AddDate(0, 0, 4)); err == nil || !strings.Contains(err.Error(), "exceeded-api-key-allowance") {
+		t.Fatalf("a key that stays refused = %v", err)
 	}
 }

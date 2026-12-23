@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -23,6 +24,7 @@ var (
 	_ OAuthCredentialSource = (*Saxo)(nil)
 	_ RefreshGuarded        = (*Saxo)(nil)
 	_ OAuthKeepAliver       = (*Saxo)(nil)
+	_ AccountScoped         = (*Saxo)(nil)
 )
 
 const (
@@ -51,7 +53,21 @@ func newSaxoTest(t *testing.T, sim bool, handler http.HandlerFunc) *Saxo {
 }
 
 func saxoWriteClient(w http.ResponseWriter) {
-	fmt.Fprint(w, `{"ClientKey":"synthetic-client-key","DefaultCurrency":"EUR"}`)
+	fmt.Fprint(w, `{"ClientId":"synthetic-client","ClientKey":"synthetic-client-key","DefaultCurrency":"EUR"}`)
+}
+
+func newSaxoBalanceTest(t *testing.T, balance string) *Saxo {
+	t.Helper()
+	return newSaxoTest(t, true, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/port/v1/clients/me":
+			saxoWriteClient(w)
+		case "/port/v1/balances/me":
+			fmt.Fprint(w, balance)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	})
 }
 
 func TestSaxoExchangeAndPaperDetection(t *testing.T) {
@@ -106,22 +122,15 @@ func TestFactoryRegistersBothSaxoGateways(t *testing.T) {
 // the realised balance the sync derives (Equity - UnrealizedPnL) must land on
 // CashBalance. The margin P&L figure excludes the closing costs and would not.
 func TestSaxoGetBalanceReconcilesToCashBalance(t *testing.T) {
-	s := newSaxoTest(t, true, func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/port/v1/balances/me":
-			fmt.Fprint(w, `{
-				"CashBalance":10000.00,
-				"CostToClosePositions":-12.50,
-				"Currency":"EUR",
-				"MarginAvailableForTrading":9100.00,
-				"TotalValue":9749.50,
-				"UnrealizedMarginProfitLoss":-238.00,
-				"UnrealizedPositionsValue":-250.50
-			}`)
-		default:
-			t.Errorf("unexpected path %s", r.URL.Path)
-		}
-	})
+	s := newSaxoBalanceTest(t, `{
+		"CashBalance":10000.00,
+		"CostToClosePositions":-12.50,
+		"Currency":"EUR",
+		"MarginAvailableForTrading":9100.00,
+		"TotalValue":9749.50,
+		"UnrealizedMarginProfitLoss":-238.00,
+		"UnrealizedPositionsValue":-250.50
+	}`)
 
 	bal, err := s.GetBalance(context.Background())
 	if err != nil {
@@ -137,9 +146,7 @@ func TestSaxoGetBalanceReconcilesToCashBalance(t *testing.T) {
 
 // A cash account has no margin figure; the cash available stands in for it.
 func TestSaxoGetBalanceCashAccount(t *testing.T) {
-	s := newSaxoTest(t, true, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"CashBalance":500,"CashAvailableForTrading":480,"Currency":"CHF","TotalValue":1500,"UnrealizedPositionsValue":1000}`)
-	})
+	s := newSaxoBalanceTest(t, `{"CashBalance":500,"CashAvailableForTrading":480,"Currency":"CHF","TotalValue":1500,"UnrealizedPositionsValue":1000}`)
 	bal, err := s.GetBalance(context.Background())
 	if err != nil {
 		t.Fatalf("GetBalance: %v", err)
@@ -151,11 +158,43 @@ func TestSaxoGetBalanceCashAccount(t *testing.T) {
 
 // An answer without TotalValue is not an account worth zero.
 func TestSaxoGetBalanceRefusesAMissingTotal(t *testing.T) {
+	s := newSaxoBalanceTest(t, `{"CashBalance":500,"Currency":"EUR"}`)
+	if _, err := s.GetBalance(context.Background()); err == nil || !strings.Contains(err.Error(), "TotalValue") {
+		t.Fatalf("GetBalance on a payload with no TotalValue: %v", err)
+	}
+}
+
+func TestSaxoAccountGuardVetsTheClientBeforeTheBalance(t *testing.T) {
+	var balanceReads atomic.Int32
+	client := `{"ClientId":" 7000001 ","ClientKey":"synthetic-client-key"}`
 	s := newSaxoTest(t, true, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"CashBalance":500,"Currency":"EUR"}`)
+		if r.URL.Path == "/port/v1/balances/me" {
+			balanceReads.Add(1)
+			fmt.Fprint(w, `{"Currency":"EUR","TotalValue":1}`)
+			return
+		}
+		fmt.Fprint(w, client)
 	})
-	if _, err := s.GetBalance(context.Background()); err == nil {
-		t.Fatal("GetBalance accepted a payload with no TotalValue")
+	if got := s.MeasuredAccounts(); got != nil {
+		t.Fatalf("MeasuredAccounts() = %v before any read, want none", got)
+	}
+
+	refusal := errors.New("another account")
+	var vetted []string
+	s.SetAccountGuard(func(accounts []string, past bool) error {
+		vetted = accounts
+		return refusal
+	})
+	if _, err := s.GetBalance(context.Background()); !errors.Is(err, refusal) {
+		t.Fatalf("GetBalance = %v, want the guard's refusal", err)
+	}
+	if !slices.Equal(vetted, []string{"7000001"}) || balanceReads.Load() != 0 {
+		t.Fatalf("vetted %v with %d balance reads, want the client number and none", vetted, balanceReads.Load())
+	}
+
+	s.SetAccountGuard(func([]string, bool) error { return nil })
+	if _, err := s.GetBalance(context.Background()); err != nil || balanceReads.Load() != 1 {
+		t.Fatalf("GetBalance after the guard let it through: %v (%d reads)", err, balanceReads.Load())
 	}
 }
 

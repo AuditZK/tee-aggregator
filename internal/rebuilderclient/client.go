@@ -1,5 +1,5 @@
-// Package rebuilderclient is the enclave's HTTP client to history-rebuilder-go
-// (lives in track_record_site/history-rebuilder-go).
+// Package rebuilderclient is the enclave's HTTP client to the external
+// history-rebuilder service.
 //
 // SEC-ZK-001: this package deliberately leaks plaintext credentials across
 // the SEV-SNP attestation perimeter. The receiving service runs OUTSIDE the
@@ -57,6 +57,9 @@ type RebuildRequest struct {
 	// historical equities to the exact midnight snapshot value without
 	// re-fetching live equity (avoiding API drift between 00:00 and ~00:04).
 	EndEquityOverride float64 `json:"endEquityOverride,omitempty"`
+	// Since: optional first day (YYYY-MM-DD) an operator asked for. The
+	// rebuilder goes back to it only as far as the exchange's ledgers justify.
+	Since string `json:"since,omitempty"`
 }
 
 // rebuildResponse is the wire shape returned by the rebuilder. Internal —
@@ -68,6 +71,11 @@ type rebuildResponse struct {
 	DurationMs  int64                   `json:"durationMs"`
 	Snapshots   []rebuildSnapshotOnWire `json:"snapshots"`
 	CoveredFrom time.Time               `json:"coveredFrom"`
+	Warnings    []string                `json:"warnings"`
+	// MarginHeldReplayed: every snapshot's marginHeld was replayed from the
+	// account's positions, so an absent one is a flat day (Binance Portfolio
+	// Margin). Absent from every other rebuild.
+	MarginHeldReplayed bool `json:"marginHeldReplayed"`
 }
 
 // rebuildSnapshotOnWire mirrors the rebuilder's HistoricalSnapshot JSON
@@ -87,6 +95,7 @@ type rebuildSnapshotOnWire struct {
 	ShortTrades     int                             `json:"shortTrades"`
 	LongVolume      float64                         `json:"longVolume"`
 	ShortVolume     float64                         `json:"shortVolume"`
+	MarginHeld      float64                         `json:"marginHeld"`
 	Breakdown       map[string]*marketBalanceOnWire `json:"breakdown,omitempty"`
 }
 
@@ -108,6 +117,12 @@ type RebuildResult struct {
 	// absence from Snapshots is silence, not a correction, and pruning it would
 	// destroy history nothing can rebuild. Zero when the rebuilder said nothing.
 	CoveredFrom time.Time
+
+	// Warnings are the gaps the rebuilder reported ("<scope>.<code>[: detail]").
+	Warnings []string
+	// MarginHeldReplayed is true when every snapshot's MarginHeld is a
+	// measure: zero is then a flat day, not a missing figure.
+	MarginHeldReplayed bool
 }
 
 // Client is a thin HTTP client. The pointed-at service runs on a separate
@@ -208,6 +223,9 @@ func (c *Client) Rebuild(ctx context.Context, req RebuildRequest) (*RebuildResul
 		Snapshots:   mapWireSnapshots(out.Snapshots),
 		DurationMs:  out.DurationMs,
 		CoveredFrom: out.CoveredFrom.UTC(),
+
+		Warnings:           out.Warnings,
+		MarginHeldReplayed: out.MarginHeldReplayed,
 	}, nil
 }
 
@@ -228,6 +246,7 @@ func mapWireSnapshots(in []rebuildSnapshotOnWire) []*connector.HistoricalSnapsho
 			ShortTrades:     s.ShortTrades,
 			LongVolume:      s.LongVolume,
 			ShortVolume:     s.ShortVolume,
+			MarginHeld:      s.MarginHeld,
 			Breakdown:       mapWireBreakdown(s.Breakdown),
 		})
 	}

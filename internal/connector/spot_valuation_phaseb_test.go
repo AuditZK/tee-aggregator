@@ -15,9 +15,8 @@ import (
 // everywhere and is the whole point of this file: a wallet holding 1 BTC and
 // no stablecoin must not report an equity of zero.
 //
-// The ticker payload shapes below were captured from the live public
-// endpoints on 2026-08-27 — including the two that send bare numbers where
-// everyone else quotes them.
+// The ticker payload shapes below follow the live public endpoints —
+// including the two that send bare numbers where everyone else quotes them.
 
 const btcPrice = 78744.53
 
@@ -174,6 +173,9 @@ func TestKrakenGetBalance_ValuesNonStableSpot(t *testing.T) {
 	srv := serve(t, map[string]func(w http.ResponseWriter){
 		"/0/private/Balance": func(w http.ResponseWriter) {
 			_, _ = w.Write([]byte(`{"error":[],"result":{"XXBT":"1.0","ZUSD":"250.0"}}`))
+		},
+		"/0/private/TradeBalance": func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(`{"error":[],"result":{"n":"0","m":"0"}}`))
 		},
 		"/0/public/Ticker": func(w http.ResponseWriter) {
 			// Legacy pair naming, price in c[0]. The :BTNL variant must be

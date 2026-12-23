@@ -13,9 +13,11 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,8 +46,9 @@ const (
 	igMaxTransactionPages = 50
 )
 
-// igDepositCodes are IG's unambiguous cash-IN transaction codes. IG keeps these
-// codes in English (only deals are localised). WITH is deliberately absent: IG
+// igDepositCodes are IG's cash-IN transaction codes. IG keeps these codes in
+// English (only deals are localised). It also credits under them what is not
+// capital (see isIGNonCapital). WITH is deliberately absent: IG
 // overloads it for BOTH real withdrawals AND charges (funding/interest/
 // commission), and the one field that might split them — cashTransaction — is
 // false on every IG line, a real DEPO "Virement bancaire" included, so it
@@ -117,6 +120,10 @@ type IG struct {
 
 	accountMu         sync.Mutex
 	selectedAccountID string
+	// accountGuard vets the account a read selected before any figure is
+	// taken from it; measuredAccount is the last one it let through.
+	accountGuard    func(accounts []string, past bool) error
+	measuredAccount atomic.Pointer[string]
 
 	historyMu sync.Mutex
 	coverage  HistoryCoverage
@@ -157,7 +164,13 @@ func NewIG(creds *Credentials, demo bool) *IG {
 		pinnedAccountID: pinned,
 		baseURL:         baseURL,
 		isDemo:          demo,
-		client:          &http.Client{Timeout: 30 * time.Second},
+		// No redirect is followed: Go replays a redirected login's body, the
+		// password in it, and carries the API key and the session tokens to
+		// whatever host the redirect names.
+		client: &http.Client{
+			Timeout:       30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 
@@ -457,6 +470,9 @@ func (i *IG) loginFailure(status int, body []byte, encrypted bool) error {
 	if isRetryableStatus(status) {
 		return fmt.Errorf("%w: ig session HTTP %d: %s", ErrTransient, status, detail)
 	}
+	if igMinuteAllowanceBody(body) {
+		return fmt.Errorf("%w: ig rate limited: session HTTP %d: %s", ErrTransient, status, detail)
+	}
 	// The v2 login is refused when the DEFAULT account is share dealing, and
 	// unlike v3 no account pin gets past it.
 	if encrypted && bytes.Contains(body, []byte("stockbroking-not-supported")) {
@@ -571,7 +587,18 @@ func (i *IG) authedOnce(ctx context.Context, version, path string, query url.Val
 		req.Header.Set("Accept", igContentType)
 		return req, nil
 	})
+	// IG refuses a request over the per-minute allowance with a 403, which
+	// reads as a permanent refusal unless it is named.
+	if err != nil && igMinuteAllowanceBody(body) {
+		err = fmt.Errorf("%w: ig rate limited: %w", ErrTransient, err)
+	}
 	return body, sess.gen, err
+}
+
+// igMinuteAllowanceBody reports whether IG refused a request because the key
+// or the account is over its allowance for the minute.
+func igMinuteAllowanceBody(body []byte) bool {
+	return bytes.Contains(body, []byte("exceeded-api-key-allowance")) || bytes.Contains(body, []byte("exceeded-account-allowance"))
 }
 
 // igDecimalSeparator reports which of '.' / ',' in digits acts as the decimal
@@ -647,6 +674,90 @@ func ParseIGDecimal(s string) (float64, error) {
 		body = strings.ReplaceAll(body, ",", "")
 	}
 
+	return strconv.ParseFloat(sign.String()+body, 64)
+}
+
+// igDecimalMark reads the account locale's decimal mark off its ledger. A lone
+// separator with three digits behind it is ambiguous: "1,234" is a grouped
+// amount, but "157.125" is a USD/JPY level. Any other number of digits behind
+// a lone separator, or the rightmost of two, can only be the decimal mark.
+// 0 when the ledger never settles it, or settles it both ways.
+func igDecimalMark(txs []IGRawTransaction) rune {
+	seen := map[rune]bool{}
+	for _, t := range txs {
+		for _, s := range []string{t.ProfitAndLoss, t.OpenLevel, t.CloseLevel} {
+			if m := igUnambiguousMark(s); m != 0 {
+				seen[m] = true
+			}
+		}
+	}
+	switch {
+	case seen['.'] && !seen[',']:
+		return '.'
+	case seen[','] && !seen['.']:
+		return ','
+	}
+	return 0
+}
+
+func igUnambiguousMark(s string) rune {
+	var digits strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' || r == '.' || r == ',' {
+			digits.WriteRune(r)
+		}
+	}
+	body := digits.String()
+	lastDot, lastComma := strings.LastIndexByte(body, '.'), strings.LastIndexByte(body, ',')
+	if lastDot >= 0 && lastComma >= 0 {
+		if lastDot > lastComma {
+			return '.'
+		}
+		return ','
+	}
+	for _, sep := range []byte{'.', ','} {
+		at := strings.LastIndexByte(body, sep)
+		if at < 0 || strings.Count(body, string(sep)) > 1 {
+			continue
+		}
+		if n := len(body) - at - 1; n > 0 && n != 3 {
+			return rune(sep)
+		}
+	}
+	return 0
+}
+
+// ParseIGLevel reads a deal level with the decimal mark of the ledger it came
+// from. Read as an amount, a level of three decimals (USD/JPY, spot silver)
+// lost its point and came out a thousand times too large, and so did the
+// position value and the point value derived from it. Without a known mark,
+// or with the mark repeated, it reads as an amount.
+func ParseIGLevel(s string, mark rune) (float64, error) {
+	if mark == 0 {
+		return ParseIGDecimal(s)
+	}
+	var sign, digits strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9', r == '.', r == ',':
+			digits.WriteRune(r)
+		case (r == '-' || r == '+') && sign.Len() == 0 && digits.Len() == 0:
+			sign.WriteRune(r)
+		}
+	}
+	body := digits.String()
+	if strings.Count(body, string(mark)) > 1 {
+		return ParseIGDecimal(s)
+	}
+	group := "."
+	if mark == '.' {
+		group = ","
+	}
+	body = strings.ReplaceAll(body, group, "")
+	body = strings.Replace(body, string(mark), ".", 1)
+	if strings.Trim(body, ".") == "" {
+		return 0, fmt.Errorf("parse ig level %q", s)
+	}
 	return strconv.ParseFloat(sign.String()+body, 64)
 }
 
@@ -735,12 +846,44 @@ func (i *IG) fetchSelectedAccount(ctx context.Context) (*igAccount, error) {
 				if !igEligibleAccount(resp.Accounts[idx]) {
 					return nil, fmt.Errorf("pinned ig account %s is not a CFD or spread-bet account", i.pinnedAccountID)
 				}
-				return &resp.Accounts[idx], nil
+				return i.vetted(&resp.Accounts[idx], nil)
 			}
 		}
 		return nil, fmt.Errorf("pinned ig account %s absent from this login's accounts", i.pinnedAccountID)
 	}
-	return selectIGAccount(resp.Accounts)
+	return i.vetted(selectIGAccount(resp.Accounts))
+}
+
+// vetted passes the selected account through the guard. Without a pin in the
+// identifier the selection follows the account the holder marks as preferred
+// at IG, which the holder can change: the next read would continue the stored
+// history with another account's balance.
+func (i *IG) vetted(acct *igAccount, err error) (*igAccount, error) {
+	if err != nil {
+		return nil, err
+	}
+	if i.accountGuard != nil {
+		if err := i.accountGuard([]string{acct.AccountID}, false); err != nil {
+			return nil, err
+		}
+	}
+	id := acct.AccountID
+	i.measuredAccount.Store(&id)
+	return acct, nil
+}
+
+// SetAccountGuard implements AccountScoped.
+func (i *IG) SetAccountGuard(guard func(accounts []string, past bool) error) {
+	i.accountGuard = guard
+}
+
+// MeasuredAccounts implements AccountScoped: the account the last read
+// selected.
+func (i *IG) MeasuredAccounts() []string {
+	if id := i.measuredAccount.Load(); id != nil {
+		return []string{*id}
+	}
+	return nil
 }
 
 // ensureAccountID returns the selected account's id, resolving it once. The
@@ -856,12 +999,11 @@ func (i *IG) GetPositions(ctx context.Context) ([]*Position, error) {
 		// Denominated in the INSTRUMENT's currency, which is often not the
 		// account's: IG returns no per-position P&L and no conversion rate, so
 		// this cannot be expressed in account terms and Position carries no
-		// currency to say so. Measured against a live demo — a USD position on
-		// a EUR account computed -79.79 where IG reported -70.79, off by the FX
-		// rate. Correct per instrument, not summable across them. The
-		// authoritative aggregate is the account's own profitLoss, which
-		// GetBalance reports and the pipeline actually consumes; nothing reads
-		// these positions today.
+		// currency to say so. A USD position on a EUR account comes out here
+		// away from what IG reports by the FX rate. Correct per instrument, not
+		// summable across them. The authoritative aggregate is the account's own
+		// profitLoss, which GetBalance reports and the pipeline actually
+		// consumes; nothing reads these positions today.
 		unrealized := move * p.Position.Size * contractSize
 
 		positions = append(positions, &Position{
@@ -900,6 +1042,31 @@ func (i *IG) RawTransactions(ctx context.Context, since, until time.Time) ([]IGR
 	return i.fetchTransactions(ctx, since, until)
 }
 
+// igLedgerBound writes a bound of a ledger request the way IG reads it: as a
+// London wall-clock time, an hour ahead of UTC under British Summer Time,
+// whatever the account's own zone. Written in UTC, a summer request ended an
+// hour short, and the lines of that hour were never read: the next window
+// opened after them.
+func igLedgerBound(t time.Time) string {
+	t = t.UTC()
+	if igBritishSummerTime(t) {
+		t = t.Add(time.Hour)
+	}
+	return t.Format(igTimeFormat)
+}
+
+// igBritishSummerTime reports whether London is an hour ahead of UTC at t:
+// from 01:00 UTC on the last Sunday of March to 01:00 UTC on the last Sunday
+// of October. Computed here so the bounds do not depend on a zone database
+// being present in the image.
+func igBritishSummerTime(t time.Time) bool {
+	lastSunday := func(month time.Month) time.Time {
+		d := time.Date(t.Year(), month+1, 0, 1, 0, 0, 0, time.UTC)
+		return d.AddDate(0, 0, -int(d.Weekday()))
+	}
+	return !t.Before(lastSunday(time.March)) && t.Before(lastSunday(time.October))
+}
+
 func (i *IG) fetchTransactions(ctx context.Context, from, to time.Time) ([]IGRawTransaction, error) {
 	accountID, err := i.ensureAccountID(ctx)
 	if err != nil {
@@ -911,12 +1078,14 @@ func (i *IG) fetchTransactions(ctx context.Context, from, to time.Time) ([]IGRaw
 
 	for page := 1; page <= igMaxTransactionPages; page++ {
 		q := url.Values{}
-		q.Set("from", from.UTC().Format(igTimeFormat))
-		q.Set("to", to.UTC().Format(igTimeFormat))
+		// An hour early, in case IG places the bound an hour late around a
+		// clock change; the lines before from are cut below.
+		q.Set("from", igLedgerBound(from.Add(-time.Hour)))
+		q.Set("to", igLedgerBound(to))
 		q.Set("pageSize", strconv.Itoa(igTransactionPageSize))
 		q.Set("pageNumber", strconv.Itoa(page))
 
-		body, err := i.doAuthed(ctx, "2", "/history/transactions", q, accountID)
+		body, err := i.doAuthedPaced(ctx, "2", "/history/transactions", q, accountID)
 		if err != nil {
 			return nil, fmt.Errorf("fetch ig transactions: %w", err)
 		}
@@ -963,13 +1132,16 @@ func (i *IG) fetchTransactions(ctx context.Context, from, to time.Time) ([]IGRaw
 			igMaxTransactionPages, igTransactionPageSize,
 			from.UTC().Format(time.DateOnly), to.UTC().Format(time.DateOnly))
 	}
-	return out, nil
+	return slices.DeleteFunc(out, func(t IGRawTransaction) bool {
+		at, err := parseIGTime(t.DateUTC)
+		return err == nil && at.Before(from)
+	}), nil
 }
 
 // igTradeFrom converts one ledger line to a Trade, reporting false when the
 // line is not a dealt trade inside [start, end] or carries a field that will
 // not parse.
-func igTradeFrom(t IGRawTransaction, start, end time.Time) (*Trade, bool) {
+func igTradeFrom(t IGRawTransaction, start, end time.Time, mark rune) (*Trade, bool) {
 	if t.CashTransaction {
 		return nil, false
 	}
@@ -998,7 +1170,7 @@ func igTradeFrom(t IGRawTransaction, start, end time.Time) (*Trade, bool) {
 	if err != nil {
 		return nil, false
 	}
-	price, err := ParseIGDecimal(t.CloseLevel)
+	price, err := ParseIGLevel(t.CloseLevel, mark)
 	if err != nil {
 		price = 0
 	}
@@ -1033,8 +1205,9 @@ func (i *IG) GetTrades(ctx context.Context, start, end time.Time) ([]*Trade, err
 	}
 
 	trades := make([]*Trade, 0, len(txs))
+	mark := igDecimalMark(txs)
 	for _, t := range txs {
-		if trade, ok := igTradeFrom(t, start, end); ok {
+		if trade, ok := igTradeFrom(t, start, end, mark); ok {
 			trades = append(trades, trade)
 		}
 	}
@@ -1060,6 +1233,7 @@ func igInstrumentKey(name string) string {
 // keeps a deal whose open level IG wrote on another scale from setting it.
 func igPointValues(txs []IGRawTransaction) map[string]float64 {
 	samples := map[string][]float64{}
+	mark := igDecimalMark(txs)
 	for _, t := range txs {
 		if !isIGTradeLine(t) {
 			continue
@@ -1068,8 +1242,8 @@ func igPointValues(txs []IGRawTransaction) map[string]float64 {
 		if err != nil {
 			continue
 		}
-		open, oerr := ParseIGDecimal(t.OpenLevel)
-		closeLevel, cerr := ParseIGDecimal(t.CloseLevel)
+		open, oerr := ParseIGLevel(t.OpenLevel, mark)
+		closeLevel, cerr := ParseIGLevel(t.CloseLevel, mark)
 		pnl, perr := ParseIGDecimal(t.ProfitAndLoss)
 		if oerr != nil || cerr != nil || perr != nil {
 			continue
@@ -1101,11 +1275,39 @@ func igSetPointValues(trades []*Trade, points map[string]float64) {
 	}
 }
 
+// igIncomeHints mark a line credited under a deposit code that is income, not
+// capital: a volume rebate, the correction of a closed trade, a cash reward.
+// Booked as a deposit, it would leave the return it belongs to.
+var igIncomeHints = []string{"concession", "correction", "reward", "rebate"}
+
+// isIGNonCapital reports whether a line booked under a deposit code is income
+// rather than capital. It is then read as a credit, like any other cost line.
+//
+// The legs of a conversion between the account's currencies ("Transfer from
+// SGD to USD at ...") stay capital lines on purpose. Money withdrawn in a
+// foreign currency is booked as a debit in the account's currency, a credit in
+// the foreign one, then the bank withdrawal of that credit: the last two
+// cancel and the first is the withdrawal, so the three together net right.
+func isIGNonCapital(t IGRawTransaction) bool {
+	d := strings.ToLower(strings.TrimSpace(t.InstrumentName))
+	for _, hint := range igIncomeHints {
+		if strings.Contains(d, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+// isIGDeposit reports whether a line is capital coming in.
+func isIGDeposit(t IGRawTransaction) bool {
+	return igDepositCodes[strings.ToUpper(strings.TrimSpace(t.TransactionType))] && !isIGNonCapital(t)
+}
+
 // isIGWithdrawal reports whether a WITH line is a real capital transfer out
 // rather than a charge. cashTransaction cannot tell them apart (it is false for
 // both), so the description is the only signal — see igTransferHints.
 func isIGWithdrawal(t IGRawTransaction) bool {
-	if !strings.EqualFold(strings.TrimSpace(t.TransactionType), "WITH") {
+	if !strings.EqualFold(strings.TrimSpace(t.TransactionType), "WITH") || isIGNonCapital(t) {
 		return false
 	}
 	d := strings.ToLower(t.InstrumentName)
@@ -1120,10 +1322,7 @@ func isIGWithdrawal(t IGRawTransaction) bool {
 // isIGCapitalMovement reports whether a ledger line moves client capital: a
 // DEPO/CASHIN deposit, or a WITH the description marks as a transfer out.
 func isIGCapitalMovement(t IGRawTransaction) bool {
-	if igDepositCodes[strings.ToUpper(strings.TrimSpace(t.TransactionType))] {
-		return true
-	}
-	return isIGWithdrawal(t)
+	return isIGDeposit(t) || isIGWithdrawal(t)
 }
 
 // isIGTradeLine reports whether a ledger line is a dealt trade, whose P&L is
@@ -1211,7 +1410,7 @@ func (i *IG) GetCashflows(ctx context.Context, since time.Time) ([]*Cashflow, er
 			continue
 		}
 		sign := 1.0
-		if !igDepositCodes[strings.ToUpper(strings.TrimSpace(t.TransactionType))] {
+		if !isIGDeposit(t) {
 			sign = -1 // a WITH the description marks as a transfer out
 		}
 

@@ -13,22 +13,21 @@ func okxInstant(s string) time.Time {
 	return t.UTC()
 }
 
-// One real account's ledger, kept to the amounts and instants OKX printed: the
-// pairing turns on the two legs agreeing to the last decimal, so rounding the
-// fixture would lose the property under test.
+// A synthetic ledger in the shape OKX prints: the pairing turns on the two
+// legs agreeing to the last decimal, so the fixture keeps full precision.
 func okxTwoWalletLedger() (trading, funding []okxBill) {
 	trading = []okxBill{
-		{BillID: "t1", T: okxInstant("2026-09-02T13:49:44.777Z"), Ccy: "BTC", BalChg: -0.045336056485, Type: "1"},
-		{BillID: "t2", T: okxInstant("2026-09-03T07:00:34.383Z"), Ccy: "BTC", BalChg: 0.045336056485, Type: "1"},
+		{BillID: "t1", T: okxInstant("2024-03-05T10:15:20.777Z"), Ccy: "BTC", BalChg: -0.012345678901, Type: "1"},
+		{BillID: "t2", T: okxInstant("2024-03-06T08:30:12.383Z"), Ccy: "BTC", BalChg: 0.012345678901, Type: "1"},
 	}
 	funding = []okxBill{
-		{BillID: "f1", T: okxInstant("2026-07-20T17:52:41Z"), Ccy: "USDT", BalChg: 150, Type: "1"},
-		{BillID: "f2", T: okxInstant("2026-07-20T17:52:41Z"), Ccy: "USDT", BalChg: -150, Type: "131"},
-		{BillID: "f3", T: okxInstant("2026-08-16T23:25:24Z"), Ccy: "USDT", BalChg: 300, Type: "130"},
-		{BillID: "f4", T: okxInstant("2026-08-16T23:25:24Z"), Ccy: "USDT", BalChg: -300, Type: "20"},
-		{BillID: "f5", T: okxInstant("2026-09-02T13:49:41Z"), Ccy: "USDT", BalChg: 0, Type: "327"},
-		{BillID: "f6", T: okxInstant("2026-09-02T13:49:45Z"), Ccy: "BTC", BalChg: 0.045336056485, Type: "130"},
-		{BillID: "f7", T: okxInstant("2026-09-03T07:00:34Z"), Ccy: "BTC", BalChg: -0.045336056485, Type: "131"},
+		{BillID: "f1", T: okxInstant("2024-01-10T09:00:00Z"), Ccy: "USDT", BalChg: 100, Type: "1"},
+		{BillID: "f2", T: okxInstant("2024-01-10T09:00:00Z"), Ccy: "USDT", BalChg: -100, Type: "131"},
+		{BillID: "f3", T: okxInstant("2024-02-14T16:40:05Z"), Ccy: "USDT", BalChg: 250, Type: "130"},
+		{BillID: "f4", T: okxInstant("2024-02-14T16:40:05Z"), Ccy: "USDT", BalChg: -250, Type: "20"},
+		{BillID: "f5", T: okxInstant("2024-03-05T10:15:17Z"), Ccy: "USDT", BalChg: 0, Type: "327"},
+		{BillID: "f6", T: okxInstant("2024-03-05T10:15:21Z"), Ccy: "BTC", BalChg: 0.012345678901, Type: "130"},
+		{BillID: "f7", T: okxInstant("2024-03-06T08:30:12Z"), Ccy: "BTC", BalChg: -0.012345678901, Type: "131"},
 	}
 	return trading, funding
 }
@@ -38,7 +37,7 @@ func okxTwoWalletLedger() (trading, funding []okxBill) {
 // holding did in between then reads as capital rather than performance.
 func TestOKXClassify_RoundTripThroughFundingIsNotACashflow(t *testing.T) {
 	trading, funding := okxTwoWalletLedger()
-	flows, _ := okxClassifyCashflows(trading, funding, map[string]float64{"BTC": 81358.7})
+	flows, _ := okxClassifyCashflows(trading, funding, map[string]float64{"BTC": 50000})
 
 	for _, f := range flows {
 		if f.Currency == "BTC" {
@@ -62,13 +61,13 @@ func TestOKXClassify_DepositCountsOnceOnItsWayThrough(t *testing.T) {
 			total += f.Amount
 		}
 	}
-	if deposits != 1 || total != 150 {
-		t.Fatalf("got %d deposits totalling %v, want one of 150: %+v", deposits, total, flows)
+	if deposits != 1 || total != 100 {
+		t.Fatalf("got %d deposits totalling %v, want one of 100: %+v", deposits, total, flows)
 	}
 }
 
 // A sub-account is a separate connection with its own key, so money sent there
-// has left. The customer's own arithmetic depends on it.
+// has left. The holder's own arithmetic depends on it.
 func TestOKXClassify_SubAccountTransferStillLeaves(t *testing.T) {
 	trading, funding := okxTwoWalletLedger()
 	flows, _ := okxClassifyCashflows(trading, funding, nil)
@@ -79,8 +78,8 @@ func TestOKXClassify_SubAccountTransferStillLeaves(t *testing.T) {
 			out += f.Amount
 		}
 	}
-	if out != -300 {
-		t.Fatalf("withdrawals total %v, want -300 (the sub-account transfer, once)", out)
+	if out != -250 {
+		t.Fatalf("withdrawals total %v, want -250 (the sub-account transfer, once)", out)
 	}
 }
 
@@ -88,7 +87,7 @@ func TestOKXClassify_SubAccountTransferStillLeaves(t *testing.T) {
 // another user — and keeps booking.
 func TestOKXClassify_LoneTradingTransferStillBooks(t *testing.T) {
 	trading := []okxBill{
-		{BillID: "t1", T: okxInstant("2026-09-02T13:49:44Z"), Ccy: "USDT", BalChg: -500, Type: "1"},
+		{BillID: "t1", T: okxInstant("2024-03-05T10:15:20Z"), Ccy: "USDT", BalChg: -500, Type: "1"},
 	}
 	flows, _ := okxClassifyCashflows(trading, nil, nil)
 	if len(flows) != 1 || flows[0].Amount != -500 {
@@ -101,7 +100,7 @@ func TestOKXClassify_LoneTradingTransferStillBooks(t *testing.T) {
 // the live half of that contract: internal is 130/131 and nothing else.
 func TestOKXClassify_UnknownFundingTypeBooksAsACrossing(t *testing.T) {
 	funding := []okxBill{
-		{BillID: "f1", T: okxInstant("2026-09-02T10:00:00Z"), Ccy: "USDT", BalChg: 42, Type: "999"},
+		{BillID: "f1", T: okxInstant("2024-03-05T10:00:00Z"), Ccy: "USDT", BalChg: 42, Type: "999"},
 	}
 	flows, _ := okxClassifyCashflows(nil, funding, nil)
 	if len(flows) != 1 || flows[0].Amount != 42 {
@@ -111,7 +110,7 @@ func TestOKXClassify_UnknownFundingTypeBooksAsACrossing(t *testing.T) {
 
 func TestOKXClassify_FlowsComeBackChronological(t *testing.T) {
 	trading, funding := okxTwoWalletLedger()
-	flows, _ := okxClassifyCashflows(trading, funding, map[string]float64{"BTC": 81358.7})
+	flows, _ := okxClassifyCashflows(trading, funding, map[string]float64{"BTC": 50000})
 	for i := 1; i < len(flows); i++ {
 		if flows[i].Timestamp.Before(flows[i-1].Timestamp) {
 			t.Fatalf("flows are out of order: %v then %v", flows[i-1].Timestamp, flows[i].Timestamp)

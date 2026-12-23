@@ -12,7 +12,7 @@ import (
 )
 
 // OKX answers HTTP 401 with a JSON envelope for every auth failure; these are
-// the bodies observed live on 2026-08-29 against www / eea / us.okx.com.
+// the bodies www / eea / us.okx.com send.
 const (
 	okxBodyBalanceOK  = `{"code":"0","msg":"","data":[{"totalEq":"1234.5","details":[{"ccy":"USDT","eq":"1234.5","availBal":"1000","upl":"0"}]}]}`
 	okxBodyKeyUnknown = `{"msg":"API key doesn't exist","code":"50119"}`

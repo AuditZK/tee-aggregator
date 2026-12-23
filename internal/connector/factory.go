@@ -67,6 +67,8 @@ func (f *Factory) Create(creds *Credentials) (Connector, error) {
 		return NewBingX(creds), nil
 	case "huobi":
 		return NewHuobi(creds), nil
+	case "bitstamp":
+		return NewBitstamp(creds), nil
 
 	// Traditional brokers
 	case "ibkr":
@@ -75,6 +77,8 @@ func (f *Factory) Create(creds *Credentials) (Connector, error) {
 		return NewAlpaca(creds), nil
 	case "tradestation":
 		return NewTradeStation(creds), nil
+	case "tastytrade":
+		return NewTastytrade(creds), nil
 	case "saxo":
 		return NewSaxo(creds, false), nil
 	case "saxo_sim":
@@ -85,6 +89,10 @@ func (f *Factory) Create(creds *Credentials) (Connector, error) {
 		return NewHyperliquid(creds), nil
 	case "lighter":
 		return NewLighter(creds), nil
+	case "polymarket":
+		return NewPolymarket(creds), nil
+	case "predictfun":
+		return NewPredictFun(creds), nil
 
 	// CFD/Forex brokers
 	case "ctrader":
@@ -134,13 +142,17 @@ func (f *Factory) SupportedExchanges() []string {
 		"gate",
 		"bingx",
 		"huobi",
+		"bitstamp",
 		"ibkr",
 		"alpaca",
 		"tradestation",
+		"tastytrade",
 		"saxo",
 		"saxo_sim",
 		"hyperliquid",
 		"lighter",
+		"polymarket",
+		"predictfun",
 		"ctrader",
 		"ig",
 		"ig_demo",
