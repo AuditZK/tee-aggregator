@@ -29,18 +29,17 @@ func parseFlows(t *testing.T, rows string) ([]*Cashflow, *IBKR) {
 // umbrella funding type "Deposits & Withdrawals"; the parser matched only the
 // older slash spelling, so an ordinary wire deposit was dropped without a
 // trace. The account's equity stepped up with no recorded inflow and the step
-// read as a trading gain — a fresh account showed a +9,758 "gain" that was
-// its own funding (2026-08-25).
+// read as a trading gain: a fresh account showed its own funding as profit.
 func TestParseCashflows_AmpersandSpellingIsCapital(t *testing.T) {
 	flows, i := parseFlows(t, `
       <CashTransactions>
-        <CashTransaction type="Deposits &amp; Withdrawals" amount="9758.16" currency="USD" dateTime="20260602;093000"/>
+        <CashTransaction type="Deposits &amp; Withdrawals" amount="5000.25" currency="USD" dateTime="20260602;093000"/>
       </CashTransactions>`)
 	if len(flows) != 1 {
 		t.Fatalf("got %d cashflows, want the deposit", len(flows))
 	}
-	if flows[0].Amount != 9758.16 {
-		t.Fatalf("amount = %v, want 9758.16", flows[0].Amount)
+	if flows[0].Amount != 5000.25 {
+		t.Fatalf("amount = %v, want 5000.25", flows[0].Amount)
 	}
 	if len(i.CapabilityWarnings()) != 0 {
 		t.Fatalf("a known type raised warnings: %v", i.CapabilityWarnings())
@@ -209,7 +208,7 @@ func TestParseCashflows_IdenticalDetailRowsAreBothKept(t *testing.T) {
 	}
 }
 
-// The historical walk is what a customer sees: the funding day must carry the
+// The historical walk is what the account holder sees: the funding day must carry the
 // deposit once, so equity minus flows leaves no phantom loss.
 func TestParseHistoricalSnapshots_DepositBookedOnceWithSummaryRows(t *testing.T) {
 	i := &IBKR{}

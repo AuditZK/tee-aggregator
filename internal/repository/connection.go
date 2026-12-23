@@ -59,6 +59,13 @@ type ExchangeConnection struct {
 	// the external rebuilder, MUST skip this connection (SEC-08). Set by
 	// MarkRebuildRequested; other scan paths leave it nil.
 	RebuildRequestedAt *time.Time `json:"rebuild_requested_at,omitempty"`
+	// RebuildFrom is the first day of the month a rebuild starts from. Only
+	// GetByUserExchangeLabel and ListUnfinalizedExternalRebuilds read it.
+	RebuildFrom *time.Time `json:"rebuild_from,omitempty"`
+	// OwnershipProvedAt and OwnershipMethod record the last accepted wallet
+	// ownership proof (migration 023). Only ListOwnershipByUser reads them.
+	OwnershipProvedAt *time.Time `json:"ownership_proved_at,omitempty"`
+	OwnershipMethod   string     `json:"ownership_method,omitempty"`
 }
 
 // ConnectionRepo handles exchange connection persistence.
@@ -66,17 +73,23 @@ type ExchangeConnection struct {
 type ConnectionRepo struct {
 	pool *pgxpool.Pool
 
-	capMu                     sync.Mutex
-	capabilitiesLoaded        bool
-	hasCredentialsHashCol     bool
-	hasSyncIntervalMinsCol    bool
-	hasExcludeFromReportCol   bool
-	hasKYCLevelCol            bool
-	hasIsPaperCol             bool
-	hasRebuildFinalizedAtCol  bool
-	hasRebuildRequestedAtCol  bool
-	hasBrokerAccountsCol      bool
-	isTSSchema                bool // true = TS Prisma camelCase columns
+	capMu                    sync.Mutex
+	capabilitiesLoaded       bool
+	hasCredentialsHashCol    bool
+	hasSyncIntervalMinsCol   bool
+	hasExcludeFromReportCol  bool
+	hasKYCLevelCol           bool
+	hasIsPaperCol            bool
+	hasRebuildFinalizedAtCol bool
+	hasRebuildRequestedAtCol bool
+	hasRebuildFromCol        bool
+	hasBrokerAccountsCol     bool
+	hasLabelAccountsTable    bool
+	hasLabelWatchCols        bool
+	hasOwnershipCols         bool
+	hasLabelFloorsTable      bool
+	hasSnapshotLabelCol      bool
+	isTSSchema               bool // true = TS Prisma camelCase columns
 }
 
 // NewConnectionRepo creates a new connection repository
@@ -101,6 +114,10 @@ func (r *ConnectionRepo) IsTSSchema(ctx context.Context) bool {
 
 // Create inserts a new exchange connection
 func (r *ConnectionRepo) Create(ctx context.Context, conn *ExchangeConnection) error {
+	return r.create(ctx, r.pool, conn)
+}
+
+func (r *ConnectionRepo) create(ctx context.Context, q rowQuerier, conn *ExchangeConnection) error {
 	now := time.Now().UTC()
 	conn.CreatedAt = now
 	conn.UpdatedAt = now
@@ -112,7 +129,7 @@ func (r *ConnectionRepo) Create(ctx context.Context, conn *ExchangeConnection) e
 	hasCredHash, hasSyncMins, hasExclude, hasKYCLevel, hasIsPaper := r.getCapabilityFlags(ctx)
 
 	if r.isTSSchema {
-		return r.createTS(ctx, conn, hasCredHash, hasSyncMins, hasExclude, hasKYCLevel, hasIsPaper)
+		return r.createTS(ctx, q, conn, hasCredHash, hasSyncMins, hasExclude, hasKYCLevel, hasIsPaper)
 	}
 
 	columns := []string{
@@ -167,7 +184,7 @@ func (r *ConnectionRepo) Create(ctx context.Context, conn *ExchangeConnection) e
 		strings.Join(placeholders, ", "),
 	)
 
-	err := r.pool.QueryRow(ctx, query, args...).Scan(&conn.ID)
+	err := q.QueryRow(ctx, query, args...).Scan(&conn.ID)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -188,11 +205,11 @@ func (r *ConnectionRepo) Create(ctx context.Context, conn *ExchangeConnection) e
 // hold the hex(iv16||tag16||ciphertext) string and IV/AuthTag fields to be
 // empty. A previous version of this function repacked Go-format ciphertexts
 // (12-byte nonce) into the TS layout slot-by-slot, but the read path then
-// misread the leading 16 hex bytes as IV and decryption always failed
-// (tracked: connections created via Go enclave between 2026-04-17 and the
-// fix on this branch). See aes.go DecryptTSFormat for the layout contract.
+// misread the leading 16 hex bytes as IV and decryption always failed for
+// every connection it wrote. See aes.go DecryptTSFormat for the layout contract.
 func (r *ConnectionRepo) createTS(
 	ctx context.Context,
+	q rowQuerier,
 	conn *ExchangeConnection,
 	hasCredHash, hasSyncMins, hasExclude, hasKYCLevel, hasIsPaper bool,
 ) error {
@@ -258,7 +275,7 @@ func (r *ConnectionRepo) createTS(
 		strings.Join(placeholders, ", "),
 	)
 
-	if err := r.pool.QueryRow(ctx, query, args...).Scan(&conn.ID); err != nil {
+	if err := q.QueryRow(ctx, query, args...).Scan(&conn.ID); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			return ErrAlreadyExists
@@ -291,6 +308,32 @@ func (r *ConnectionRepo) RebindCredentials(ctx context.Context, connID string, o
 		return false, fmt.Errorf("rebind credentials: %w", err)
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+// ReplaceCredentials writes new ciphertexts and their hash on an active row.
+// The ownership proof is dropped: it vouched for the previous credentials.
+func (r *ConnectionRepo) ReplaceCredentials(ctx context.Context, connID string, bound StoredCredentials, credentialsHash string) error {
+	if !r.IsTSSchema(ctx) {
+		return errors.New("replace credentials: production schema only")
+	}
+	hasCredHash, _, _, _, _ := r.getCapabilityFlags(ctx)
+	args := []any{bound.APIKey, bound.APISecret, bound.Passphrase, time.Now().UTC(), connID}
+	hashSet := ""
+	if hasCredHash {
+		hashSet = `, "credentialsHash" = $6`
+		args = append(args, credentialsHash)
+	}
+	tag, err := r.pool.Exec(ctx, `UPDATE exchange_connections
+		SET "encryptedApiKey" = $1, "encryptedApiSecret" = $2, "encryptedPassphrase" = NULLIF($3, ''),
+		    "updatedAt" = $4`+hashSet+clearOwnershipSet(true, r.HasOwnershipCols(ctx))+`
+		WHERE id = $5 AND "isActive" = true`, args...)
+	if err != nil {
+		return fmt.Errorf("replace credentials: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // StoredCredentials are a row's three ciphertext columns as stored.
@@ -669,6 +712,7 @@ type ExchangeDetails struct {
 }
 
 // GetExchangeDetailsByUser returns exchange metadata for active user connections.
+// The paper flag is null on every venue that cannot tell a demo account: it reads as live.
 func (r *ConnectionRepo) GetExchangeDetailsByUser(ctx context.Context, userUID string) ([]*ExchangeDetails, error) {
 	_, _, _, hasKYCLevel, hasIsPaper := r.getCapabilityFlags(ctx)
 
@@ -683,7 +727,7 @@ func (r *ConnectionRepo) GetExchangeDetailsByUser(ctx context.Context, userUID s
 			query = `
 				SELECT exchange,
 					COALESCE(MAX(NULLIF("kycLevel", '')), '') AS kyc_level,
-					BOOL_OR("isPaper") AS is_paper
+					COALESCE(BOOL_OR("isPaper"), false) AS is_paper
 				FROM exchange_connections
 				WHERE "userUid" = $1 AND "isActive" = true
 				GROUP BY exchange
@@ -692,7 +736,7 @@ func (r *ConnectionRepo) GetExchangeDetailsByUser(ctx context.Context, userUID s
 			query = `
 				SELECT exchange,
 					COALESCE(MAX(NULLIF(kyc_level, '')), '') AS kyc_level,
-					BOOL_OR(is_paper) AS is_paper
+					COALESCE(BOOL_OR(is_paper), false) AS is_paper
 				FROM exchange_connections
 				WHERE user_uid = $1 AND is_active = true
 				GROUP BY exchange
@@ -826,7 +870,7 @@ func (r *ConnectionRepo) getByUserExchangeLabelTS(ctx context.Context, userUID, 
 	query := `
 		SELECT id, "userUid", exchange, label,
 			"encryptedApiKey", "encryptedApiSecret", "encryptedPassphrase",
-			"isActive", "createdAt", "updatedAt", ` + paperCol + `
+			"isActive", "createdAt", "updatedAt", ` + paperCol + `, ` + r.rebuildFromSelect(ctx) + `
 		FROM exchange_connections
 		WHERE "userUid" = $1 AND exchange = $2 AND TRIM(label) = TRIM($3) AND "isActive" = true`
 
@@ -835,7 +879,7 @@ func (r *ConnectionRepo) getByUserExchangeLabelTS(ctx context.Context, userUID, 
 	err := r.pool.QueryRow(ctx, query, userUID, exchange, label).Scan(
 		&conn.ID, &conn.UserUID, &conn.Exchange, &conn.Label,
 		&conn.EncryptedAPIKey, &conn.EncryptedAPISecret, &encPassphrase,
-		&conn.IsActive, &conn.CreatedAt, &conn.UpdatedAt, &conn.IsPaper,
+		&conn.IsActive, &conn.CreatedAt, &conn.UpdatedAt, &conn.IsPaper, &conn.RebuildFrom,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -859,7 +903,7 @@ func (r *ConnectionRepo) GetByUserExchangeLabel(ctx context.Context, userUID, ex
 			encrypted_api_key, api_key_iv, api_key_auth_tag,
 			encrypted_api_secret, api_secret_iv, api_secret_auth_tag,
 			encrypted_passphrase, passphrase_iv, passphrase_auth_tag,
-			is_active, created_at, updated_at
+			is_active, created_at, updated_at, ` + r.rebuildFromSelect(ctx) + `
 		FROM exchange_connections
 		WHERE user_uid = $1 AND exchange = $2 AND TRIM(label) = TRIM($3) AND is_active = true`
 
@@ -869,7 +913,7 @@ func (r *ConnectionRepo) GetByUserExchangeLabel(ctx context.Context, userUID, ex
 		&conn.EncryptedAPIKey, &conn.APIKeyIV, &conn.APIKeyAuthTag,
 		&conn.EncryptedAPISecret, &conn.APISecretIV, &conn.APISecretAuthTag,
 		&conn.EncryptedPassphrase, &conn.PassphraseIV, &conn.PassphraseAuthTag,
-		&conn.IsActive, &conn.CreatedAt, &conn.UpdatedAt,
+		&conn.IsActive, &conn.CreatedAt, &conn.UpdatedAt, &conn.RebuildFrom,
 	)
 
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -906,7 +950,7 @@ func (r *ConnectionRepo) UpdateOAuthTokens(ctx context.Context, userUID, exchang
 	r.capMu.Unlock()
 
 	now := time.Now().UTC()
-	tag, err := r.pool.Exec(ctx, updateOAuthTokensQuery(isTS), encAccessToken, encRefreshToken, now, userUID, exchange, label)
+	tag, err := r.pool.Exec(ctx, updateOAuthTokensQuery(isTS, r.HasOwnershipCols(ctx)), encAccessToken, encRefreshToken, now, userUID, exchange, label)
 	if err != nil {
 		return err
 	}
@@ -921,17 +965,31 @@ func (r *ConnectionRepo) UpdateOAuthTokens(ctx context.Context, userUID, exchang
 // predicate MUST be TRIM-aligned with the reads (GetByUserExchangeLabel),
 // otherwise the read finds the row, the write matches nothing, and the
 // rotated single-use refresh token is lost (E-H3).
-func updateOAuthTokensQuery(isTS bool) string {
+//
+// New credentials clear the ownership proof: it vouched for the previous ones.
+func updateOAuthTokensQuery(isTS, clearOwnership bool) string {
 	if isTS {
 		return `UPDATE exchange_connections
-			SET "encryptedApiKey" = $1, "encryptedApiSecret" = $2, "updatedAt" = $3
+			SET "encryptedApiKey" = $1, "encryptedApiSecret" = $2, "updatedAt" = $3` + clearOwnershipSet(isTS, clearOwnership) + `
 			WHERE "userUid" = $4 AND exchange = $5 AND TRIM(label) = TRIM($6) AND "isActive" = true`
 	}
 	return `UPDATE exchange_connections
 			SET encrypted_api_key = $1, api_key_iv = '', api_key_auth_tag = '',
 			    encrypted_api_secret = $2, api_secret_iv = '', api_secret_auth_tag = '',
-			    updated_at = $3
+			    updated_at = $3` + clearOwnershipSet(isTS, clearOwnership) + `
 			WHERE user_uid = $4 AND exchange = $5 AND TRIM(label) = TRIM($6) AND is_active = true`
+}
+
+// clearOwnershipSet is the SET fragment that drops an ownership proof, empty
+// when the schema has no ownership columns.
+func clearOwnershipSet(isTS, hasColumns bool) string {
+	if !hasColumns {
+		return ""
+	}
+	if isTS {
+		return `, "ownershipProvedAt" = NULL, "ownershipMethod" = NULL`
+	}
+	return `, ownership_proved_at = NULL, ownership_method = NULL`
 }
 
 func (r *ConnectionRepo) getCapabilityFlags(ctx context.Context) (hasCredentialsHash bool, hasSyncIntervalMinutes bool, hasExcludeFromReport bool, hasKYCLevel bool, hasIsPaper bool) {
@@ -966,7 +1024,27 @@ func (r *ConnectionRepo) getCapabilityFlags(ctx context.Context) (hasCredentials
 	isPaperCol := probe(r.colName("is_paper"))
 	rebuildFinalizedCol := probe(r.colName("rebuild_finalized_at"))
 	rebuildRequestedCol := probe(r.colName("rebuild_requested_at"))
+	rebuildFromCol := probe(r.colName("rebuild_from"))
 	brokerAccountsCol := probe(r.colName("broker_accounts"))
+	probeLabel := func(column string) bool {
+		exists, err := r.columnExists(ctx, "label_broker_accounts", column)
+		if err != nil {
+			probeFailed = true
+		}
+		return exists
+	}
+	labelAccountsTable := probeLabel("accounts")
+	labelWatchCols := probeLabel("watched_since") && probeLabel("last_read_at")
+	probeTable := func(table, column string) bool {
+		exists, err := r.columnExists(ctx, table, column)
+		if err != nil {
+			probeFailed = true
+		}
+		return exists
+	}
+	labelFloorsTable := probeTable("label_history_floors", "floor")
+	snapshotLabelCol := probeTable("snapshot_data", "label")
+	ownershipCols := probe(r.colName("ownership_proved_at")) && probe(r.colName("ownership_method"))
 
 	r.hasCredentialsHashCol = credHashCol
 	r.hasSyncIntervalMinsCol = syncIntervalCol
@@ -975,7 +1053,13 @@ func (r *ConnectionRepo) getCapabilityFlags(ctx context.Context) (hasCredentials
 	r.hasIsPaperCol = isPaperCol
 	r.hasRebuildFinalizedAtCol = rebuildFinalizedCol
 	r.hasRebuildRequestedAtCol = rebuildRequestedCol
+	r.hasRebuildFromCol = rebuildFromCol
 	r.hasBrokerAccountsCol = brokerAccountsCol
+	r.hasLabelAccountsTable = labelAccountsTable
+	r.hasLabelWatchCols = labelWatchCols
+	r.hasOwnershipCols = ownershipCols
+	r.hasLabelFloorsTable = labelFloorsTable
+	r.hasSnapshotLabelCol = snapshotLabelCol
 	r.capabilitiesLoaded = !probeFailed
 
 	return r.hasCredentialsHashCol, r.hasSyncIntervalMinsCol, r.hasExcludeFromReportCol, r.hasKYCLevelCol, r.hasIsPaperCol
@@ -1005,6 +1089,25 @@ func (r *ConnectionRepo) HasRebuildRequestedAtCol(ctx context.Context) bool {
 	r.capMu.Lock()
 	defer r.capMu.Unlock()
 	return r.hasRebuildRequestedAtCol
+}
+
+// HasRebuildFromCol reports whether the schema includes the rebuild_from
+// column (migration 022). Without it no start month is stored or read, and
+// every rebuild uses the rebuilder's default window.
+func (r *ConnectionRepo) HasRebuildFromCol(ctx context.Context) bool {
+	r.getCapabilityFlags(ctx)
+	r.capMu.Lock()
+	defer r.capMu.Unlock()
+	return r.hasRebuildFromCol
+}
+
+// rebuildFromSelect is the rebuild_from select expression, a typed NULL when
+// the column is absent so the scan stays the same shape.
+func (r *ConnectionRepo) rebuildFromSelect(ctx context.Context) string {
+	if !r.HasRebuildFromCol(ctx) {
+		return "NULL::date"
+	}
+	return r.qcol("rebuild_from")
 }
 
 // colName returns the raw column name (without quotes) for columnExists checks.
@@ -1050,7 +1153,10 @@ var tsColumnMap = map[string]string{
 	"updated_at":            "updatedAt",
 	"rebuild_finalized_at":  "rebuildFinalizedAt",
 	"rebuild_requested_at":  "rebuildRequestedAt",
+	"rebuild_from":          "rebuildFrom",
 	"broker_accounts":       "brokerAccounts",
+	"ownership_proved_at":   "ownershipProvedAt",
+	"ownership_method":      "ownershipMethod",
 }
 
 // unfinalizedExternalRebuildsQuery builds the SELECT used by
@@ -1058,11 +1164,11 @@ var tsColumnMap = map[string]string{
 // consent predicate (rebuild_requested_at IS NOT NULL) and the retry-window
 // bound (created_at > $3) can be regression-tested without a live DB — dropping
 // either predicate would re-open unscoped credential egress. Params are the
-// already-quoted, schema-aware column names; $1=beforeCutoff, $2=exchanges,
-// $3=createdAfter.
-func unfinalizedExternalRebuildsQuery(uid, createdAt, rebFin, rebReq, isAct string) string {
+// already-quoted, schema-aware column names (rebFrom may be a typed NULL);
+// $1=beforeCutoff, $2=exchanges, $3=createdAfter.
+func unfinalizedExternalRebuildsQuery(uid, createdAt, rebFin, rebReq, isAct, rebFrom string) string {
 	return `
-		SELECT id, ` + uid + `, exchange, label, ` + createdAt + `
+		SELECT id, ` + uid + `, exchange, label, ` + createdAt + `, ` + rebFrom + `
 		FROM exchange_connections
 		WHERE ` + rebReq + ` IS NOT NULL
 		  AND ` + rebFin + ` IS NULL
@@ -1119,6 +1225,7 @@ func (r *ConnectionRepo) ListUnfinalizedExternalRebuilds(ctx context.Context, be
 	query := unfinalizedExternalRebuildsQuery(
 		r.qcol("user_uid"), r.qcol("created_at"),
 		r.qcol("rebuild_finalized_at"), r.qcol("rebuild_requested_at"), r.qcol("is_active"),
+		r.rebuildFromSelect(ctx),
 	)
 
 	rows, err := r.pool.Query(ctx, query, beforeCutoff, exchanges, createdAfter)
@@ -1130,7 +1237,7 @@ func (r *ConnectionRepo) ListUnfinalizedExternalRebuilds(ctx context.Context, be
 	var out []*ExchangeConnection
 	for rows.Next() {
 		conn := &ExchangeConnection{}
-		if err := rows.Scan(&conn.ID, &conn.UserUID, &conn.Exchange, &conn.Label, &conn.CreatedAt); err != nil {
+		if err := rows.Scan(&conn.ID, &conn.UserUID, &conn.Exchange, &conn.Label, &conn.CreatedAt, &conn.RebuildFrom); err != nil {
 			return nil, fmt.Errorf("scan unfinalized connection: %w", err)
 		}
 		out = append(out, conn)
@@ -1195,6 +1302,23 @@ func (r *ConnectionRepo) MarkRebuildRequested(ctx context.Context, connID string
 	tag, err := r.pool.Exec(ctx, query, at.UTC(), connID)
 	if err != nil {
 		return fmt.Errorf("mark rebuild requested: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetRebuildFrom stores the day a connection's history rebuild starts from.
+// No-op when the column is absent (migration 022 not applied).
+func (r *ConnectionRepo) SetRebuildFrom(ctx context.Context, connID string, from time.Time) error {
+	if !r.HasRebuildFromCol(ctx) {
+		return nil
+	}
+	query := `UPDATE exchange_connections SET ` + r.qcol("rebuild_from") + ` = $1 WHERE id = $2`
+	tag, err := r.pool.Exec(ctx, query, from.UTC(), connID)
+	if err != nil {
+		return fmt.Errorf("set rebuild from: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
@@ -1294,14 +1418,118 @@ func (r *ConnectionRepo) SetBrokerAccounts(ctx context.Context, connID, pinned s
 	return nil
 }
 
+// HasLabelAccountsTable reports whether the schema includes
+// label_broker_accounts (migration 025). Without it a label is free to be
+// connected again over any account.
+func (r *ConnectionRepo) HasLabelAccountsTable(ctx context.Context) bool {
+	r.getCapabilityFlags(ctx)
+	r.capMu.Lock()
+	defer r.capMu.Unlock()
+	return r.hasLabelAccountsTable
+}
+
+// hasLabelWatch reports whether label_broker_accounts also dates what it
+// records (migration 026). Without it a reconnection always starts again.
+func (r *ConnectionRepo) hasLabelWatch(ctx context.Context) bool {
+	r.getCapabilityFlags(ctx)
+	r.capMu.Lock()
+	defer r.capMu.Unlock()
+	return r.hasLabelAccountsTable && r.hasLabelWatchCols
+}
+
+func labelAccountsKey(exchange, label string) (string, string) {
+	return strings.ToLower(strings.TrimSpace(exchange)), strings.TrimSpace(label)
+}
+
+// LabelAccounts reads the account fingerprints a label's history was measured
+// on: empty when none is recorded. The record outlives the connection.
+func (r *ConnectionRepo) LabelAccounts(ctx context.Context, userUID, exchange, label string) (string, error) {
+	if !r.HasLabelAccountsTable(ctx) {
+		return "", nil
+	}
+	exchange, label = labelAccountsKey(exchange, label)
+	var accounts string
+	err := r.pool.QueryRow(ctx,
+		`SELECT accounts FROM label_broker_accounts WHERE user_uid = $1 AND exchange = $2 AND label = $3`,
+		userUID, exchange, label).Scan(&accounts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read label accounts: %w", err)
+	}
+	return accounts, nil
+}
+
+// ReconnectGrace is how long after the last read of an account its connection
+// can be replaced without starting the watched period again.
+const ReconnectGrace = 14 * 24 * time.Hour
+
+// RememberLabelAccounts records the accounts a label was just read on, by the
+// connection created at connectedAt, replacing an earlier record. The label
+// keeps the day it was first watched when that connection reads the same
+// accounts and came within ReconnectGrace of the last read. The gap is taken
+// from the reads, not from the snapshots: a statement fills those back in.
+// No-op when the table is absent.
+func (r *ConnectionRepo) RememberLabelAccounts(ctx context.Context, userUID, exchange, label, accounts string, connectedAt time.Time) error {
+	if accounts == "" || !r.HasLabelAccountsTable(ctx) {
+		return nil
+	}
+	exchange, label = labelAccountsKey(exchange, label)
+	if r.hasLabelWatch(ctx) {
+		_, err := r.pool.Exec(ctx,
+			`INSERT INTO label_broker_accounts AS l (user_uid, exchange, label, accounts, watched_since, last_read_at)
+			 VALUES ($1, $2, $3, $4, $5, now())
+			 ON CONFLICT (user_uid, exchange, label) DO UPDATE SET
+			   watched_since = CASE
+			     WHEN l.accounts = EXCLUDED.accounts
+			      AND EXCLUDED.watched_since <= l.last_read_at + make_interval(secs => $6)
+			     THEN LEAST(l.watched_since, EXCLUDED.watched_since)
+			     ELSE EXCLUDED.watched_since END,
+			   updated_at = CASE WHEN l.accounts = EXCLUDED.accounts THEN l.updated_at ELSE now() END,
+			   accounts = EXCLUDED.accounts,
+			   last_read_at = now()`,
+			userUID, exchange, label, accounts, connectedAt.UTC(), ReconnectGrace.Seconds())
+		if err != nil {
+			return fmt.Errorf("remember label accounts: %w", err)
+		}
+		return nil
+	}
+	_, err := r.pool.Exec(ctx,
+		`INSERT INTO label_broker_accounts (user_uid, exchange, label, accounts) VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (user_uid, exchange, label) DO UPDATE SET accounts = EXCLUDED.accounts, updated_at = now()
+		 WHERE label_broker_accounts.accounts IS DISTINCT FROM EXCLUDED.accounts`,
+		userUID, exchange, label, accounts)
+	if err != nil {
+		return fmt.Errorf("remember label accounts: %w", err)
+	}
+	return nil
+}
+
+// ForgetLabelAccounts drops a label's record, so the next statement decides
+// the accounts again.
+func (r *ConnectionRepo) ForgetLabelAccounts(ctx context.Context, userUID, exchange, label string) error {
+	if !r.HasLabelAccountsTable(ctx) {
+		return nil
+	}
+	exchange, label = labelAccountsKey(exchange, label)
+	if _, err := r.pool.Exec(ctx,
+		`DELETE FROM label_broker_accounts WHERE user_uid = $1 AND exchange = $2 AND label = $3`,
+		userUID, exchange, label); err != nil {
+		return fmt.Errorf("forget label accounts: %w", err)
+	}
+	return nil
+}
+
 // BrokerAccountsByUser returns, for each active pinned connection of a user on
-// an exchange, its label and account fingerprints.
-func (r *ConnectionRepo) BrokerAccountsByUser(ctx context.Context, userUID, exchange string) (map[string]string, error) {
+// an exchange, and each paused one when asked, its label and account
+// fingerprints.
+func (r *ConnectionRepo) BrokerAccountsByUser(ctx context.Context, userUID, exchange string, paused bool) (map[string]string, error) {
 	out := map[string]string{}
 	if !r.HasBrokerAccountsCol(ctx) {
 		return out, nil
 	}
-	rows, err := r.pool.Query(ctx, brokerAccountsByUserQuery(r.qcol("user_uid"), r.qcol("is_active"), r.qcol("broker_accounts")), userUID, exchange)
+	rows, err := r.pool.Query(ctx, brokerAccountsByUserQuery(r.qcol("user_uid"), r.qcol("is_active"), r.qcol("broker_accounts")), userUID, exchange, paused)
 	if err != nil {
 		return nil, fmt.Errorf("list broker accounts: %w", err)
 	}
@@ -1318,7 +1546,7 @@ func (r *ConnectionRepo) BrokerAccountsByUser(ctx context.Context, userUID, exch
 
 func brokerAccountsByUserQuery(userUID, isActive, brokerAccounts string) string {
 	return `SELECT TRIM(label), ` + brokerAccounts + ` FROM exchange_connections
-		WHERE ` + userUID + ` = $1 AND exchange = $2 AND ` + isActive + ` = true AND ` + brokerAccounts + ` IS NOT NULL`
+		WHERE ` + userUID + ` = $1 AND exchange = $2 AND (` + isActive + ` = true OR $3) AND ` + brokerAccounts + ` IS NOT NULL`
 }
 
 // qcol returns the schema-aware, double-quoted column name suitable for
@@ -1328,14 +1556,72 @@ func (r *ConnectionRepo) qcol(snakeName string) string {
 	return `"` + r.colName(snakeName) + `"`
 }
 
-// CountByUser counts the user's connections, paused ones included: the figure a
-// report scoped to a portfolio sets its own count against.
+// ConnectionStart is since when one of a user's connections has been watched.
+type ConnectionStart struct {
+	Exchange string
+	Label    string
+	Since    time.Time
+}
+
+// ConnectionStartsByUser lists since when each of the user's connections,
+// paused ones included, has been watched: its creation, or the day kept from
+// the connection it replaced on the same accounts (RememberLabelAccounts).
+func (r *ConnectionRepo) ConnectionStartsByUser(ctx context.Context, userUID string) ([]ConnectionStart, error) {
+	watched, join := "NULL::timestamptz", ""
+	if r.hasLabelWatch(ctx) && r.HasBrokerAccountsCol(ctx) {
+		watched = "l.watched_since"
+		join = ` LEFT JOIN label_broker_accounts l ON l.user_uid = c.` + r.qcol("user_uid") + `
+			AND l.exchange = LOWER(TRIM(c.exchange)) AND l.label = TRIM(c.label) AND l.accounts = c.` + r.qcol("broker_accounts")
+	}
+	query := `SELECT c.exchange, c.label, c.` + r.qcol("created_at") + `, ` + watched + `
+		FROM exchange_connections c` + join + ` WHERE c.` + r.qcol("user_uid") + ` = $1`
+	rows, err := r.pool.Query(ctx, query, userUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ConnectionStart
+	for rows.Next() {
+		var c ConnectionStart
+		var watchedSince *time.Time
+		if err := rows.Scan(&c.Exchange, &c.Label, &c.Since, &watchedSince); err != nil {
+			return nil, err
+		}
+		if watchedSince != nil && watchedSince.Before(c.Since) {
+			c.Since = *watchedSince
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// CountByUser counts every account the user has connected, paused and deleted
+// ones included: a deleted connection loses its row but keeps its snapshots and
+// stays, and without them deleting an account would shrink a report's total.
 func (r *ConnectionRepo) CountByUser(ctx context.Context, userUID string) (int, error) {
 	r.getCapabilityFlags(ctx) // primes isTSSchema
-	query := `SELECT count(*) FROM exchange_connections WHERE user_uid = $1`
+	userCol := "user_uid"
 	if r.isTSSchema {
-		query = `SELECT count(*) FROM exchange_connections WHERE "userUid" = $1`
+		userCol = `"userUid"`
 	}
+	snapshotLabel, err := r.columnExists(ctx, "snapshot_data", "label")
+	if err != nil {
+		return 0, err
+	}
+	snapshotLabelExpr := "''"
+	if snapshotLabel {
+		snapshotLabelExpr = "coalesce(label, '')"
+	}
+	query := fmt.Sprintf(`
+		SELECT count(*) FROM (
+			SELECT lower(exchange), lower(btrim(coalesce(label, ''))) FROM exchange_connections WHERE %[1]s = $1
+			UNION
+			SELECT lower(exchange), lower(btrim(%[2]s)) FROM snapshot_data WHERE %[1]s = $1
+			UNION
+			SELECT lower(m.exchange), lower(btrim(m.label))
+			FROM portfolio_members m JOIN portfolios p ON p.id = m.portfolio_id
+			WHERE p.user_uid = $1
+		) known`, userCol, snapshotLabelExpr)
 	var count int
 	if err := r.pool.QueryRow(ctx, query, userUID).Scan(&count); err != nil {
 		return 0, err

@@ -48,7 +48,7 @@ const (
 	// unrealized PnL. ProtoOAPosition (from the reconcile, 2124/2125) carries
 	// no PnL field at all: the connector used to read a non-existent
 	// "unrealizedNetProfit" off it, so uPnL decoded as 0 and live equity was
-	// always the settled balance (audit E-C1, 2026-09-09).
+	// always the settled balance (audit E-C1).
 	ctraderPayloadUnrealizedPnLReq = 2187
 	ctraderPayloadUnrealizedPnLRes = 2188
 
@@ -209,7 +209,7 @@ type cTraderPosition struct {
 		TradeSide tradeSide `json:"tradeSide"`
 	} `json:"tradeData"`
 	// cTrader's ProtoOAPosition.price is a double (the actual entry price, e.g.
-	// 1.15229), NOT a scaled integer — decode it as float64 and use it directly.
+	// 1.1001), NOT a scaled integer — decode it as float64 and use it directly.
 	Price float64 `json:"price"`
 	// NOTE: ProtoOAPosition has NO unrealized-PnL field. The connector used to
 	// decode "unrealizedNetProfit" here; it never exists on the wire, so every
@@ -333,6 +333,12 @@ type CTrader struct {
 	// pinnedAccountID is the ctidTraderAccountId the connection was created
 	// for. Zero leaves the choice to selectCTraderAccount's fallback.
 	pinnedAccountID int64
+	// accountGuard vets the selected account before it is read (AccountScoped).
+	accountGuard func(accounts []string, past bool) error
+	// accountChooser names the granted account the connection is held to.
+	accountChooser func(granted []string) (string, error)
+	// measuredAccount is the last account the selection settled on.
+	measuredAccount atomic.Int64
 	// accountUnpinned is set when the token grants several live accounts and
 	// nothing names the one this connection syncs.
 	accountUnpinned atomic.Bool
@@ -390,8 +396,8 @@ func NewCTrader(creds *Credentials) *CTrader {
 	refreshToken := strings.TrimSpace(creds.APISecret)
 	passphrase := strings.TrimSpace(creds.Passphrase)
 	isLive := !strings.EqualFold(passphrase, "demo")
-	// Only the explicit prefix pins: connections created before 2026-09-09
-	// hold the token lifetime ("2628000") here, and read as an account id it
+	// Only the explicit prefix pins: older connections hold the token
+	// lifetime ("2628000") here, and read as an account id it
 	// refused every one of them as re-authorization required.
 	var pinned int64
 	if id, ok := strings.CutPrefix(passphrase, ctraderPinPrefix); ok {
@@ -460,7 +466,7 @@ func (c *CTrader) DetectIsPaper(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	selected, _, err := selectCTraderAccount(accounts, c.pinnedAccountID)
+	selected, _, err := c.selectAccount(accounts)
 	if err != nil {
 		return false, err
 	}
@@ -516,6 +522,11 @@ func (c *CTrader) TestConnection(ctx context.Context) error {
 	if len(accounts) == 0 {
 		return fmt.Errorf("no cTrader accounts found")
 	}
+	selected, _, err := c.selectAccount(accounts)
+	if err != nil {
+		return err
+	}
+	c.measuredAccount.Store(selected.CtidTraderAccountID)
 	return nil
 }
 
@@ -735,10 +746,16 @@ func (c *CTrader) ensureAccountID(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	selected, unpinned, err := selectCTraderAccount(accounts, c.pinnedAccountID)
+	selected, unpinned, err := c.selectAccount(accounts)
 	if err != nil {
 		return 0, err
 	}
+	if c.accountGuard != nil {
+		if err := c.accountGuard([]string{ctraderAccountRef(selected)}, false); err != nil {
+			return 0, err
+		}
+	}
+	c.measuredAccount.Store(selected.CtidTraderAccountID)
 	c.accountUnpinned.Store(unpinned)
 
 	// Route the WS endpoint by the selected account's live/demo flag. c.isLive is

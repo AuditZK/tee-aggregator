@@ -57,6 +57,11 @@ type Cashflow struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
+// ErrNoCashflowLedger is what a CashflowFetcher answers when it has no ledger
+// to read here, as opposed to a read that failed: the flows are then derived
+// another way, and nobody needs telling.
+var ErrNoCashflowLedger = errors.New("no cashflow ledger to read")
+
 // CashflowFetcher optionally provides deposit/withdrawal history.
 // Connectors that support capital flow tracking implement this interface.
 type CashflowFetcher interface {
@@ -82,7 +87,7 @@ type BalanceByMarketFetcher interface {
 // The sync layer uses it to refuse to stamp a stale figure with today's date:
 // stamped stale, the value replays the equity of two days earlier under a new
 // date and, on non-trading days, is never corrected by the backfill (the
-// "phantom snapshot" defect, audit 2026-08-01).
+// "phantom snapshot" defect).
 type BalanceFreshnessProvider interface {
 	// BalanceAsOf returns the statement date of the equity returned by the
 	// last GetBalance call, or the zero time when the statement carried no
@@ -110,14 +115,35 @@ type AccountScoped interface {
 // endpoint while spot/margin read fine. The sync layer forwards the warnings
 // into sync_statuses (errorMessage, "warning:" prefix, status stays
 // completed) so the frontend can ask the user to widen the key instead of
-// silently publishing a partial equity (2026-08-05: a UM wallet moving ±15k
-// stayed invisible for a month; the live equity overstated the account by
-// the wallet's debt).
+// silently publishing a partial equity (an unread futures wallet in debt
+// overstates the live equity by that debt).
 type CapabilityWarner interface {
 	// CapabilityWarnings returns machine-readable markers (e.g.
 	// "futures_permission_missing") discovered by the LAST GetBalance call;
 	// empty when the key covers everything the connector tried to read.
 	CapabilityWarnings() []string
+}
+
+// TradesShape is how the trades section of the last statement read: counts and
+// a format, never a trade.
+type TradesShape struct {
+	// Section is false when the statement carries no trades section at all.
+	Section bool `json:"section"`
+	Rows    int  `json:"rows"`
+	// UnreadableTimes counts rows whose time the connector cannot parse; their
+	// trades are dropped from every count.
+	UnreadableTimes int `json:"unreadable_times"`
+	// TimeFormat is the first unreadable time with every digit masked.
+	TimeFormat string `json:"time_format,omitempty"`
+}
+
+// TradesShaper is implemented by connectors whose trades come from a statement
+// the user configures, where a missing section or another time format reads as
+// zero trades without any error.
+type TradesShaper interface {
+	// TradesShape describes the statement the LAST GetBalance call read; nil
+	// before any.
+	TradesShape() *TradesShape
 }
 
 // Wallet read outcomes. A wallet the connector reached is Read whatever the
@@ -216,6 +242,13 @@ type FundingFeesFetcher interface {
 // must keep what it holds.
 var ErrFundingNotRead = errors.New("funding not read for this account")
 
+// FeeLedgerFetcher is implemented by a venue whose fills carry no fee and that
+// states its fees as a running total instead. The amount is a cost net of the
+// rebates and refunds credited, negative when they exceed the charges.
+type FeeLedgerFetcher interface {
+	GetNetTradingFees(ctx context.Context, since, until time.Time) (float64, error)
+}
+
 // Connectors that hold a long-lived resource — a WebSocket with its read loop
 // and heartbeat, a pooled session — implement io.Closer. The connector cache
 // calls it whenever an instance leaves the cache (LRU eviction, TTL cleanup,
@@ -248,6 +281,19 @@ type OAuthCredentialSource interface {
 	CurrentCredentials() (accessToken, refreshToken string)
 }
 
+// SubAccountLister is implemented by venues where one wallet controls
+// sub-accounts that trade under addresses of their own.
+type SubAccountLister interface {
+	SubAccounts(ctx context.Context, master string) ([]string, error)
+}
+
+// AccountOwnerReader is implemented by venues whose accounts are smart
+// contract wallets with an owner key recorded on chain. AccountOwner returns
+// that key lowercased, or "" when the address is not such an account.
+type AccountOwnerReader interface {
+	AccountOwner(ctx context.Context, account string) (string, error)
+}
+
 // HistoricalSnapshotProvider optionally provides historical daily snapshots
 // since a date, for the reconstruction every sync of IBKR and cTrader re-runs.
 type HistoricalSnapshotProvider interface {
@@ -259,6 +305,13 @@ type HistoricalSnapshotProvider interface {
 // from a young account.
 type HistoryCoverageReporter interface {
 	HistoryCoverage() HistoryCoverage
+}
+
+// HistoryDiagnosticsReporter is a history provider that can say how its last
+// reconstruction decided: what it accepted, assumed and could not price. The
+// value is JSON for the loopback dry run, never for a log.
+type HistoryDiagnosticsReporter interface {
+	HistoryDiagnostics() any
 }
 
 // HistoryCoverage counts what the last reconstruction read. It carries no
@@ -296,6 +349,12 @@ type HistoricalSnapshot struct {
 	LongVolume      float64                   `json:"long_volume"`
 	ShortVolume     float64                   `json:"short_volume"`
 	Breakdown       map[string]*MarketBalance `json:"breakdown,omitempty"` // per-asset breakdown (stocks, options, futures, etc.)
+
+	// MarginHeld is the initial margin the positions held at the end of the
+	// day (USD), as the external rebuilder replayed it (Binance Portfolio
+	// Margin). Not persisted: the rebuilt row's free margin already carries
+	// it. Read by the free-margin rewrite of rebuilt days.
+	MarginHeld float64 `json:"margin_held,omitempty"`
 
 	// Currency is the ISO code the balances and flows above are in, for a
 	// broker that reports an account in its own base currency (IBKR, cTrader).
@@ -398,4 +457,88 @@ type Credentials struct {
 	// Demo is the connection's stored paper flag, for venues where one key
 	// reaches both the live and the demo account (BingX).
 	Demo bool
+}
+
+// BalanceCrossCheck compares part of the equity a GetBalance measured with
+// the venue's own figure for it. The sync logs it for operators; nothing
+// stores it.
+type BalanceCrossCheck struct {
+	Name      string
+	Measured  float64
+	Reference float64
+}
+
+// BalanceCrossChecker is implemented by connectors that can compare part of
+// their equity with the venue's own figure for it. A check is handed out
+// once, by the call after the balance read that took it; ok is false
+// until another is taken.
+type BalanceCrossChecker interface {
+	BalanceCrossCheck() (BalanceCrossCheck, bool)
+}
+
+// EquityBasisNote says which basis the last GetBalance valued part of the
+// account on, and how far the venue's own figure for it sits from that value.
+// It carries no balance: the sync logs it once per sync without the user or
+// the label, and nothing stores it.
+type EquityBasisNote struct {
+	// Name says which part of the account the note is about.
+	Name string
+	// Basis is what the stored equity is: EquityBasisMarketValue, or
+	// EquityBasisVenue when the venue's figure was kept.
+	Basis string
+	// Residual is the market value less the venue's figure, in USD, and
+	// ResidualShare the same as a share of the venue's figure. Both are 0
+	// when the market value could not be taken.
+	Residual      float64
+	ResidualShare float64
+	// Fallback says why the venue's figure was kept; empty when it was not.
+	Fallback string
+}
+
+// The two bases an EquityBasisNote can report.
+const (
+	EquityBasisMarketValue = "market_value"
+	EquityBasisVenue       = "venue_equity"
+)
+
+// EquityBasisReporter is implemented by connectors that value part of an
+// account themselves rather than take the venue's total for it. The note of
+// a balance read is handed out once, by the call after that read; ok is false
+// until another read takes one.
+type EquityBasisReporter interface {
+	EquityBasisNote() (EquityBasisNote, bool)
+}
+
+type tradeMarketsKey struct{}
+
+// WithTradeMarkets scopes the GetTrades calls made with the returned context
+// to the given markets: a connector may skip the reads of the others. The
+// activity recount rewrites swap alone, and the Binance margin fills it would
+// otherwise read and drop cost most of a long recount's time.
+func WithTradeMarkets(ctx context.Context, markets []string) context.Context {
+	return context.WithValue(ctx, tradeMarketsKey{}, append([]string(nil), markets...))
+}
+
+// TradeMarketWanted reports whether a GetTrades call made with ctx wants the
+// fills of market; every market is wanted when ctx carries no scope.
+func TradeMarketWanted(ctx context.Context, market string) bool {
+	markets, ok := ctx.Value(tradeMarketsKey{}).([]string)
+	if !ok {
+		return true
+	}
+	for _, m := range markets {
+		if m == market {
+			return true
+		}
+	}
+	return false
+}
+
+// BalanceDegradationReporter is implemented by connectors whose balance read
+// can fall back to a coarser reading. BalanceDegradations hands out, once,
+// the causes the last GetBalance fell back for, worded without account
+// identifiers or amounts. The sync logs them for operators; they are not
+// capability markers, which the frontend shows the user.
+type BalanceDegradationReporter interface {
+	BalanceDegradations() []string
 }

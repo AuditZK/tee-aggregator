@@ -140,9 +140,17 @@ func (p *Polymarket) GetPositions(ctx context.Context) ([]*Position, error) {
 	return positions, nil
 }
 
-// GetTrades returns the wallet's fills. A window larger than the page cap comes
-// back cut at the cap: trades feed activity counters, never the equity.
+// GetTrades returns the wallet's fills, without fees: the activity feed states
+// none, GetNetTradingFees does. A window larger than the page cap comes back
+// cut at the cap: trades feed activity counters, never the equity.
 func (p *Polymarket) GetTrades(ctx context.Context, start, end time.Time) ([]*Trade, error) {
+	trades, _, err := p.fetchTrades(ctx, start, end)
+	return trades, err
+}
+
+// fetchTrades reads the fills between two instants and reports whether the
+// feed ended before the page cap.
+func (p *Polymarket) fetchTrades(ctx context.Context, start, end time.Time) ([]*Trade, bool, error) {
 	q := url.Values{
 		"type":           {"TRADE"},
 		"start":          {polymarketEpoch(start)},
@@ -151,28 +159,173 @@ func (p *Polymarket) GetTrades(ctx context.Context, start, end time.Time) ([]*Tr
 		"limit":          {strconv.Itoa(polymarketPageSize)},
 	}
 	var trades []*Trade
-	_, err := walkPolymarket(ctx, p, "/activity", q, polymarketMaxTradePages, func(r polymarketActivity) error {
-		side := strings.ToLower(r.Side)
-		if r.Type != "TRADE" || (side != "buy" && side != "sell") {
-			return nil
+	complete, err := walkPolymarket(ctx, p, "/activity", q, polymarketMaxTradePages, func(r polymarketActivity) error {
+		if fill := polymarketFill(r); fill != nil {
+			trades = append(trades, fill)
 		}
-		trades = append(trades, &Trade{
-			ID:          r.TransactionHash,
-			Symbol:      polymarketSymbol(r.Slug, r.Outcome, r.TokenID),
-			Side:        side,
-			Price:       r.Price,
-			Quantity:    r.Size,
-			USDNotional: r.USDCSize,
-			FeeCurrency: "USDC",
-			Timestamp:   time.Unix(r.Timestamp, 0).UTC(),
-			MarketType:  MarketSpot,
-		})
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return trades, nil
+	return trades, complete, nil
+}
+
+// polymarketFill is the fill an activity row records, nil for any other row.
+func polymarketFill(r polymarketActivity) *Trade {
+	side := strings.ToLower(r.Side)
+	if r.Type != "TRADE" || (side != "buy" && side != "sell") {
+		return nil
+	}
+	return &Trade{
+		ID:          r.TransactionHash,
+		Symbol:      polymarketSymbol(r.Slug, r.Outcome, r.TokenID),
+		Side:        side,
+		Price:       r.Price,
+		Quantity:    r.Size,
+		USDNotional: r.USDCSize,
+		FeeCurrency: "USDC",
+		Timestamp:   time.Unix(r.Timestamp, 0).UTC(),
+		MarketType:  MarketSpot,
+	}
+}
+
+// polymarketLedgerTypes is every row type of the activity feed, transfers
+// included: TIP is served only when named.
+const polymarketLedgerTypes = "TRADE,SPLIT,MERGE,REDEEM,CONVERSION,MIGRATION,REWARD,YIELD,MAKER_REBATE," +
+	"TAKER_REBATE,REFERRAL_REWARD,DEPOSIT,WITHDRAWAL,DIRECTIONAL_SPLIT,DIRECTIONAL_MERGE," +
+	"THRESHOLD_COMPOSE,THRESHOLD_DECOMPOSE,TIP"
+
+// polymarketCashSign is the direction of usdc_size for the wallet's cash, for
+// the types whose direction does not depend on the row.
+var polymarketCashSign = map[string]float64{
+	"SPLIT": -1, "MERGE": 1, "REDEEM": 1, "REWARD": 1, "YIELD": 1,
+	"MAKER_REBATE": 1, "TAKER_REBATE": 1, "REFERRAL_REWARD": 1,
+}
+
+// polymarketLedger is the wallet's pUSD as the activity feed moves it, oldest
+// move first. From unknownFrom on, a row the replay cannot sign (a
+// conversion, a combo leg) leaves the cash unknown.
+type polymarketLedger struct {
+	moves       []polymarketFlow
+	unknownFrom time.Time
+}
+
+func (l *polymarketLedger) add(r polymarketActivity) {
+	at := time.Unix(r.Timestamp, 0).UTC()
+	amount, ok := polymarketCashMove(r)
+	if !ok {
+		if l.unknownFrom.IsZero() || at.Before(l.unknownFrom) {
+			l.unknownFrom = at
+		}
+		return
+	}
+	if amount != 0 {
+		l.moves = append(l.moves, polymarketFlow{at: at, amount: amount})
+	}
+}
+
+// polymarketCashMove is what a row moves in or out of the wallet's pUSD,
+// false when the replay cannot tell.
+func polymarketCashMove(r polymarketActivity) (float64, bool) {
+	if r.IsCombo {
+		return 0, false
+	}
+	switch r.Type {
+	case "TRADE":
+		switch strings.ToUpper(r.Side) {
+		case "BUY":
+			return -r.USDCSize, true
+		case "SELL":
+			return r.USDCSize, true
+		}
+		return 0, false
+	case "DEPOSIT", "WITHDRAWAL", "TIP":
+		return polymarketTransfer(r)
+	}
+	sign, ok := polymarketCashSign[r.Type]
+	return sign * r.USDCSize, ok
+}
+
+// polymarketTransfer is the collateral a transfer row brings in (positive) or
+// takes out, false when it states no direction.
+func polymarketTransfer(r polymarketActivity) (float64, bool) {
+	amount := r.USDCSize
+	if amount == 0 {
+		amount = r.Size
+	}
+	switch {
+	case r.Type == "DEPOSIT", r.Type == "TIP" && strings.EqualFold(r.Side, "IN"):
+		return amount, true
+	case r.Type == "WITHDRAWAL", r.Type == "TIP" && strings.EqualFold(r.Side, "OUT"):
+		return -amount, true
+	}
+	return 0, false
+}
+
+// fetchLedger reads the whole activity feed once: the fills, and the cash
+// every row moves. It reports whether the feed ended before the page cap.
+func (p *Polymarket) fetchLedger(ctx context.Context, end time.Time) ([]*Trade, *polymarketLedger, bool, error) {
+	q := url.Values{
+		"type":                         {polymarketLedgerTypes},
+		"exclude_deposits_withdrawals": {"false"},
+		"start":                        {"1"},
+		"end":                          {strconv.FormatInt(end.Unix(), 10)},
+		"sort_direction":               {"ASC"},
+		"limit":                        {strconv.Itoa(polymarketPageSize)},
+	}
+	var fills []*Trade
+	ledger := &polymarketLedger{}
+	complete, err := walkPolymarket(ctx, p, "/activity", q, polymarketMaxTradePages, func(r polymarketActivity) error {
+		if fill := polymarketFill(r); fill != nil {
+			fills = append(fills, fill)
+		}
+		ledger.add(r)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, false, err
+	}
+	sort.SliceStable(ledger.moves, func(i, j int) bool { return ledger.moves[i].at.Before(ledger.moves[j].at) })
+	return fills, ledger, complete, nil
+}
+
+// polymarketHeldSlack is how far the replayed cash may exceed a midnight's
+// equity before the replay is taken to miss a move. The venue marks its
+// series minutes before midnight, so a market settled and redeemed in
+// between is cash at midnight but still a position in the mark.
+func polymarketHeldSlack(equity float64) float64 {
+	return max(5, equity*0.01)
+}
+
+// stampFree states each row's free balance, the cash replayed to its
+// midnight, so that equity less it is what positions held then. Rows come in
+// date order. It states none when the cash contradicts a row's equity, which
+// means the feed misses a move, and none from the first row it cannot sign.
+func (l *polymarketLedger) stampFree(rows []*HistoricalSnapshot) {
+	if l == nil {
+		return
+	}
+	free := make([]float64, 0, len(rows))
+	cash, mi := 0.0, 0
+	for _, row := range rows {
+		if !l.unknownFrom.IsZero() && !row.Date.Before(l.unknownFrom) {
+			break
+		}
+		for ; mi < len(l.moves) && !l.moves[mi].at.After(row.Date); mi++ {
+			cash += l.moves[mi].amount
+		}
+		slack := polymarketHeldSlack(row.TotalEquity)
+		if cash > row.TotalEquity+slack || cash < -slack {
+			return
+		}
+		free = append(free, min(max(cash, 0), row.TotalEquity))
+	}
+	for i, f := range free {
+		rows[i].Breakdown = map[string]*MarketBalance{
+			MarketSpot: {MarketType: MarketSpot, Equity: rows[i].TotalEquity, AvailableMargin: f},
+		}
+	}
 }
 
 // GetCashflows returns the collateral that entered or left the wallet without
@@ -195,6 +348,7 @@ func (p *Polymarket) GetCashflows(ctx context.Context, since time.Time) ([]*Cash
 // takes. A row dated D holds the equity at 00:00 UTC of D and the activity of
 // the day before.
 func (p *Polymarket) GetHistoricalSnapshots(ctx context.Context, since time.Time) ([]*HistoricalSnapshot, error) {
+	now := time.Now().UTC()
 	flows, err := p.fetchFlows(ctx, time.Time{})
 	if err != nil {
 		return nil, err
@@ -206,7 +360,116 @@ func (p *Polymarket) GetHistoricalSnapshots(ctx context.Context, since time.Time
 	if _, err := p.get(ctx, "/user-pnl", q, &series); err != nil {
 		return nil, err
 	}
-	return polymarketDailyRows(flows, series.Points, since, time.Now().UTC())
+	// The series counts fills but not their side, and states no cash. Without
+	// the whole feed the rows keep its counts, unsplit, and no free balance.
+	var days map[int64]*polymarketFillDay
+	var ledger *polymarketLedger
+	if fills, l, complete, err := p.fetchLedger(ctx, now); err == nil && complete {
+		days = polymarketFillDays(fills)
+		ledger = l
+	}
+	rows, err := polymarketDailyRows(flows, series.Points, days, since, now)
+	if err != nil {
+		return nil, err
+	}
+	ledger.stampFree(rows)
+	return rows, nil
+}
+
+// polymarketFillDay is the fills a row counts: those of the UTC day before it,
+// the window a live sync at that midnight reads.
+type polymarketFillDay struct {
+	buys, sells     int
+	buyVol, sellVol float64
+}
+
+func polymarketFillDays(fills []*Trade) map[int64]*polymarketFillDay {
+	days := map[int64]*polymarketFillDay{}
+	for _, t := range fills {
+		key := truncUTCDay(t.Timestamp).Add(24 * time.Hour).Unix()
+		d := days[key]
+		if d == nil {
+			d = &polymarketFillDay{}
+			days[key] = d
+		}
+		if t.Side == "sell" {
+			d.sells++
+			d.sellVol += t.Notional()
+		} else {
+			d.buys++
+			d.buyVol += t.Notional()
+		}
+	}
+	return days
+}
+
+// stamp sets a row's activity from its fills, which replace the series'
+// counts so that buys and sells add up to the trades.
+func (d *polymarketFillDay) stamp(row *HistoricalSnapshot) {
+	if d == nil {
+		d = &polymarketFillDay{}
+	}
+	row.TotalTrades = d.buys + d.sells
+	row.TotalVolume = d.buyVol + d.sellVol
+	row.LongTrades, row.ShortTrades = d.buys, d.sells
+	row.LongVolume, row.ShortVolume = d.buyVol, d.sellVol
+}
+
+// GetNetTradingFees states the fees between two instants from the venue's PnL
+// series, on its hourly grid when the window fits in one.
+func (p *Polymarket) GetNetTradingFees(ctx context.Context, since, until time.Time) (float64, error) {
+	q := url.Values{"user": {p.wallet}, "interval": {"max"}, "fidelity": {"1d"}}
+	switch span := until.Sub(since); {
+	case span <= 6*24*time.Hour:
+		q.Set("interval", "1w")
+		q.Set("fidelity", "1h")
+	case span <= 29*24*time.Hour:
+		q.Set("interval", "1m")
+		q.Set("fidelity", "1h")
+	}
+	var series struct {
+		Points []polymarketPnL `json:"points"`
+	}
+	if _, err := p.get(ctx, "/user-pnl", q, &series); err != nil {
+		return 0, err
+	}
+	return polymarketFeesBetween(series.Points, since, until)
+}
+
+// polymarketFeesBetween is the fee cost between the marks the series holds at
+// since and at until. A wallet with no point by since had paid nothing yet.
+func polymarketFeesBetween(points []polymarketPnL, since, until time.Time) (float64, error) {
+	points = append([]polymarketPnL(nil), points...)
+	sort.SliceStable(points, func(i, j int) bool { return points[i].Timestamp < points[j].Timestamp })
+	var base, end polymarketPnL
+	for _, pt := range points {
+		if pt.Timestamp <= since.Unix() {
+			base = pt
+		}
+		if pt.Timestamp <= until.Unix() {
+			end = pt
+		}
+	}
+	if end.Timestamp == 0 {
+		return 0, nil
+	}
+	fees, ok := polymarketFeesSince(base, end)
+	if !ok {
+		return 0, errors.New("polymarket: fees not stated over the window")
+	}
+	return fees, nil
+}
+
+// polymarketFeesSince is the fee cost from mark base to mark at, unknown when
+// either does not state its charges. A zero base is the wallet before its
+// first mark.
+func polymarketFeesSince(base, at polymarketPnL) (float64, bool) {
+	cur, ok := at.netFees()
+	from, known := base.netFees()
+	if !ok || (!known && base.Timestamp != 0) {
+		return 0, false
+	}
+	return cur - from, true
 }
 
 type polymarketFlow struct {
@@ -225,6 +488,7 @@ type polymarketActivity struct {
 	Outcome         string  `json:"outcome"`
 	TokenID         string  `json:"token_id"`
 	TransactionHash string  `json:"transaction_hash"`
+	IsCombo         bool    `json:"is_combo"`
 }
 
 type polymarketPosition struct {
@@ -243,9 +507,22 @@ type polymarketPnL struct {
 	Timestamp  int64    `json:"timestamp"`
 	Economic   *float64 `json:"economic_pnl"`
 	Unrealized *float64 `json:"unrealized_pnl"`
-	Fees       *float64 `json:"fees"`
-	VolumeUSDC float64  `json:"volume_usdc"`
-	TradeCount int      `json:"trade_count"`
+	// Fees is the charges, negative; the refunds and rebates are positive.
+	Fees         *float64 `json:"fees"`
+	FeesRefunded *float64 `json:"fees_refunded"`
+	MakerRebate  *float64 `json:"maker_rebate"`
+	TakerRebate  *float64 `json:"taker_rebate"`
+	VolumeUSDC   float64  `json:"volume_usdc"`
+	TradeCount   int      `json:"trade_count"`
+}
+
+// netFees is the running fee cost, charges less refunds and rebates, unknown
+// when the venue could not state the charges.
+func (p polymarketPnL) netFees() (float64, bool) {
+	if p.Fees == nil {
+		return 0, false
+	}
+	return -*p.Fees - polymarketDeref(p.FeesRefunded) - polymarketDeref(p.MakerRebate) - polymarketDeref(p.TakerRebate), true
 }
 
 type polymarketStats struct {
@@ -254,7 +531,8 @@ type polymarketStats struct {
 
 func (p *Polymarket) fetchStats(ctx context.Context) (*polymarketStats, error) {
 	var stats *polymarketStats
-	if _, err := p.get(ctx, "/user-stats", url.Values{"user": {p.wallet}}, &stats); err != nil {
+	_, err := p.get(ctx, "/user-stats", url.Values{"user": {p.wallet}}, &stats)
+	if err != nil && !errors.Is(err, errPolymarketNullData) {
 		return nil, err
 	}
 	if stats == nil {
@@ -286,15 +564,8 @@ func (p *Polymarket) fetchFlows(ctx context.Context, since time.Time) ([]polymar
 	}
 	var flows []polymarketFlow
 	complete, err := walkPolymarket(ctx, p, "/activity", q, polymarketMaxFlowPages, func(r polymarketActivity) error {
-		amount := r.USDCSize
-		if amount == 0 {
-			amount = r.Size
-		}
-		switch {
-		case r.Type == "DEPOSIT", r.Type == "TIP" && strings.EqualFold(r.Side, "IN"):
-		case r.Type == "WITHDRAWAL", r.Type == "TIP" && strings.EqualFold(r.Side, "OUT"):
-			amount = -amount
-		default:
+		amount, ok := polymarketTransfer(r)
+		if !ok {
 			return fmt.Errorf("polymarket: transfer of type %q has no direction", r.Type)
 		}
 		if amount != 0 {
@@ -314,8 +585,9 @@ func (p *Polymarket) fetchFlows(ctx context.Context, since time.Time) ([]polymar
 
 // polymarketDailyRows builds one row per UTC midnight from the first one after
 // the wallet's first event to today's. A midnight the series cannot mark is
-// left out instead of stated at its settled value.
-func polymarketDailyRows(flows []polymarketFlow, points []polymarketPnL, since, now time.Time) ([]*HistoricalSnapshot, error) {
+// left out instead of stated at its settled value. Fills keyed by row, when
+// given, state each row's activity in place of the series' counts.
+func polymarketDailyRows(flows []polymarketFlow, points []polymarketPnL, fills map[int64]*polymarketFillDay, since, now time.Time) ([]*HistoricalSnapshot, error) {
 	points = append([]polymarketPnL(nil), points...)
 	sort.SliceStable(points, func(i, j int) bool { return points[i].Timestamp < points[j].Timestamp })
 
@@ -359,9 +631,10 @@ func polymarketDailyRows(flows []polymarketFlow, points []polymarketPnL, since, 
 			TotalTrades: at.TradeCount - prev.TradeCount,
 			TotalVolume: at.VolumeUSDC - prev.VolumeUSDC,
 		}
-		if at.Fees != nil && (prev.Fees != nil || prev.Timestamp == 0) {
-			row.TotalFees = polymarketDeref(prev.Fees) - *at.Fees
+		if fills != nil {
+			fills[day.Unix()].stamp(row)
 		}
+		row.TotalFees, _ = polymarketFeesSince(prev, at)
 		prev = at
 		if !marked || day.Before(from) {
 			continue
@@ -427,6 +700,10 @@ func walkPolymarket[T any](ctx context.Context, p *Polymarket, path string, q ur
 	return false, nil
 }
 
+// errPolymarketNullData is a response whose data is null: an empty list comes
+// as [], so only /user-stats, for an address without an account, may answer it.
+var errPolymarketNullData = errors.New("polymarket response data is null")
+
 // get decodes the data of one response into out and returns the next cursor.
 // The address is the credential here, so errors never carry the request URL.
 func (p *Polymarket) get(ctx context.Context, path string, q url.Values, out any) (string, error) {
@@ -465,10 +742,14 @@ func (p *Polymarket) get(ctx context.Context, path string, q url.Values, out any
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return "", fmt.Errorf("decode polymarket response %s: %w", path, err)
 	}
-	if len(envelope.Data) > 0 {
-		if err := json.Unmarshal(envelope.Data, out); err != nil {
-			return "", fmt.Errorf("decode polymarket %s data: %w", path, err)
-		}
+	switch string(envelope.Data) {
+	case "":
+		return "", fmt.Errorf("%w: polymarket response %s carries no data", ErrTransient, path)
+	case "null":
+		return "", fmt.Errorf("%w: %w on %s", ErrTransient, errPolymarketNullData, path)
+	}
+	if err := json.Unmarshal(envelope.Data, out); err != nil {
+		return "", fmt.Errorf("decode polymarket %s data: %w", path, err)
 	}
 	if envelope.Pagination != nil && envelope.Pagination.NextCursor != nil {
 		return *envelope.Pagination.NextCursor, nil

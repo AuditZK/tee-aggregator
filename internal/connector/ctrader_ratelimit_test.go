@@ -37,7 +37,7 @@ func TestCTraderGetAllDeals_RetriesAfterRateLimit(t *testing.T) {
 			sendWSResponse(t, conn, msg.ClientMsgID, ctraderPayloadDealListRes, map[string]any{
 				"deal": []map[string]any{{
 					"dealId":             1,
-					"executionTimestamp": 1780688563637,
+					"executionTimestamp": 1773103500000,
 					"dealStatus":         2,
 					"moneyDigits":        2,
 				}},
@@ -131,7 +131,7 @@ func TestCTraderGetAllDeals_RefusesTruncatedHistory(t *testing.T) {
 			sendWSResponse(t, conn, msg.ClientMsgID, ctraderPayloadDealListRes, map[string]any{
 				"deal": []map[string]any{{
 					"dealId":             n,
-					"executionTimestamp": 1780688563637 + n*1000,
+					"executionTimestamp": 1773103500000 + n*1000,
 					"dealStatus":         2,
 					"moneyDigits":        2,
 				}},

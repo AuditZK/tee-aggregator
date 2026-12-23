@@ -1,0 +1,8 @@
+{
+  "description": "Both flows on one day: deposit in the base, withdrawal at the close.",
+  "rows": [
+    {"date": "2026-01-01", "exchange": "bybit", "label": "acct", "equity": 10000, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-02", "exchange": "bybit", "label": "acct", "equity": 11120, "deposits": 2000, "withdrawals": 1000},
+    {"date": "2026-01-03", "exchange": "bybit", "label": "acct", "equity": 11008.8, "deposits": 0, "withdrawals": 0}
+  ]
+}

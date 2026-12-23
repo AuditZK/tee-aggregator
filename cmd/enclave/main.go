@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
@@ -26,6 +27,7 @@ import (
 	"github.com/trackrecord/enclave/internal/logredact"
 	"github.com/trackrecord/enclave/internal/logstream"
 	"github.com/trackrecord/enclave/internal/metrics"
+	"github.com/trackrecord/enclave/internal/ownership"
 	proxyPkg "github.com/trackrecord/enclave/internal/proxy"
 	"github.com/trackrecord/enclave/internal/rebuilderclient"
 	"github.com/trackrecord/enclave/internal/repository"
@@ -44,7 +46,7 @@ func main() {
 	cfg := config.Load()
 
 	// SECURITY: In production, enforce secrets from GCP metadata (no .env files)
-	if cfg.Env == "production" {
+	if !cfg.IsDevelopment() {
 		enforceNoEnvFile()
 	}
 
@@ -58,7 +60,7 @@ func main() {
 
 	// 2. Init base logger with configurable log level
 	var baseLogger *zap.Logger
-	if cfg.Env == "production" {
+	if !cfg.IsDevelopment() {
 		prodCfg := zap.NewProductionConfig()
 		if level, err := zapcore.ParseLevel(cfg.LogLevel); err == nil {
 			prodCfg.Level = zap.NewAtomicLevelAt(level)
@@ -320,7 +322,7 @@ func main() {
 		}
 		// Journal throttle events (Flex 1018 races, stale-statement skips) to
 		// sync_rate_limit_logs — the table existed since migration 007 but
-		// nothing ever wrote to it (audit 2026-08-01).
+		// nothing ever wrote to it.
 		syncSvc.SetRateLimitLogRepo(repository.NewSyncRateLimitLogRepo(pool))
 		// SEC-ZK-001: wire the (optional, NON-ZK) external history-rebuilder-service
 		// client. When configured, non-IBKR exchanges (Hyperliquid, …) get
@@ -356,9 +358,9 @@ func main() {
 		}
 		// Take the FIRST live snapshot right away instead of leaving the
 		// account without a today-row and without a sync_statuses entry until
-		// the next 00:00 pass — a user who signed up at 08:33 stayed frozen on
-		// yesterday's rebuilt history all day, with empty status columns in
-		// the admin (cold-start incident, 2026-08-04). The sync pipeline also
+		// the next 00:00 pass — otherwise a new connection stays on yesterday's
+		// rebuilt history all day, with empty status columns in the admin
+		// (the cold-start defect). The sync pipeline also
 		// writes the sync_statuses row the dashboards display. Failures only
 		// warn: the daily scheduler picks the connection up at midnight
 		// regardless.
@@ -370,9 +372,22 @@ func main() {
 		// snapshot nor a status row before midnight — the same cold-start
 		// failure, re-entered by a door nobody had looked at. A snapshot
 		// crosses no perimeter, so it is not gated on anything.
-		connSvc.SetPostCreateSyncHook(func(ctx context.Context, userUID, exchange, label string) {
-			if r := syncSvc.SyncConnectionScheduledByLabel(ctx, userUID, exchange, label); r != nil && r.Error != "" {
+		//
+		// Analytics hears of that snapshot right away unless the rebuild below
+		// follows it: the rebuild pings once it ends, whatever it wrote.
+		connSvc.SetPostCreateSyncHook(func(ctx context.Context, userUID, exchange, label string, rebuildFollows bool) {
+			if r := syncSvc.SyncConnectionOnConnect(ctx, userUID, exchange, label, rebuildFollows); r != nil && r.Error != "" {
 				logger.Warn("first live sync after connect failed; daily pass will retry",
+					zap.String("user_uid", userUID),
+					zap.String("exchange", exchange),
+					zap.String("label", label),
+					zap.String("error", r.Error),
+				)
+			}
+		})
+		connSvc.SetReconnectSyncHook(func(ctx context.Context, userUID, exchange, label string) {
+			if r := syncSvc.SyncConnectionOnReconnect(ctx, userUID, exchange, label); r != nil && r.Error != "" {
+				logger.Warn("sync after reconnect failed; daily pass will retry",
 					zap.String("user_uid", userUID),
 					zap.String("exchange", exchange),
 					zap.String("label", label),
@@ -432,6 +447,10 @@ func main() {
 		logger.Error("predict.fun is not configured; every predict.fun connect and sync will be refused",
 			zap.String("hint", "set PREDICTFUN_API_KEY in the enclave environment, or ignore this if predict.fun is not offered"),
 		)
+	} else if cfg.PredictFunTransferIndexKey == "" {
+		logger.Warn("predict.fun has no transfer index; its accounts connect without a history",
+			zap.String("hint", "set NODEREAL_API_KEY in the enclave environment to rebuild predict.fun histories"),
+		)
 	}
 
 	// 11c. Wire HTTP proxy for geo-restricted exchanges (e.g. Binance from EU).
@@ -449,6 +468,20 @@ func main() {
 		logger.Info("exchange HTTP proxy configured",
 			zap.String("exchanges", cfg.ProxyExchanges),
 		)
+	}
+
+	// 11d. Wallet ownership proof. The challenge key lives in memory only: a
+	// restart voids the challenges still pending, which expire within minutes.
+	ownershipIssuer, err := newOwnershipIssuer(cfg.OwnershipProofDomain, cfg.IsDevelopment())
+	if err != nil {
+		logger.Fatal("wallet ownership proof cannot start",
+			zap.Error(err),
+			zap.String("hint", "set OWNERSHIP_PROOF_DOMAIN to the bare host of the web app where users sign, e.g. app.example.com"),
+		)
+	}
+	var ownershipSvc *service.OwnershipService
+	if connSvc != nil {
+		ownershipSvc = service.NewOwnershipService(connSvc, ownershipIssuer, logger)
 	}
 
 	// 12. Init report signer (ephemeral key per startup)
@@ -562,7 +595,7 @@ func main() {
 		// certainly forgot to inject the env var, and serving
 		// GenerateSignedReport unauthenticated is strictly worse than
 		// failing loudly on boot.
-		if cfg.Env == "production" {
+		if !cfg.IsDevelopment() {
 			logger.Fatal("ENCLAVE_JWT_SECRET must be set in production — refusing to start with JWT auth disabled")
 		}
 		logger.Warn("ENCLAVE_JWT_SECRET not set — gRPC JWT auth disabled (dev mode)")
@@ -585,6 +618,9 @@ func main() {
 	if pool != nil && connSvc != nil {
 		portfolioSvc = service.NewPortfolioService(repository.NewPortfolioRepo(pool), connSvc)
 		grpcServices.PortfolioSvc = portfolioSvc
+	}
+	if ownershipSvc != nil {
+		grpcServices.OwnershipSvc = ownershipSvc
 	}
 
 	grpcServer := enclaveGrpc.NewServer(
@@ -622,6 +658,9 @@ func main() {
 	}
 	if portfolioSvc != nil {
 		handlerOptions.PortfolioSvc = portfolioSvc
+	}
+	if ownershipSvc != nil {
+		handlerOptions.OwnershipSvc = ownershipSvc
 	}
 	restServer.SetHandler(server.NewHandlerWithOptions(handlerOptions))
 
@@ -870,7 +909,7 @@ func refreshSignerAttestation(
 		// is fatal. We must not boot prod with no attestation backing the
 		// signer. Periodic re-attestation failures keep the previous binding
 		// (transient hardware/network blips happen).
-		if initial && cfg.Env == "production" {
+		if initial && !cfg.IsDevelopment() {
 			logger.Fatal("production refuses to start without a fetched SEV-SNP attestation",
 				zap.Error(attestErr),
 			)
@@ -942,6 +981,26 @@ func refreshSignerAttestation(
 }
 
 // isHTTPSURL reports whether url uses the https scheme (case-insensitive).
+// newOwnershipIssuer builds the wallet ownership challenge issuer on a fresh
+// random key. Development without a domain signs for localhost.
+func newOwnershipIssuer(domain string, isDev bool) (*ownership.Issuer, error) {
+	if domain == "" {
+		if !isDev {
+			return nil, fmt.Errorf("OWNERSHIP_PROOF_DOMAIN is not set")
+		}
+		domain = "localhost"
+	}
+	key := make([]byte, ownership.MinKeyLen)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("draw challenge key: %w", err)
+	}
+	issuer, err := ownership.NewIssuer(key, domain, ownership.DefaultTTL)
+	if err != nil {
+		return nil, fmt.Errorf("OWNERSHIP_PROOF_DOMAIN: %w", err)
+	}
+	return issuer, nil
+}
+
 func isHTTPSURL(url string) bool {
 	return strings.HasPrefix(strings.ToLower(url), "https://")
 }
@@ -1008,7 +1067,7 @@ func checkBenchmarkConfig(url, token string, isDev bool) error {
 // only became true when the process restarted, which is exactly when the
 // startup Fatal would have caught it.
 func enforceProductionAttestation(cfg *config.Config, report *attestation.AttestationReport, logger *zap.Logger, initial bool) bool {
-	if cfg.Env != "production" {
+	if cfg.IsDevelopment() {
 		return true
 	}
 
@@ -1052,7 +1111,7 @@ func enforceProductionAttestation(cfg *config.Config, report *attestation.Attest
 // is a no-op — that is an explicit opt-out, documented in SECURITY.md.
 //
 // Behaviour when a mismatch is detected:
-//   - Production (cfg.Env == "production"): logger.Fatal — we must not sign
+//   - Production (!cfg.IsDevelopment()): logger.Fatal — we must not sign
 //     reports with an enclave build that was not audited.
 //   - Development: logger.Warn so a freshly rebuilt binary can run locally
 //     before its hash is published.
@@ -1086,7 +1145,7 @@ func enforceMeasurementAllowlist(cfg *config.Config, report *attestation.Attesta
 		}
 	}
 
-	if cfg.Env == "production" {
+	if !cfg.IsDevelopment() {
 		logger.Fatal("SEV-SNP measurement not in allowlist — refusing to start",
 			zap.String("measured", measured),
 			zap.Int("allowlist_size", len(cfg.MeasurementAllowlist)),

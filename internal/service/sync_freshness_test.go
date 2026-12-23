@@ -82,7 +82,7 @@ func TestStaleBalanceSkipReason(t *testing.T) {
 	})
 
 	t.Run("thursday statement is stale for saturday", func(t *testing.T) {
-		// The exact phantom case from the 2026-08-01 audit: the Saturday
+		// The exact phantom case: the Saturday
 		// 00:00 sync only had Thursday's close and wrote it dated Saturday.
 		c := &staleStubConnector{asOf: utcDay(2026, 7, 30)}
 		if r := staleBalanceSkipReason(c, saturday); r == "" {

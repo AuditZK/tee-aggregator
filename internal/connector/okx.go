@@ -25,9 +25,8 @@ import (
 // connect form does not ask, so the connector probes: the first domain that
 // recognises the key is pinned for the lifetime of the connector. The cost is
 // one refused request per region skipped, once per connector instance, i.e.
-// once per sync for a non-global account. Observed 2026-08-29: a French
-// signup's OKX Europe key was refused three times on the global domain and
-// reported to them as bad credentials.
+// once per sync for a non-global account. Without the probe an OKX Europe key
+// is refused on the global domain and reported as bad credentials.
 var okxRegionalHosts = []string{
 	"https://www.okx.com", // global
 	"https://eea.okx.com", // OKX Europe: accounts registered on my.okx.com

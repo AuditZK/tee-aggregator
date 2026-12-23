@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -303,7 +304,7 @@ func TestPolymarketDailyRows(t *testing.T) {
 	}
 	now := polymarketDay(6).Add(9 * time.Hour)
 
-	rows, err := polymarketDailyRows(flows, points, time.Time{}, now)
+	rows, err := polymarketDailyRows(flows, points, nil, time.Time{}, now)
 	if err != nil {
 		t.Fatalf("polymarketDailyRows: %v", err)
 	}
@@ -340,7 +341,7 @@ func TestPolymarketDailyRows(t *testing.T) {
 	}
 
 	t.Run("a later start keeps the running totals", func(t *testing.T) {
-		rows, err := polymarketDailyRows(flows, points, polymarketDay(5).Add(3*time.Hour), now)
+		rows, err := polymarketDailyRows(flows, points, nil, polymarketDay(5).Add(3*time.Hour), now)
 		if err != nil {
 			t.Fatalf("polymarketDailyRows: %v", err)
 		}
@@ -349,15 +350,109 @@ func TestPolymarketDailyRows(t *testing.T) {
 		}
 	})
 	t.Run("an empty wallet has no history", func(t *testing.T) {
-		rows, err := polymarketDailyRows(nil, nil, time.Time{}, now)
+		rows, err := polymarketDailyRows(nil, nil, nil, time.Time{}, now)
 		if err != nil || rows != nil {
 			t.Fatalf("rows, err = %v, %v", rows, err)
 		}
 	})
 	t.Run("a day below zero fails the whole history", func(t *testing.T) {
 		deep := []polymarketPnL{{Timestamp: polymarketDay(3).Unix(), Economic: f64(-5000)}}
-		if _, err := polymarketDailyRows(flows, deep, time.Time{}, now); !errors.Is(err, ErrPolymarketUnreconciled) {
+		if _, err := polymarketDailyRows(flows, deep, nil, time.Time{}, now); !errors.Is(err, ErrPolymarketUnreconciled) {
 			t.Fatalf("error = %v, want ErrPolymarketUnreconciled", err)
+		}
+	})
+}
+
+func TestPolymarketDailyRows_RebatesReadAsNegativeFees(t *testing.T) {
+	points := []polymarketPnL{
+		{Timestamp: polymarketDay(2).Unix(), Economic: f64(0), Fees: f64(-2)},
+		// Charges up by 1, a refund of 0.5 and rebates of 4 and 0.5.
+		{Timestamp: polymarketDay(3).Unix(), Economic: f64(3), Fees: f64(-3), FeesRefunded: f64(0.5), MakerRebate: f64(4), TakerRebate: f64(0.5)},
+		{Timestamp: polymarketDay(4).Unix(), Economic: f64(3), Fees: f64(-3), FeesRefunded: f64(0.5), MakerRebate: f64(4), TakerRebate: f64(0.5)},
+	}
+	flows := []polymarketFlow{{at: polymarketDay(1).Add(time.Hour), amount: 100}}
+
+	rows, err := polymarketDailyRows(flows, points, nil, time.Time{}, polymarketDay(4))
+	if err != nil {
+		t.Fatalf("polymarketDailyRows: %v", err)
+	}
+	want := map[int]float64{2: 2, 3: -4, 4: 0}
+	if len(rows) != len(want) {
+		t.Fatalf("got %d rows, want %d", len(rows), len(want))
+	}
+	for _, r := range rows {
+		if w := want[r.Date.Day()]; !approxEq(r.TotalFees, w) {
+			t.Errorf("day %d fees = %v, want %v", r.Date.Day(), r.TotalFees, w)
+		}
+	}
+}
+
+func TestPolymarketGetNetTradingFees(t *testing.T) {
+	since := polymarketDay(4)
+	hour := func(h int) int64 { return since.Add(time.Duration(h) * time.Hour).Unix() }
+	series := `{"data":{"points":[
+		{"timestamp":` + strconv.FormatInt(hour(-1), 10) + `,"fees":-1,"maker_rebate":2},
+		{"timestamp":` + strconv.FormatInt(hour(0), 10) + `,"fees":-1.5,"maker_rebate":3},
+		{"timestamp":` + strconv.FormatInt(hour(23), 10) + `,"fees":-2,"maker_rebate":9},
+		{"timestamp":` + strconv.FormatInt(hour(24), 10) + `,"fees":-2.25,"maker_rebate":10,"fees_refunded":0.25}
+	]}}`
+
+	cases := []struct {
+		name               string
+		until              time.Time
+		interval, fidelity string
+		want               float64
+	}{
+		{"a day on the hourly grid", since.Add(24*time.Hour + 5*time.Minute), "1w", "1h", -6.5},
+		{"a mark short of the window end", since.Add(23*time.Hour + 30*time.Minute), "1w", "1h", -5.5},
+		{"a catch-up over two weeks", since.Add(14 * 24 * time.Hour), "1m", "1h", -6.5},
+		{"a catch-up past a month", since.Add(40 * 24 * time.Hour), "max", "1d", -6.5},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if r.URL.Path != "/user-pnl" || q.Get("user") != polymarketTestWallet ||
+					q.Get("interval") != tc.interval || q.Get("fidelity") != tc.fidelity {
+					t.Errorf("request %s?%s, want interval %s at fidelity %s", r.URL.Path, r.URL.RawQuery, tc.interval, tc.fidelity)
+				}
+				_, _ = w.Write([]byte(series))
+			}))
+			defer srv.Close()
+			p := NewPolymarket(&Credentials{APIKey: polymarketTestWallet})
+			p.baseURL = srv.URL
+			got, err := p.GetNetTradingFees(context.Background(), since, tc.until)
+			if err != nil {
+				t.Fatalf("GetNetTradingFees: %v", err)
+			}
+			if !approxEq(got, tc.want) {
+				t.Errorf("fees = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("a wallet younger than the window paid from zero", func(t *testing.T) {
+		got, err := polymarketFeesBetween([]polymarketPnL{
+			{Timestamp: hour(5), Fees: f64(-1), MakerRebate: f64(0.25)},
+		}, since, since.Add(24*time.Hour))
+		if err != nil || !approxEq(got, 0.75) {
+			t.Fatalf("fees, err = %v, %v, want 0.75", got, err)
+		}
+	})
+	t.Run("a wallet without a mark paid nothing", func(t *testing.T) {
+		got, err := polymarketFeesBetween(nil, since, since.Add(24*time.Hour))
+		if err != nil || got != 0 {
+			t.Fatalf("fees, err = %v, %v, want 0", got, err)
+		}
+	})
+	t.Run("charges the venue cannot state fail the read", func(t *testing.T) {
+		for _, pts := range [][]polymarketPnL{
+			{{Timestamp: hour(0), Fees: f64(-1)}, {Timestamp: hour(24)}},
+			{{Timestamp: hour(0)}, {Timestamp: hour(24), Fees: f64(-1)}},
+		} {
+			if got, err := polymarketFeesBetween(pts, since, since.Add(24*time.Hour)); err == nil {
+				t.Errorf("fees %v stated from %+v", got, pts)
+			}
 		}
 	})
 }
@@ -365,13 +460,41 @@ func TestPolymarketDailyRows(t *testing.T) {
 func TestPolymarketGetHistoricalSnapshots(t *testing.T) {
 	start := truncUTCDay(time.Now().UTC()).Add(-72 * time.Hour)
 	stamp := func(d time.Duration) string { return polymarketEpoch(start.Add(d)) }
-	p, _ := polymarketServer(t, map[string]string{
-		"/activity": `{"data":[{"timestamp":` + stamp(-time.Hour) + `,"type":"DEPOSIT","usdc_size":100}],"pagination":{"next_cursor":null}}`,
-		"/user-pnl": `{"data":{"points":[
-			{"timestamp":` + stamp(24*time.Hour) + `,"economic_pnl":8,"unrealized_pnl":2,"volume_usdc":50,"trade_count":3}
-		]}}`,
-	})
-	rows, err := p.GetHistoricalSnapshots(context.Background(), time.Time{})
+	flows := `{"data":[{"timestamp":` + stamp(-time.Hour) + `,"type":"DEPOSIT","usdc_size":100}],"pagination":{"next_cursor":null}}`
+	ledger := `{"data":[
+		{"timestamp":` + stamp(-time.Hour) + `,"type":"DEPOSIT","usdc_size":100},
+		{"timestamp":` + stamp(2*time.Hour) + `,"type":"TRADE","side":"BUY","size":10,"usdc_size":4,"price":0.4,"slug":"rain","outcome":"Yes"},
+		{"timestamp":` + stamp(5*time.Hour) + `,"type":"TRADE","side":"SELL","size":5,"usdc_size":2.5,"price":0.5,"slug":"rain","outcome":"Yes"},
+		{"timestamp":` + stamp(26*time.Hour) + `,"type":"TRADE","side":"BUY","size":4,"usdc_size":1,"price":0.25,"slug":"rain","outcome":"No"},
+		{"timestamp":` + stamp(30*time.Hour) + `,"type":"REDEEM","size":5,"usdc_size":3,"slug":"rain"}
+	],"pagination":{"next_cursor":null}}`
+	series := `{"data":{"points":[
+		{"timestamp":` + stamp(24*time.Hour) + `,"economic_pnl":8,"unrealized_pnl":2,"volume_usdc":50,"trade_count":3}
+	]}}`
+	serve := func(t *testing.T, tradeFeed bool) *Polymarket {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/user-pnl":
+				_, _ = w.Write([]byte(series))
+			case r.URL.Path == "/activity" && r.URL.Query().Get("type") == polymarketLedgerTypes:
+				if !tradeFeed {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte(ledger))
+			case r.URL.Path == "/activity":
+				_, _ = w.Write([]byte(flows))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		p := NewPolymarket(&Credentials{APIKey: polymarketTestWallet})
+		p.baseURL = srv.URL
+		return p
+	}
+
+	rows, err := serve(t, true).GetHistoricalSnapshots(context.Background(), time.Time{})
 	if err != nil {
 		t.Fatalf("GetHistoricalSnapshots: %v", err)
 	}
@@ -381,10 +504,124 @@ func TestPolymarketGetHistoricalSnapshots(t *testing.T) {
 	if !rows[0].Date.Equal(start) || !approxEq(rows[0].TotalEquity, 100) || !approxEq(rows[0].Deposits, 100) {
 		t.Errorf("first row = %+v", rows[0])
 	}
-	if !approxEq(rows[1].TotalEquity, 108) || !approxEq(rows[1].RealizedBalance, 106) || rows[1].TotalTrades != 3 {
+	if !approxEq(rows[1].TotalEquity, 108) || !approxEq(rows[1].RealizedBalance, 106) {
 		t.Errorf("second row = %+v", rows[1])
+	}
+	// The fills of the day before each row, by side, in place of the series' count.
+	if r := rows[1]; r.TotalTrades != 2 || r.LongTrades != 1 || r.ShortTrades != 1 ||
+		!approxEq(r.LongVolume, 4) || !approxEq(r.ShortVolume, 2.5) || !approxEq(r.TotalVolume, 6.5) {
+		t.Errorf("second row activity = %+v", r)
+	}
+	if r := rows[2]; r.TotalTrades != 1 || r.LongTrades != 1 || r.ShortTrades != 0 || !approxEq(r.TotalVolume, 1) {
+		t.Errorf("third row activity = %+v", r)
 	}
 	if !approxEq(rows[3].TotalEquity, 108) || rows[3].TotalTrades != 0 {
 		t.Errorf("last row = %+v, want the last mark carried with no activity", rows[3])
 	}
+	// The cash replayed to each midnight: deposit, fills and redemption.
+	for i, want := range []float64{100, 98.5, 100.5, 100.5} {
+		spot := rows[i].Breakdown[MarketSpot]
+		if spot == nil || !approxEq(spot.AvailableMargin, want) || !approxEq(spot.Equity, rows[i].TotalEquity) {
+			t.Errorf("row %d free balance = %+v, want %.2f free of %.2f", i, spot, want, rows[i].TotalEquity)
+		}
+	}
+
+	t.Run("without the fill feed the series counts stay, unsplit", func(t *testing.T) {
+		rows, err := serve(t, false).GetHistoricalSnapshots(context.Background(), time.Time{})
+		if err != nil {
+			t.Fatalf("GetHistoricalSnapshots: %v", err)
+		}
+		if r := rows[1]; r.TotalTrades != 3 || !approxEq(r.TotalVolume, 50) || r.LongTrades != 0 || r.ShortTrades != 0 {
+			t.Errorf("second row = %+v, want the series' 3 trades and no split", r)
+		}
+		for _, r := range rows {
+			if r.Breakdown != nil {
+				t.Errorf("row %s states a free balance %+v without the feed", r.Date.Format("2006-01-02"), r.Breakdown)
+			}
+		}
+	})
+}
+
+func TestPolymarketLedgerStampFree(t *testing.T) {
+	day := time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) int64 { return day.Add(d).Unix() }
+	rowsAt := func(equities ...float64) []*HistoricalSnapshot {
+		out := make([]*HistoricalSnapshot, len(equities))
+		for i, eq := range equities {
+			out[i] = &HistoricalSnapshot{Date: day.Add(time.Duration(i) * 24 * time.Hour), TotalEquity: eq}
+		}
+		return out
+	}
+	ledgerOf := func(rows ...polymarketActivity) *polymarketLedger {
+		l := &polymarketLedger{}
+		for _, r := range rows {
+			l.add(r)
+		}
+		return l
+	}
+	free := func(rows []*HistoricalSnapshot) []float64 {
+		out := make([]float64, len(rows))
+		for i, r := range rows {
+			out[i] = -1
+			if spot := r.Breakdown[MarketSpot]; spot != nil {
+				out[i] = spot.AvailableMargin
+			}
+		}
+		return out
+	}
+	deposit := polymarketActivity{Timestamp: at(-time.Hour), Type: "DEPOSIT", USDCSize: 50}
+	buy := polymarketActivity{Timestamp: at(time.Hour), Type: "TRADE", Side: "BUY", USDCSize: 20}
+
+	t.Run("signs every movement and counts one at midnight in that midnight's row", func(t *testing.T) {
+		rows := rowsAt(50, 52, 52)
+		ledgerOf(deposit, buy,
+			polymarketActivity{Timestamp: at(24 * time.Hour), Type: "REDEEM", USDCSize: 12},
+			polymarketActivity{Timestamp: at(30 * time.Hour), Type: "MAKER_REBATE", USDCSize: 1},
+			polymarketActivity{Timestamp: at(31 * time.Hour), Type: "SPLIT", USDCSize: 4},
+			polymarketActivity{Timestamp: at(32 * time.Hour), Type: "TIP", Side: "OUT", USDCSize: 2},
+		).stampFree(rows)
+		if got := free(rows); !approxEq(got[0], 50) || !approxEq(got[1], 42) || !approxEq(got[2], 37) {
+			t.Errorf("free = %v, want [50 42 37]", got)
+		}
+	})
+
+	t.Run("a row it cannot sign leaves that midnight and the later ones unstated", func(t *testing.T) {
+		for _, odd := range []polymarketActivity{
+			{Timestamp: at(30 * time.Hour), Type: "CONVERSION", USDCSize: 3},
+			{Timestamp: at(30 * time.Hour), Type: "TRADE", Side: "BUY", USDCSize: 3, IsCombo: true},
+			{Timestamp: at(30 * time.Hour), Type: "TRADE", Side: "", USDCSize: 3},
+		} {
+			rows := rowsAt(50, 52, 52)
+			ledgerOf(deposit, buy, odd).stampFree(rows)
+			if got := free(rows); !approxEq(got[0], 50) || !approxEq(got[1], 30) || got[2] != -1 {
+				t.Errorf("%s: free = %v, want [50 30 unstated]", odd.Type, got)
+			}
+		}
+	})
+
+	t.Run("cash beyond the equity means a missing move: nothing is stated", func(t *testing.T) {
+		rows := rowsAt(50, 52, 52)
+		ledgerOf(deposit, buy, polymarketActivity{Timestamp: at(30 * time.Hour), Type: "REDEEM", USDCSize: 60}).stampFree(rows)
+		for i, f := range free(rows) {
+			if f != -1 {
+				t.Errorf("row %d states %v free, want none", i, f)
+			}
+		}
+	})
+
+	t.Run("a settlement between the mark and midnight is clamped to the equity", func(t *testing.T) {
+		rows := rowsAt(50, 52)
+		ledgerOf(deposit, polymarketActivity{Timestamp: at(23 * time.Hour), Type: "REDEEM", USDCSize: 4}).stampFree(rows)
+		if got := free(rows); !approxEq(got[1], 52) {
+			t.Errorf("free = %v, want the second row clamped to its 52 of equity", got)
+		}
+	})
+
+	t.Run("no ledger, no free balance", func(t *testing.T) {
+		rows := rowsAt(50)
+		(*polymarketLedger)(nil).stampFree(rows)
+		if rows[0].Breakdown != nil {
+			t.Errorf("breakdown = %+v, want none", rows[0].Breakdown)
+		}
+	})
 }

@@ -16,21 +16,21 @@ func dustDay(d, ex string, equity, deposits float64) *repository.Snapshot {
 // funding: the series (and the period) start on the funding day.
 func TestDropLeadingDustDays_StartsOnTheFundingDay(t *testing.T) {
 	snaps := []*repository.Snapshot{
-		dustDay("2026-06-17", "bybit", 0.0000969, 0),
-		dustDay("2026-06-18", "bybit", 0.0000969, 0),
-		dustDay("2026-06-19", "bybit", 0.0000969, 0),
-		dustDay("2026-06-20", "bybit", 11115.84, 11000),
-		dustDay("2026-06-21", "bybit", 11122.18, 0),
+		dustDay("2031-03-10", "bybit", 0.00004213, 0),
+		dustDay("2031-03-11", "bybit", 0.00004213, 0),
+		dustDay("2031-03-12", "bybit", 0.00004213, 0),
+		dustDay("2031-03-13", "bybit", 5042.5, 5000),
+		dustDay("2031-03-14", "bybit", 5051.25, 0),
 	}
 	kept := dropLeadingDustDays(snaps)
-	if len(kept) != 2 || kept[0].Timestamp.Format("2006-01-02") != "2026-06-20" {
-		t.Fatalf("want the series to start on 2026-06-20 with 2 snapshots, got %d starting %v", len(kept), kept[0].Timestamp)
+	if len(kept) != 2 || kept[0].Timestamp.Format("2006-01-02") != "2031-03-13" {
+		t.Fatalf("want the series to start on 2031-03-13 with 2 snapshots, got %d starting %v", len(kept), kept[0].Timestamp)
 	}
 	returns := convertSnapshotsToDailyReturns(kept)
-	if len(returns) != 1 || returns[0].date != "2026-06-21" {
-		t.Fatalf("want one return dated 2026-06-21, got %+v", returns)
+	if len(returns) != 1 || returns[0].date != "2031-03-14" {
+		t.Fatalf("want one return dated 2031-03-14, got %+v", returns)
 	}
-	want := (11122.18 - 11115.84) / 11115.84
+	want := (5051.25 - 5042.5) / 5042.5
 	if !near(returns[0].netReturn, want, 1e-12) {
 		t.Fatalf("first return: got %v want %v", returns[0].netReturn, want)
 	}
@@ -52,10 +52,10 @@ func TestDropLeadingDustDays_SumsConnectionsPerDay(t *testing.T) {
 
 // A material cash flow marks the account's real inception even if the close
 // is still small; a dust inception deposit (a rebuilt first row booking its
-// own $0.0000969 as a deposit) does not.
+// own dust balance as a deposit) does not.
 func TestDropLeadingDustDays_MaterialCashFlowIsInception(t *testing.T) {
 	snaps := []*repository.Snapshot{
-		dustDay("2026-01-01", "a", 0.0000969, 0.0000969),
+		dustDay("2026-01-01", "a", 0.00004213, 0.00004213),
 		dustDay("2026-01-02", "a", 0.9, 5),
 		dustDay("2026-01-03", "a", 200, 199),
 	}

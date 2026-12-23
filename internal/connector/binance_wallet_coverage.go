@@ -30,7 +30,7 @@ const (
 	binanceUnmeasuredFloorUSD = 10
 	binanceUnmeasuredShare    = 0.005
 	// The read wallets disagree with the equity above max($25, 1%). The
-	// known benign gaps sit well under 1%: the Portfolio Margin pool read as
+	// known benign gaps sit well under 1%: a Portfolio Margin pool kept at
 	// actualEquity runs about 0.15% under Binance's valuation, spot dust no
 	// ticker prices, and the seconds between the reads.
 	binanceMismatchFloorUSD = 25
@@ -47,11 +47,13 @@ const (
 var binanceWalletRead = map[string]bool{
 	"spot":           true,
 	"crossmargin":    true,
-	"crossmarginpm":  true,
+	"crossmarginpm":  true, // "(PM)": a wallet of a Portfolio Margin pool
 	"isolatedmargin": true,
 	"usdmfutures":    true, // "USDⓈ-M Futures": the Ⓢ is not ASCII
+	"usdmfuturespm":  true,
 	"usdsmfutures":   true,
 	"coinmfutures":   true,
+	"coinmfuturespm": true,
 	// Binance's Earn wallet holds more than Simple Earn (staking, dual
 	// investment); the part GetBalance does not read shows as a mismatch,
 	// not as an unread wallet.

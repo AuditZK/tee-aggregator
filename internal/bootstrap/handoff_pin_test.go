@@ -181,9 +181,11 @@ func TestFetchMasterKey_RejectsMissingFingerprint(t *testing.T) {
 }
 
 // TestFetchMasterKey_HandoffWithPinnedClient_HappyPath is the positive
-// counterpart to the rejection tests: when the operator provides the
-// correct fingerprint, the handoff completes end-to-end. Proves the
-// pinning helper is wired correctly into FetchMasterKey.
+// counterpart to the rejection tests: with the correct fingerprint the TLS
+// session is established and the request reaches the handoff server, which
+// answers at the application layer. The server refuses at its attestation
+// step (raw SEV-SNP verification is not implemented), so the expected outcome
+// is an HTTP 403, never a TLS error.
 func TestFetchMasterKey_HandoffWithPinnedClient_HappyPath(t *testing.T) {
 	opPub, opPriv, _ := ed25519.GenerateKey(rand.Reader)
 	restore := SetOperatorPubkeyForTest(encodeOperatorPubkeyForTest(opPub))
@@ -209,7 +211,7 @@ func TestFetchMasterKey_HandoffWithPinnedClient_HappyPath(t *testing.T) {
 	sum := sha256.Sum256(leaf.Raw)
 	fp := hex.EncodeToString(sum[:])
 
-	got, err := FetchMasterKey(context.Background(), HandoffClientOptions{
+	_, err := FetchMasterKey(context.Background(), HandoffClientOptions{
 		PeerURL:         httpSrv.URL,
 		SignedAllowlist: signedAllowlist,
 		AttestationSvc: &fakeAttestationSvc{
@@ -226,11 +228,11 @@ func TestFetchMasterKey_HandoffWithPinnedClient_HappyPath(t *testing.T) {
 		ClientVersion:      "pin-happy-path",
 		PeerTLSFingerprint: fp,
 	})
-	if err != nil {
-		t.Fatalf("FetchMasterKey with correct pin: %v", err)
+	if err == nil {
+		t.Fatal("handoff served on flag-only attestation")
 	}
-	if !bytes.Equal(got, masterKey) {
-		t.Fatalf("master key mismatch:\nwant=%x\ngot =%x", masterKey, got)
+	if !strings.Contains(err.Error(), "status=403") || !strings.Contains(err.Error(), "attestation rejected") {
+		t.Fatalf("FetchMasterKey with correct pin = %v, want the server's 403 past the TLS pin", err)
 	}
 }
 

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -23,6 +25,8 @@ import (
 const (
 	minTWRBaseUSD      = 1.0
 	flowDominanceRatio = 10.0
+	// A deposit moved the equity when the close shifted by this share of it.
+	unmovedEquityShare = 0.10
 )
 
 // withdrawalsAtOpen lists the venues whose daily close already excludes the
@@ -35,15 +39,26 @@ var withdrawalsAtOpen = map[string]bool{"ibkr": true}
 type ReportService struct {
 	metricsSvc       *MetricsService
 	snapshotRepo     *repository.SnapshotRepo
-	connSvc          *ConnectionService
+	connSvc          reportConnections
 	signedReportRepo *repository.SignedReportRepo
 	signer           *signing.ReportSigner
 	benchmarkSvc     *BenchmarkService
 	logger           *zap.Logger
 }
 
+// reportConnections is what a report reads about the connections behind it.
+type reportConnections interface {
+	GetExchangeMetadata(ctx context.Context, userUID string) ([]*ExchangeMetadata, error)
+	ConnectionDays(ctx context.Context, userUID string) (map[string]time.Time, error)
+	WalletVenueOwnership(ctx context.Context, userUID string, scope map[string]struct{}) (map[string]string, time.Time, error)
+}
+
 // SetConnectionService configures optional exchange metadata enrichment.
 func (s *ReportService) SetConnectionService(connSvc *ConnectionService) {
+	if connSvc == nil {
+		s.connSvc = nil
+		return
+	}
 	s.connSvc = connSvc
 }
 
@@ -127,6 +142,12 @@ func marketsOf(b *repository.MarketBreakdown) []*repository.MarketMetrics {
 	}
 }
 
+// sortedKeys fixes the order floats are summed in: the last digit depends on it,
+// and the signature covers every digit.
+func sortedKeys[V any](m map[string]V) []string {
+	return slices.Sorted(maps.Keys(m))
+}
+
 // activityOf reads a day's activity off the snapshots of the connections that
 // reported that day. A connection forward-filled through a silent day has no
 // snapshot to read, so the day is stated over the ones that did report.
@@ -156,7 +177,8 @@ func activityOf(snaps map[string]*repository.Snapshot) dayActivity {
 	fees := 0.0
 	funding := 0.0
 
-	for _, snap := range snaps {
+	for _, ex := range sortedKeys(snaps) {
+		snap := snaps[ex]
 		equity += snap.TotalEquity
 		markets := marketsOf(snap.Breakdown)
 		stated := false
@@ -259,47 +281,50 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 	// time. The previous SEC-001 coarse gate was replaced by per-day
 	// labelling so that user-facing PDFs and signed reports stay byte-for-
 	// byte consistent on the equity curve.
-	snapshots, err := s.snapshotRepo.GetVerifiableByUserAndDateRange(ctx, req.UserUID, req.StartDate, req.EndDate)
+	//
+	// Rows are read past both ends of the period: they are stored on another
+	// day than the one they describe (measured_days.go).
+	snapshots, err := storedDaysUntil(ctx, s.snapshotRepo, req.UserUID, req.EndDate)
 	if err != nil {
 		return nil, fmt.Errorf("fetch snapshots: %w", err)
 	}
 
-	// Days that include at least one external-rebuilder snapshot — used to
-	// label the verifiabilityClass of each daily return (1.3+ payload).
-	externalRebuilderDays, err := s.snapshotRepo.GetExternalRebuilderDays(ctx, req.UserUID, req.StartDate, req.EndDate)
-	if err != nil {
-		// SEC-09: fail closed. Proceeding with an empty set would label
+	if err := s.markExternalRebuilds(ctx, req, snapshots); err != nil {
+		// SEC-09: fail closed. Proceeding without the marks would label
 		// rebuilder-tainted days as live/in-enclave — over-declaring
 		// verifiability on a signed report. Refuse to sign rather than emit a
 		// report whose provenance labels under-report the rebuilder taint.
 		return nil, fmt.Errorf("resolve external-rebuilder day set: %w", err)
 	}
 
+	var connectedOn map[string]time.Time
+	if s.connSvc != nil {
+		if connectedOn, err = s.connSvc.ConnectionDays(ctx, req.UserUID); err != nil {
+			// SEC-09, as above: a verified-from date earlier than the connection
+			// would claim AuditZK watched days it only read back.
+			return nil, fmt.Errorf("resolve connection days: %w", err)
+		}
+	}
+
 	snapshots = filterSnapshotsByExcludedExchanges(snapshots, req.ExcludedExchanges)
 
 	if req.Portfolio != nil {
+		// Stays are compared with the moment a row was recorded, so before it
+		// is dated by the day it describes.
 		snapshots = snapshotsInPortfolio(snapshots, req.Portfolio.Stays)
-		if externalRebuilderDays, err = s.portfolioRebuilderDays(ctx, req); err != nil {
-			// SEC-09, as above: no labels nothing backs.
-			return nil, fmt.Errorf("resolve portfolio external-rebuilder day set: %w", err)
-		}
 	}
+	snapshots = reportDays(onMeasuredDays(snapshots), req.StartDate, req.EndDate)
 
 	if len(snapshots) < 2 {
 		return nil, fmt.Errorf("insufficient data: need at least 2 snapshots, got %d", len(snapshots))
 	}
-
-	// Sort by timestamp
-	sort.Slice(snapshots, func(i, j int) bool {
-		return snapshots[i].Timestamp.Before(snapshots[j].Timestamp)
-	})
 
 	// 1b. A report in another currency is computed in it: every amount is
 	// valued at its day's rate before any return is taken.
 	ccy := reportCurrency(req.BaseCurrency)
 	var fx fxRates
 	if ccy != "USD" {
-		if fx, err = s.loadReportRates(ctx, ccy, snapshots, req.StartDate, req.EndDate); err != nil {
+		if fx, err = s.loadReportRates(ctx, ccy, snapshots, benchmarkStart(req.StartDate), req.EndDate); err != nil {
 			return nil, err
 		}
 		if snapshots, err = snapshotsInCurrency(snapshots, fx, ccy, time.Now().UTC()); err != nil {
@@ -322,7 +347,7 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 	// non-fatal: the series stays at zero, as before.
 	var benchmarkSeries map[string]float64
 	if req.Benchmark != "" && s.benchmarkSvc != nil && len(dailyReturns) > 0 {
-		series, err := s.benchmarkSvc.DailyReturnsByDateIn(ctx, req.Benchmark, req.StartDate, req.EndDate, fx, ccy)
+		series, err := s.benchmarkSvc.DailyReturnsByDateIn(ctx, req.Benchmark, benchmarkStart(req.StartDate), req.EndDate, fx, ccy)
 		if err != nil {
 			if s.logger != nil {
 				s.logger.Warn("benchmark series fetch failed, continuing without", zap.Error(err))
@@ -354,18 +379,32 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 	for _, snap := range snapshots {
 		exchangeSet[snap.Exchange] = true
 	}
+	scope := connectionScope(snapshots)
 	var exchanges []string
 	for ex := range exchangeSet {
 		exchanges = append(exchanges, ex)
 	}
 	sort.Strings(exchanges)
+	exchangeDetails, err := s.buildExchangeDetails(ctx, req.UserUID, exchanges, scope)
+	if err != nil {
+		return nil, err
+	}
+
+	// The day a period opens on is its starting point, not one of its days.
+	periodStart := metrics.PeriodStart
+	inPeriod := snapshots
+	if first := truncDay(req.StartDate); periodStart.Before(first) {
+		periodStart = first
+		inPeriod = fromDay(snapshots, first)
+	}
+	externalRebuilderDays := externallyRebuiltDays(inPeriod)
 
 	// 6. Build report input
 	input := &signing.ReportInput{
 		UserUID:          req.UserUID,
 		ReportName:       req.ReportName,
 		RiskFreeRate:     req.RiskFreeRate,
-		PeriodStart:      metrics.PeriodStart,
+		PeriodStart:      periodStart,
 		PeriodEnd:        metrics.PeriodEnd,
 		TotalReturn:      metrics.TotalReturn,
 		AnnualizedReturn: metrics.AnnualizedReturn,
@@ -382,10 +421,10 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 		BaseCurrency:     ccy,
 		BenchmarkUsed:    req.Benchmark,
 		Exchanges:        exchanges,
-		ExchangeDetails:  s.buildExchangeDetails(ctx, req.UserUID, exchanges),
+		ExchangeDetails:  exchangeDetails,
 		DailyReturns:     toSigningDailyReturns(dailyReturns, snapshots, externalRebuilderDays),
 		MonthlyReturns:   toSigningMonthlyReturns(monthlyReturns),
-		VerifiedFrom:     verifiedFromOf(snapshots, externalRebuilderDays),
+		VerifiedFrom:     verifiedFromOf(inPeriod, externalRebuilderDays, connectedOn),
 	}
 	if req.Portfolio != nil {
 		input.Portfolio = portfolioComposition(req.Portfolio)
@@ -414,16 +453,9 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 	}
 
 	// 9. Optional benchmark metrics — computed over the date-aligned series
-	// fetched in 2b (only days where both portfolio and benchmark have data).
+	// fetched in 2b, closed days included (alignWithIndex).
 	if benchmarkSeries != nil {
-		alignedPortfolio := make([]float64, 0, len(dailyReturns))
-		alignedBenchmark := make([]float64, 0, len(dailyReturns))
-		for _, dr := range dailyReturns {
-			if br, ok := benchmarkSeries[dr.date]; ok {
-				alignedPortfolio = append(alignedPortfolio, dr.netReturn)
-				alignedBenchmark = append(alignedBenchmark, br)
-			}
-		}
+		alignedPortfolio, alignedBenchmark := alignWithIndex(dailyReturns, benchmarkSeries)
 		bm, err := s.benchmarkSvc.CalculateFromSeries(alignedPortfolio, alignedBenchmark, req.Benchmark)
 		if err != nil {
 			if s.logger != nil {
@@ -504,7 +536,7 @@ func (s *ReportService) checkReportCache(ctx context.Context, req *GenerateRepor
 	}
 
 	if s.snapshotRepo != nil {
-		latestChange, err := s.snapshotRepo.GetLatestSnapshotChange(ctx, req.UserUID, req.StartDate, req.EndDate)
+		latestChange, err := s.snapshotRepo.GetLatestSnapshotChange(ctx, req.UserUID, req.StartDate.Add(-measuredDayReach), req.EndDate.Add(measuredDayReach))
 		if err != nil {
 			if s.logger != nil {
 				s.logger.Warn("snapshot freshness lookup failed", zap.Error(err))
@@ -532,8 +564,114 @@ func (s *ReportService) checkReportCache(ctx context.Context, req *GenerateRepor
 	if reportCurrency(report.BaseCurrency) != "USD" {
 		return nil
 	}
+	// The signing key is regenerated at every boot: a report signed before
+	// the last restart carries a key the attestation no longer vouches for.
+	// The row is also read back from a database the host controls, so its
+	// hash and signatures are checked again before it is served.
+	if !s.servesCachedReport(&report, req.UserUID) {
+		if s.logger != nil {
+			s.logger.Info("signed report cache bypassed: not signed by the running enclave for this user",
+				zap.String("user_uid", req.UserUID))
+		}
+		return nil
+	}
+	if !s.cachedOwnershipCurrent(ctx, req, &report, cached.CreatedAt) {
+		if s.logger != nil {
+			s.logger.Info("signed report cache bypassed: wallet ownership changed since it was signed",
+				zap.String("user_uid", req.UserUID))
+		}
+		return nil
+	}
 
 	return &report
+}
+
+// cachedOwnershipCurrent reports whether a cached report still states the
+// ownership of its wallet venues. A cached report is only ever unscoped, so
+// its scope is every connection with a snapshot in the period.
+func (s *ReportService) cachedOwnershipCurrent(ctx context.Context, req *GenerateReportRequest, report *signing.SignedReport, cachedAt time.Time) bool {
+	if !holdsWalletVenue(report) {
+		return true
+	}
+	if !signing.PayloadSignsOwnership(report.PayloadVersion) || s.connSvc == nil || s.snapshotRepo == nil {
+		return false
+	}
+	keys, err := s.snapshotRepo.GetConnectionKeysInRange(ctx, req.UserUID, req.StartDate.Add(-measuredDayReach), req.EndDate.Add(measuredDayReach))
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("report scope lookup failed", zap.Error(err))
+		}
+		return false
+	}
+	scope := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		scope[snapshotConnectionKey(k.Exchange, k.Label)] = struct{}{}
+	}
+	current, latestProof, err := s.connSvc.WalletVenueOwnership(ctx, req.UserUID, scope)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("wallet ownership lookup failed", zap.Error(err))
+		}
+		return false
+	}
+	return ownershipMatchesCache(report, cachedAt, current, latestProof)
+}
+
+// connectionScope is the set of connection keys a report's snapshots come
+// from: the connections whose ownership it vouches for.
+func connectionScope(snapshots []*repository.Snapshot) map[string]struct{} {
+	scope := make(map[string]struct{})
+	for _, snap := range snapshots {
+		scope[snapshotConnectionKey(snap.Exchange, snap.Label)] = struct{}{}
+	}
+	return scope
+}
+
+func holdsWalletVenue(report *signing.SignedReport) bool {
+	for _, v := range report.VenueOwnership() {
+		if signing.IsWalletVenue(v.Venue) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownershipMatchesCache refuses a report signed before the ownership format,
+// one older than a proof stamped since, and one whose signed venue ownership
+// differs from what the connections state now (a proof cleared, a credential
+// replaced).
+func ownershipMatchesCache(report *signing.SignedReport, cachedAt time.Time, current map[string]string, latestProof time.Time) bool {
+	if !signing.PayloadSignsOwnership(report.PayloadVersion) {
+		return !holdsWalletVenue(report)
+	}
+	if latestProof.After(cachedAt) {
+		return false
+	}
+	for _, v := range report.VenueOwnership() {
+		if !signing.IsWalletVenue(v.Venue) {
+			continue
+		}
+		now := signing.NormalizeOwnership(v.Venue, current[strings.ToLower(strings.TrimSpace(v.Venue))])
+		if now != v.Ownership {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *ReportService) servesCachedReport(report *signing.SignedReport, userUID string) bool {
+	if s.signer == nil || report.UserUID != userUID {
+		return false
+	}
+	if ok, err := signing.VerifyReportStrict(report, s.signer.PublicKey(), false); err != nil || !ok {
+		return false
+	}
+	if report.PercentReportHash != "" {
+		if ok, err := signing.VerifyPercentReport(report); err != nil || !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // cacheReport stores a signed report for deduplication.
@@ -582,7 +720,7 @@ func (s *ReportService) cacheReport(ctx context.Context, req *GenerateReportRequ
 
 // dropLeadingDustDays removes the run of days that precede the first
 // material equity. A history rebuilder that carries today's balances
-// backwards projects a stablecoin-dust residue ($0.0000969) over every day
+// backwards projects a stablecoin-dust residue, a fraction of a cent, over every day
 // before the account was funded; those days hold no capital, no trades and
 // no flows, and nothing can be measured on them. Keeping them anchors the
 // equity curve, the period start and the data-point count on a flat zero
@@ -590,7 +728,7 @@ func (s *ReportService) cacheReport(ctx context.Context, req *GenerateReportRequ
 // whose equity across connections reaches minTWRBaseUSD, or that carries a
 // cash flow of at least that much (the account's real inception). The flow
 // must be material: a rebuilt history books its first row's equity as an
-// inception deposit, so a dust first day carries a $0.0000969 "deposit"
+// inception deposit, so a dust first day carries a dust-sized "deposit"
 // that would otherwise pin the series on it. Interior runs are kept: an
 // account that blew up to dust and was refunded has a history, and the TWR
 // guards score those days. Snapshots must be sorted by timestamp.
@@ -691,17 +829,9 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 
 		// Calculate total previous equity (forward-fill for missing exchanges)
 		totalPrevEquity := 0.0
-		for _, lastEq := range knownExchanges {
-			totalPrevEquity += lastEq
-		}
-
-		if totalPrevEquity == 0 {
-			// Update known exchanges
-			for ex, snap := range dg.exchanges {
-				knownExchanges[ex] = snap.TotalEquity
-				lastSeen[ex] = dateStr
-			}
-			continue
+		carried := sortedKeys(knownExchanges)
+		for _, ex := range carried {
+			totalPrevEquity += knownExchanges[ex]
 		}
 
 		// Calculate current total, handling new exchanges as virtual deposits
@@ -711,8 +841,12 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 		dayWithdrawals := 0.0
 		openWithdrawals := 0.0
 		virtualDeposits := 0.0
+		// Deposits read off a venue's own ledger, with the balance reconciled
+		// against it (isBalanceReconciled): their money is in the equity.
+		ledgerDeposits := 0.0
 
-		for ex, lastEq := range knownExchanges {
+		for _, ex := range carried {
+			lastEq := knownExchanges[ex]
 			if snap, exists := dg.exchanges[ex]; exists {
 				// Exchange has data today
 				adjustedEquity := snap.TotalEquity - snap.Deposits + snap.Withdrawals
@@ -720,6 +854,9 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 				closeEquity += snap.TotalEquity
 				dayDeposits += math.Abs(snap.Deposits)
 				dayWithdrawals += math.Abs(snap.Withdrawals)
+				if isBalanceReconciled(snap.Exchange) {
+					ledgerDeposits += math.Abs(snap.Deposits)
+				}
 				if withdrawalsAtOpen[snap.Exchange] {
 					openWithdrawals += math.Abs(snap.Withdrawals)
 				}
@@ -738,7 +875,8 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 		}
 
 		// Check for new connection keys appearing today.
-		for ex, snap := range dg.exchanges {
+		for _, ex := range sortedKeys(dg.exchanges) {
+			snap := dg.exchanges[ex]
 			if _, known := knownExchanges[ex]; !known {
 				// New connection - treat as virtual deposit.
 				virtualDeposits += snap.TotalEquity
@@ -750,29 +888,44 @@ func convertSnapshotsToDailyReturns(snapshots []*repository.Snapshot) []dailyRet
 
 		// TWR: adjust denominator for virtual deposits
 		adjustedPrev := totalPrevEquity + virtualDeposits
-		netFlow := dayDeposits - dayWithdrawals
 
 		// Same scoring rules as the analytics daily aggregation, so a signed
 		// report and the dashboard agree on every day:
-		//   - a net inflow that accounts for the whole close is an account
-		//     (re)start, not a return — baseline reset, 0%;
 		//   - a base below minTWRBaseUSD, or gross flows dwarfing the base,
 		//     cannot attribute performance at daily granularity — 0%. A
 		//     stablecoin-dust base ($0.0001) followed by the first funding
-		//     otherwise scores the funding day at +10^8 %;
+		//     otherwise scores the funding day at +10^8 %. An account
+		//     (re)started from nothing by a deposit falls here;
 		//   - otherwise Modified Dietz: money deposited during the day was at
 		//     risk that day, so it belongs in the base. The open-only base
 		//     turns "deposit 67 onto 201 and blow the lot" into -133%, which
 		//     pins the compounded series at -100% forever. A withdrawal from
 		//     a withdrawalsAtOpen venue leaves the base the same way;
 		//   - a base left below minTWRBaseUSD by those withdrawals — 0%.
+		//
+		// A day is not reset because its net inflow covers the close: with
+		// capital at risk the day before, that is an account refilled while it
+		// lost, and scoring it 0% left only the rebounds in the return.
+		//
+		// A deposit as large as the close that left the equity where it was
+		// never reached the equity read here (booked twice, or paid into a
+		// balance outside it): read as a loss it would cost the whole deposit.
+		// Not on a ledger-reconciled venue, where such a deposit is in the
+		// equity by construction and the day was a real loss.
+		//
+		// Money at risk of which nothing is left and nothing was withdrawn is
+		// a total loss, whatever the size of the refill or of the base before.
 		base := adjustedPrev + dayDeposits - openWithdrawals
+		unledgered := dayDeposits - ledgerDeposits
 		var dayReturn float64
 		switch {
-		case netFlow > 0 && netFlow >= closeEquity:
+		case dayWithdrawals == 0 && unledgered > 0 && unledgered >= closeEquity &&
+			math.Abs(closeEquity-adjustedPrev) < unmovedEquityShare*unledgered:
 			dayReturn = 0
+		case base >= minTWRBaseUSD && closeEquity+dayWithdrawals < minTWRBaseUSD:
+			dayReturn = max((totalCurrentEquity+virtualDeposits-adjustedPrev)/base, -1)
 		case adjustedPrev >= minTWRBaseUSD && base >= minTWRBaseUSD && dayDeposits+dayWithdrawals <= flowDominanceRatio*adjustedPrev:
-			dayReturn = (totalCurrentEquity + virtualDeposits - adjustedPrev) / base
+			dayReturn = max((totalCurrentEquity+virtualDeposits-adjustedPrev)/base, -1)
 		default:
 			dayReturn = 0
 		}
@@ -848,11 +1001,20 @@ func aggregateToMonthlyReturns(daily []dailyReturn, snapshots []*repository.Snap
 		endCumulative := lastDay.cumulativeReturn
 
 		// Monthly return from cumulative ratios
+		// After a -100% day the cumulative ratio is 0/0, and a non-finite
+		// figure makes the report impossible to sign: the month is its own days.
 		var monthlyRet float64
-		if prevCumulative == 0 && endCumulative == 0 {
+		switch {
+		case prevCumulative == 0 && endCumulative == 0:
 			monthlyRet = 0
-		} else {
+		case 1+prevCumulative > 0:
 			monthlyRet = (1+endCumulative)/(1+prevCumulative) - 1
+		default:
+			growth := 1.0
+			for _, dr := range mg.returns {
+				growth *= 1 + dr.netReturn
+			}
+			monthlyRet = growth - 1
 		}
 
 		prevCumulative = endCumulative
@@ -1040,12 +1202,12 @@ func calculateDrawdownData(daily []dailyReturn) *drawdownData {
 // Per-day labelling rule (most-restrictive wins; surfaced for verifier
 // policy):
 //
-//	- "rebuilder-service" if any snapshot for the day came from the external
-//	  history-rebuilder (the day's data path briefly left the SEV-SNP
-//	  perimeter).
-//	- "in-enclave" if no rebuilder taint but at least one snapshot was
-//	  reconstructed inside the enclave (IBKR Flex etc.).
-//	- "live" if every snapshot for the day is a live daily-sync write.
+//   - "rebuilder-service" if any snapshot for the day came from the external
+//     history-rebuilder (the day's data path briefly left the SEV-SNP
+//     perimeter).
+//   - "in-enclave" if no rebuilder taint but at least one snapshot was
+//     reconstructed inside the enclave (IBKR Flex etc.).
+//   - "live" if every snapshot for the day is a live daily-sync write.
 //
 // This decision is made off the snapshot set, NOT the daily-return slice, so
 // the label reflects the underlying data even when the daily aggregation has
@@ -1143,6 +1305,8 @@ func toSigningDrawdownData(dd *drawdownData) *signing.DrawdownData {
 	}
 }
 
+// buildDefaultExchangeDetails is what a report states about its venues when
+// nothing more can be read: no KYC level, live, and a wallet venue unproven.
 func buildDefaultExchangeDetails(exchanges []string) []signing.ExchangeInfo {
 	if len(exchanges) == 0 {
 		return nil
@@ -1151,56 +1315,50 @@ func buildDefaultExchangeDetails(exchanges []string) []signing.ExchangeInfo {
 	details := make([]signing.ExchangeInfo, 0, len(exchanges))
 	for _, ex := range exchanges {
 		details = append(details, signing.ExchangeInfo{
-			Name:     ex,
-			KYCLevel: "",
-			IsPaper:  false,
+			Name:      ex,
+			KYCLevel:  "",
+			IsPaper:   false,
+			Ownership: signing.NormalizeOwnership(ex, ""),
 		})
 	}
 	return details
 }
 
-func (s *ReportService) buildExchangeDetails(ctx context.Context, userUID string, exchanges []string) []signing.ExchangeInfo {
-	defaultDetails := buildDefaultExchangeDetails(exchanges)
-	if s.connSvc == nil {
-		return defaultDetails
+// buildExchangeDetails reads each venue's metadata and ownership. scope holds
+// the connection keys whose snapshots the report is computed from.
+func (s *ReportService) buildExchangeDetails(ctx context.Context, userUID string, exchanges []string, scope map[string]struct{}) ([]signing.ExchangeInfo, error) {
+	details := buildDefaultExchangeDetails(exchanges)
+	if s.connSvc == nil || len(details) == 0 {
+		return details, nil
 	}
 
+	// The defaults sign a paper account as live, so an unread flag stops the report.
 	metadata, err := s.connSvc.GetExchangeMetadata(ctx, userUID)
 	if err != nil {
-		if s.logger != nil {
-			s.logger.Warn("failed to load exchange metadata; using defaults", zap.Error(err))
-		}
-		return defaultDetails
+		return nil, fmt.Errorf("load exchange metadata: %w", err)
 	}
-	if len(metadata) == 0 {
-		return defaultDetails
-	}
-
 	metaByExchange := make(map[string]*ExchangeMetadata, len(metadata))
 	for _, m := range metadata {
-		key := strings.ToLower(strings.TrimSpace(m.Exchange))
-		metaByExchange[key] = m
+		metaByExchange[strings.ToLower(strings.TrimSpace(m.Exchange))] = m
 	}
 
-	merged := make([]signing.ExchangeInfo, 0, len(exchanges))
-	for _, ex := range exchanges {
-		key := strings.ToLower(strings.TrimSpace(ex))
-		if md, ok := metaByExchange[key]; ok {
-			merged = append(merged, signing.ExchangeInfo{
-				Name:     ex,
-				KYCLevel: md.KYCLevel,
-				IsPaper:  md.IsPaper,
-			})
-			continue
+	ownershipByVenue, _, err := s.connSvc.WalletVenueOwnership(ctx, userUID, scope)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("failed to load wallet ownership; wallet venues signed as unproven", zap.Error(err))
 		}
-		merged = append(merged, signing.ExchangeInfo{
-			Name:     ex,
-			KYCLevel: "",
-			IsPaper:  false,
-		})
+		ownershipByVenue = nil
 	}
 
-	return merged
+	for i := range details {
+		key := strings.ToLower(strings.TrimSpace(details[i].Name))
+		if md, ok := metaByExchange[key]; ok {
+			details[i].KYCLevel = md.KYCLevel
+			details[i].IsPaper = md.IsPaper
+		}
+		details[i].Ownership = signing.NormalizeOwnership(details[i].Name, ownershipByVenue[key])
+	}
+	return details, nil
 }
 
 // VerifySignature checks if a report signature is valid. Uses the enclave's

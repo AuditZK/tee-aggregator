@@ -7,6 +7,7 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -159,12 +160,19 @@ func (k *Kraken) GetBalance(ctx context.Context) (*Balance, error) {
 	// Spot margin. /Balance lists the assets but knows nothing about open
 	// margin positions, so a trader long on margin read an equity that ignored
 	// their unrealized P&L and a "free margin" equal to the whole wallet.
-	// TradeBalance carries both (same Query Funds permission). Best-effort:
-	// an account with margin disabled, or a transient failure, keeps the
-	// spot-only figures rather than failing the sync.
+	// TradeBalance carries both (same Query Funds permission). A key refused
+	// TradeBalance keeps the spot-only figures; any other failure fails the
+	// read, since an equity without the open positions' P&L would be written.
 	unrealized, marginUsed := 0.0, 0.0
-	if tb, terr := k.fetchTradeBalance(ctx); terr == nil {
+	tb, terr := k.fetchTradeBalance(ctx)
+	switch {
+	case terr == nil:
 		unrealized, marginUsed = tb.unrealizedPnL, tb.marginUsed
+	case strings.Contains(terr.Error(), "EGeneral:Permission denied"):
+	case errors.Is(terr, ErrTransient), strings.Contains(terr.Error(), "EAPI:Rate limit"), strings.Contains(terr.Error(), "EService:"):
+		return nil, fmt.Errorf("%w: read kraken trade balance: %w", ErrTransient, terr)
+	default:
+		return nil, fmt.Errorf("read kraken trade balance: %w", terr)
 	}
 
 	return &Balance{

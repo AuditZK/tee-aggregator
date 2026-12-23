@@ -46,8 +46,8 @@ func (f *okxFakeRouter) connector() *OKX {
 // OKX implements the optional prober; the compiler is the one that should say
 // so, not a runtime 501 discovered during an incident.
 const okxProbePortfolioBalance = `{"code":"0","data":[{` +
-	`"totalEq":"25431.17","isoEq":"0","adjEq":"24876.52","availEq":"23712.08","ordFroz":"0",` +
-	`"imr":"1318.64","mmr":"436.21","mgnRatio":"53.87","upl":"-112.73","uTime":"1757548800000","details":[` +
-	`{"ccy":"BTC","eq":"0.2013","eqUsd":"21883.88","cashBal":"0.2013","availBal":"0.2013","availEq":"0.2013","frozenBal":"0","isoEq":"0","upl":"0","imr":"","mmr":""},` +
-	`{"ccy":"USDC","eq":"3547.29","eqUsd":"3547.29","cashBal":"3547.29","availBal":"3547.29","availEq":"3547.29","frozenBal":"0","isoEq":"0","upl":"0","imr":"","mmr":""}` +
+	`"totalEq":"48000.00","isoEq":"0","adjEq":"47000.00","availEq":"44900.00","ordFroz":"0",` +
+	`"imr":"2500.00","mmr":"800.00","mgnRatio":"58.75","upl":"-250.00","uTime":"1773100800000","details":[` +
+	`{"ccy":"BTC","eq":"0.4000","eqUsd":"40000.00","cashBal":"0.4000","availBal":"0.4000","availEq":"0.4000","frozenBal":"0","isoEq":"0","upl":"0","imr":"","mmr":""},` +
+	`{"ccy":"USDC","eq":"8000.00","eqUsd":"8000.00","cashBal":"8000.00","availBal":"8000.00","availEq":"8000.00","frozenBal":"0","isoEq":"0","upl":"0","imr":"","mmr":""}` +
 	`]}]}`

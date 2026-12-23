@@ -10,8 +10,8 @@ import (
 	"testing"
 )
 
-// TestHyperliquidGetBalance_SpotHold locks the collateral double-count fix
-// (incident 2026-05-24). Spot USDC reserved as perp margin (`hold`) is already
+// TestHyperliquidGetBalance_SpotHold locks the collateral double-count fix.
+// Spot USDC reserved as perp margin (`hold`) is already
 // inside marginSummary.accountValue, so only the unreserved portion
 // (total − hold) may be folded into equity. CONN-06 flagged that the
 // hold-absent case (pure-spot users, or a payload omitting the field) had no

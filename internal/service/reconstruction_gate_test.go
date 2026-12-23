@@ -1,6 +1,7 @@
 package service
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -156,13 +157,13 @@ func TestContradictedDay_IgnoresRowsTheExternalRebuilderWrote(t *testing.T) {
 // at their own date's rate.
 func ibkrLaggedDays() (rebuilt, stored []*repository.Snapshot) {
 	rebuilt = []*repository.Snapshot{
-		storedRow("2026-08-27", 16452.76*1.1650, "EUR", 1.1650),
-		storedRow("2026-08-28", 16663.29*1.1656, "EUR", 1.1656),
+		storedRow("2026-08-27", 10400.50*1.1650, "EUR", 1.1650),
+		storedRow("2026-08-28", 10533.58*1.1656, "EUR", 1.1656),
 		storedRow("2026-08-31", 16357.00*1.1589, "EUR", 1.1589),
 	}
 	stored = []*repository.Snapshot{
-		storedRow("2026-08-28", 16452.76*1.1656, "EUR", 1.1656),
-		storedRow("2026-08-31", 16663.29*1.1589, "EUR", 1.1589),
+		storedRow("2026-08-28", 10400.50*1.1656, "EUR", 1.1656),
+		storedRow("2026-08-31", 10533.58*1.1589, "EUR", 1.1589),
 	}
 	return rebuilt, stored
 }
@@ -189,7 +190,7 @@ func TestContradictedDayOf_DayBeforeIsByDate(t *testing.T) {
 // A row a former reconstruction wrote holds its own date's close: still a match.
 func TestContradictedDayOf_RowHoldingItsOwnStatementStillReproduces(t *testing.T) {
 	rebuilt, _ := ibkrLaggedDays()
-	stored := []*repository.Snapshot{storedRow("2026-08-28", 16663.29*1.1656, "EUR", 1.1656)}
+	stored := []*repository.Snapshot{storedRow("2026-08-28", 10533.58*1.1656, "EUR", 1.1656)}
 	if _, _, bad := contradictedDayOf(rebuilt, stored, true); bad {
 		t.Fatal("a day holding its own statement was rejected")
 	}
@@ -203,7 +204,7 @@ func TestContradictedDayOf_LagStillRejectsAnotherAccount(t *testing.T) {
 	if _, _, bad := contradictedDayOf(rebuilt, other, true); !bad {
 		t.Fatal("a day matching neither statement passed")
 	}
-	twoBack := []*repository.Snapshot{storedRow("2026-08-31", 16452.76*1.1589, "EUR", 1.1589)}
+	twoBack := []*repository.Snapshot{storedRow("2026-08-31", 10400.50*1.1589, "EUR", 1.1589)}
 	if _, _, bad := contradictedDayOf(rebuilt, twoBack, true); !bad {
 		t.Fatal("a day holding the statement two days back passed")
 	}
@@ -212,8 +213,8 @@ func TestContradictedDayOf_LagStillRejectsAnotherAccount(t *testing.T) {
 // Stated in the same currency, two rows are compared in it: Friday's close
 // converted at Monday's rate is still Friday's close.
 func TestContradictedDayOf_ComparesInTheStampedCurrency(t *testing.T) {
-	rebuilt := []*repository.Snapshot{storedRow("2026-08-28", 16663.29*1.1656, "EUR", 1.1656)}
-	stored := []*repository.Snapshot{storedRow("2026-08-28", 16663.29*1.1589, "EUR", 1.1589)}
+	rebuilt := []*repository.Snapshot{storedRow("2026-08-28", 10533.58*1.1656, "EUR", 1.1656)}
+	stored := []*repository.Snapshot{storedRow("2026-08-28", 10533.58*1.1589, "EUR", 1.1589)}
 	if _, _, bad := contradictedDayOf(rebuilt, stored, false); bad {
 		t.Fatal("one EUR balance at two rates was read as two accounts")
 	}
@@ -222,5 +223,37 @@ func TestContradictedDayOf_ComparesInTheStampedCurrency(t *testing.T) {
 func TestLiveHoldsPreviousStatementIsIBKROnly(t *testing.T) {
 	if !liveHoldsPreviousStatement("IBKR") || liveHoldsPreviousStatement("ctrader") || liveHoldsPreviousStatement("bybit") {
 		t.Fatal("the lag applies to IBKR and nothing else")
+	}
+}
+
+// The cut behind the admin reconstruction (keepLiveDays), without a database:
+// the first live day is the first funded row carrying neither reconstructed
+// flag, and every rebuilt day from it on goes.
+func TestCutAtFirstLiveDay(t *testing.T) {
+	d := func(n int) time.Time { return time.Date(2026, 10, 20+n, 0, 0, 0, 0, time.UTC) }
+	stored := []*repository.Snapshot{
+		{Timestamp: d(0), TotalEquity: 1000, FromExternalRebuilder: true},
+		{Timestamp: d(1), TotalEquity: 1000, IsHistorical: true},
+		{Timestamp: d(2), TotalEquity: 0}, // degenerate live row, not a witness
+		{Timestamp: d(3), TotalEquity: 2000},
+		{Timestamp: d(5), TotalEquity: 2000},
+	}
+	rebuilt := []*repository.Snapshot{
+		reconstructed(d(1), 1100), reconstructed(d(2), 1100),
+		reconstructed(d(3), 2003), reconstructed(d(4), 2000), reconstructed(d(5).Add(time.Hour), 1997),
+	}
+	c := cutAtFirstLiveDay(rebuilt, stored)
+	if !c.firstLive.Equal(d(3)) {
+		t.Fatalf("first live day %v, want %v", c.firstLive, d(3))
+	}
+	if len(c.kept) != 2 || c.dropped != 3 || c.overLive != 2 {
+		t.Fatalf("kept %d dropped %d over live %d, want 2 / 3 / 2", len(c.kept), c.dropped, c.overLive)
+	}
+	if math.Abs(c.maxGap-0.0015) > 1e-12 {
+		t.Fatalf("max gap %v, want 0.0015", c.maxGap)
+	}
+
+	if c := cutAtFirstLiveDay(rebuilt, stored[:3]); !c.firstLive.IsZero() || len(c.kept) != len(rebuilt) {
+		t.Fatalf("no live day stored: first %v, kept %d of %d", c.firstLive, len(c.kept), len(rebuilt))
 	}
 }

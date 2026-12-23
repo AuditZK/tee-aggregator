@@ -1,0 +1,11 @@
+{
+  "description": "No cash flow: the plain chained daily return.",
+  "rows": [
+    {"date": "2026-01-01", "exchange": "bybit", "label": "acct", "equity": 10000, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-02", "exchange": "bybit", "label": "acct", "equity": 10120, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-03", "exchange": "bybit", "label": "acct", "equity": 10069.4, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-04", "exchange": "bybit", "label": "acct", "equity": 10069.4, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-05", "exchange": "bybit", "label": "acct", "equity": 10220.441, "deposits": 0, "withdrawals": 0},
+    {"date": "2026-01-06", "exchange": "bybit", "label": "acct", "equity": 10118.23659, "deposits": 0, "withdrawals": 0}
+  ]
+}

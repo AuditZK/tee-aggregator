@@ -44,13 +44,19 @@ type ConnectionService struct {
 	factory    *connector.Factory
 	// postCreateSyncHook fires after EVERY successful Create. It takes the
 	// connection's first live snapshot and writes its sync_statuses row.
+	// rebuildFollows says whether postCreateRebuildHook runs after it.
 	// Nil = no-op.
-	postCreateSyncHook func(ctx context.Context, userUID, exchange, label string)
+	postCreateSyncHook func(ctx context.Context, userUID, exchange, label string, rebuildFollows bool)
 	// postCreateRebuildHook fires only when the caller opted into a history
 	// rebuild (SEC-ZK-001 / SEC-08). Nil = no-op.
 	postCreateRebuildHook func(ctx context.Context, userUID, exchange, label string)
+	// reconnectSyncHook fires after an existing connection took new
+	// credentials. Nil = no-op.
+	reconnectSyncHook func(ctx context.Context, userUID, exchange, label string)
 	// logger is optional; when nil, transient-validation warnings are silent.
 	logger *zap.Logger
+	// connectorFor stands in for factory.Create in tests. Nil = the factory.
+	connectorFor func(*connector.Credentials) (connector.Connector, error)
 }
 
 // NewConnectionService creates a new connection service
@@ -77,13 +83,15 @@ func (s *ConnectionService) SetFactory(f *connector.Factory) {
 // only sends false for mt5". The cTrader OAuth callback sends nothing at all,
 // so it defaulted to false and the whole hook was skipped: a new cTrader
 // connection had no snapshot, no sync_statuses row and no status anywhere in
-// the admin until the 00:00 UTC pass. That is exactly the cold-start incident
-// of 2026-08-04 this hook was added to fix, re-entered through a different
-// door. Taking a snapshot is not credential egress, so nothing gates it.
+// the admin until the 00:00 UTC pass. That is exactly the cold-start defect
+// this hook was added to fix, re-entered through a different door. Taking a
+// snapshot is not credential egress, so nothing gates it.
 //
 // The hook receives a fresh background context (the request context is
-// cancelled by the time the goroutine runs).
-func (s *ConnectionService) SetPostCreateSyncHook(fn func(ctx context.Context, userUID, exchange, label string)) {
+// cancelled by the time the goroutine runs), and whether the history rebuild
+// runs after it: that rebuild pings analytics once it ends, so the first
+// snapshot leaves the ping to it rather than publish a one-day history first.
+func (s *ConnectionService) SetPostCreateSyncHook(fn func(ctx context.Context, userUID, exchange, label string, rebuildFollows bool)) {
 	s.postCreateSyncHook = fn
 }
 
@@ -94,6 +102,12 @@ func (s *ConnectionService) SetPostCreateSyncHook(fn func(ctx context.Context, u
 // nightly recalibration can scope its egress the same way (SEC-08).
 func (s *ConnectionService) SetPostCreateRebuildHook(fn func(ctx context.Context, userUID, exchange, label string)) {
 	s.postCreateRebuildHook = fn
+}
+
+// SetReconnectSyncHook registers the callback that runs once an existing
+// connection took new credentials, on a fresh background context.
+func (s *ConnectionService) SetReconnectSyncHook(fn func(ctx context.Context, userUID, exchange, label string)) {
+	s.reconnectSyncHook = fn
 }
 
 // SetLogger attaches a zap logger for non-fatal diagnostic events (e.g. saving
@@ -118,7 +132,14 @@ type CreateConnectionRequest struct {
 	// toggle, or CLI `"rebuild_history": true`) — the zero value (false) means
 	// no rebuild, no plaintext exit. IBKR's in-enclave Flex rebuild is also gated
 	// by this flag for consistency, even though it stays inside the ZK perimeter.
+	// Create clears it when no import will follow.
 	RebuildHistory bool
+	// RebuildFrom is the first day of the month the rebuild starts from, zero
+	// for the rebuilder's default window. Stored only with RebuildHistory.
+	RebuildFrom time.Time
+	// Places is how many places the user's plan allows, nil when the caller's
+	// token does not state it: they are then not counted.
+	Places *int
 }
 
 // Create encrypts and stores a new exchange connection
@@ -128,7 +149,7 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 	}
 
 	normalizedExchange := normalizeExchange(req.Exchange)
-	normalizedLabel := strings.TrimSpace(req.Label)
+	normalizedLabel := ConnectionLabel(req.Exchange, req.Label)
 
 	existing, err := s.repo.GetByUserExchangeLabel(ctx, req.UserUID, normalizedExchange, normalizedLabel)
 	if err != nil && !errors.Is(err, repository.ErrNotFound) {
@@ -146,7 +167,11 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 		if isOAuthExchange(normalizedExchange) {
 			return s.reauthorizeOAuthConnection(ctx, existing, req, normalizedExchange)
 		}
-		return fmt.Errorf("%w: %s", ErrConnectionAlreadyExists, ExistingConnectionNoopMessage)
+		return s.replaceAccountScopedCredentials(ctx, existing, req, normalizedExchange)
+	}
+
+	if err := s.precheckPlace(ctx, req, normalizedExchange, normalizedLabel); err != nil {
+		return err
 	}
 
 	// The label dedup above cannot catch the same account arriving twice under
@@ -163,7 +188,7 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 	}
 
 	// Test credentials before saving — fail fast with a clear error
-	testConn, err := s.factory.Create(&connector.Credentials{
+	testConn, err := s.newConnector(&connector.Credentials{
 		Exchange:   normalizedExchange,
 		APIKey:     req.APIKey,
 		APISecret:  req.APISecret,
@@ -174,7 +199,12 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 		// nothing the caller can fix by re-entering a secret.
 		return fmt.Errorf("create connector: %w", err)
 	}
-	if err := testConn.TestConnection(ctx); err != nil {
+	s.holdToAccount(testConn, req.UserUID, normalizedExchange, normalizedLabel)
+	testErr := testConn.TestConnection(ctx)
+	if err := testErr; err != nil {
+		if unread := s.refuseUnreadAccount(ctx, testConn, req.UserUID, normalizedExchange, normalizedLabel, err); unread != nil {
+			return unread
+		}
 		// Transient upstream failures (busy report generator, rate limit, service
 		// hiccup) are NOT credential errors. Save the connection so the daily
 		// scheduler retries, and surface the deferred validation in logs.
@@ -291,14 +321,18 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 		}
 	}
 
-	if err := s.repo.Create(ctx, conn); err != nil {
+	if err := s.createInPlace(ctx, conn, req, testConn, testErr == nil); err != nil {
 		if errors.Is(err, repository.ErrAlreadyExists) {
 			return fmt.Errorf("%w: %s", ErrConnectionAlreadyExists, ExistingConnectionNoopMessage)
 		}
 		return err
 	}
 	if pinnedAccounts != "" {
-		if err := s.repo.SetBrokerAccounts(ctx, conn.ID, pinnedAccounts); err != nil && s.logger != nil {
+		err := s.repo.SetBrokerAccounts(ctx, conn.ID, pinnedAccounts)
+		if err == nil {
+			err = s.repo.RememberLabelAccounts(ctx, req.UserUID, normalizedExchange, normalizedLabel, pinnedAccounts, conn.CreatedAt)
+		}
+		if err != nil && s.logger != nil {
 			// The first statement pins it instead.
 			s.logger.Warn("pin broker accounts at connect failed",
 				zap.String("user_uid", req.UserUID),
@@ -340,6 +374,15 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 				zap.Error(err),
 			)
 		}
+		if !req.RebuildFrom.IsZero() {
+			if err := s.repo.SetRebuildFrom(ctx, conn.ID, req.RebuildFrom); err != nil && s.logger != nil {
+				s.logger.Warn("failed to persist rebuild start month; rebuilds will use the default window",
+					zap.String("user_uid", conn.UserUID),
+					zap.String("exchange", conn.Exchange),
+					zap.Error(err),
+				)
+			}
+		}
 	}
 
 	s.logConnectionCreated(conn, req.RebuildHistory)
@@ -374,7 +417,7 @@ func (s *ConnectionService) logConnectionCreated(conn *repository.ExchangeConnec
 //
 // Both hooks share ONE goroutine so their order is preserved: the snapshot the
 // sync writes is the equity anchor the rebuild dispatch reads
-// (EndEquityOverride, 2026-08-04).
+// (EndEquityOverride).
 func (s *ConnectionService) dispatchPostCreateHooks(userUID, exchange, label string, rebuild bool) {
 	runRebuild := rebuild && s.postCreateRebuildHook != nil
 	if s.postCreateSyncHook == nil && !runRebuild {
@@ -383,12 +426,18 @@ func (s *ConnectionService) dispatchPostCreateHooks(userUID, exchange, label str
 	go func() {
 		hookCtx := context.Background()
 		if s.postCreateSyncHook != nil {
-			s.postCreateSyncHook(hookCtx, userUID, exchange, label)
+			s.postCreateSyncHook(hookCtx, userUID, exchange, label, runRebuild)
 		}
 		if runRebuild {
 			s.postCreateRebuildHook(hookCtx, userUID, exchange, label)
 		}
 	}()
+}
+
+func (s *ConnectionService) dispatchReconnectHook(conn *repository.ExchangeConnection) {
+	if s.reconnectSyncHook != nil {
+		go s.reconnectSyncHook(context.Background(), conn.UserUID, conn.Exchange, conn.Label)
+	}
 }
 
 // reauthorizeOAuthConnection replaces the stored tokens of an ACTIVE OAuth
@@ -406,7 +455,7 @@ func (s *ConnectionService) reauthorizeOAuthConnection(
 	req *CreateConnectionRequest,
 	normalizedExchange string,
 ) error {
-	testConn, err := s.factory.Create(&connector.Credentials{
+	testConn, err := s.newConnector(&connector.Credentials{
 		Exchange:   normalizedExchange,
 		APIKey:     req.APIKey,
 		APISecret:  req.APISecret,
@@ -415,10 +464,14 @@ func (s *ConnectionService) reauthorizeOAuthConnection(
 	if err != nil {
 		return fmt.Errorf("create connector: %w", err)
 	}
+	s.holdToAccount(testConn, existing.UserUID, normalizedExchange, existing.Label)
 
 	if err := testConn.TestConnection(ctx); err != nil {
 		if fatal := reauthValidationOutcome(err); fatal != nil {
 			return fatal
+		}
+		if unread := s.refuseUnreadAccount(ctx, testConn, existing.UserUID, normalizedExchange, existing.Label, err); unread != nil {
+			return unread
 		}
 		if s.logger != nil {
 			s.logger.Warn("broker unreachable while re-authorizing; storing the new tokens anyway",
@@ -428,6 +481,10 @@ func (s *ConnectionService) reauthorizeOAuthConnection(
 				zap.Error(err),
 			)
 		}
+	}
+
+	if err := s.checkReauthorizedAccount(ctx, existing, normalizedExchange, testConn); err != nil {
+		return err
 	}
 
 	// E-H4: store what the connector is HOLDING. Validation can itself have
@@ -445,6 +502,9 @@ func (s *ConnectionService) reauthorizeOAuthConnection(
 		)
 	}
 
+	s.rememberCredentials(ctx, existing, normalizedExchange, hashCredentials(accessToken, refreshToken, req.Passphrase))
+	req.RebuildHistory = false
+
 	// The account behind the authorization can have changed (live vs demo);
 	// re-read the metadata rather than keeping the old row's.
 	s.CaptureExchangeMetadata(ctx, existing.ID, testConn)
@@ -457,10 +517,10 @@ func (s *ConnectionService) reauthorizeOAuthConnection(
 		)
 	}
 
-	// Take a fresh snapshot straight away: re-authorizing exists to end an
-	// outage, and the sync_statuses row it writes is what clears the failure
-	// the user came here to fix. No rebuild — nothing was newly connected.
-	s.dispatchPostCreateHooks(existing.UserUID, existing.Exchange, existing.Label, false)
+	// Re-authorizing exists to end an outage: the day it cost is measured
+	// straight away and the failure the user came here to fix is cleared.
+	// No rebuild: nothing was newly connected.
+	s.dispatchReconnectHook(existing)
 	return nil
 }
 
@@ -684,7 +744,7 @@ func (s *ConnectionService) decryptConnection(conn *repository.ExchangeConnectio
 }
 
 // GetActiveConnections returns all active connections for a user (encrypted)
-// CountConnections counts the user's connections, paused ones included.
+// CountConnections counts the user's connections, paused and deleted ones included.
 func (s *ConnectionService) CountConnections(ctx context.Context, userUID string) (int, error) {
 	return s.repo.CountByUser(ctx, userUID)
 }
@@ -751,6 +811,26 @@ func (s *ConnectionService) GetHistoryTarget(ctx context.Context, userUID, excha
 }
 
 // GetExchangeMetadata returns exchange-level metadata for active connections.
+// ConnectionDays maps each of the user's connections, by snapshotConnectionKey,
+// to the UTC day it has been watched since. A label connected again starts at
+// the connection in place, unless that one replaced another on the same broker
+// accounts soon enough (repository.ReconnectGrace).
+func (s *ConnectionService) ConnectionDays(ctx context.Context, userUID string) (map[string]time.Time, error) {
+	starts, err := s.repo.ConnectionStartsByUser(ctx, userUID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]time.Time, len(starts))
+	for _, c := range starts {
+		key := snapshotConnectionKey(c.Exchange, c.Label)
+		day := calendarDay(c.Since.UTC())
+		if prev, ok := out[key]; !ok || day.After(prev) {
+			out[key] = day
+		}
+	}
+	return out, nil
+}
+
 func (s *ConnectionService) GetExchangeMetadata(ctx context.Context, userUID string) ([]*ExchangeMetadata, error) {
 	details, err := s.repo.GetExchangeDetailsByUser(ctx, userUID)
 	if err != nil {

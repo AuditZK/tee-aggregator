@@ -27,6 +27,23 @@ const metatraderPathSessions = "/api/v1/sessions/"
 // the same rule.
 var mtServerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$`)
 
+// mtDealClockSlack is how far ahead of the clock the bridge can date a deal: it
+// guesses the server's UTC offset from the latest deal or position, and the
+// guess only comes out low for a server east of UTC.
+const mtDealClockSlack = 6 * time.Hour
+
+// mtDealsUntil is where a deal read ending at end stops. A read ending now runs
+// past it by mtDealClockSlack, since no deal dated later was made after now.
+func mtDealsUntil(end, now time.Time) time.Time {
+	if end.Before(now.Add(-time.Minute)) {
+		return end
+	}
+	if ahead := now.Add(mtDealClockSlack); ahead.After(end) {
+		return ahead
+	}
+	return end
+}
+
 // MetaTrader implements Connector for MT4/MT5 through mt-bridge service.
 type MetaTrader struct {
 	protocol string // mt4 or mt5
@@ -48,12 +65,18 @@ type MetaTrader struct {
 	reportedServer  string
 	accountType     string
 	company         string
+	currency        string
+
+	historyDiagnostics *MTHistoryDiagnostics
+	// clock replaces time.Now in tests of the reconstruction.
+	clock func() time.Time
 }
 
 // mtAccountInfo is the bridge's /account-info payload.
 type mtAccountInfo struct {
 	Balance       float64 `json:"balance"`
 	Equity        float64 `json:"equity"`
+	Credit        float64 `json:"credit"`
 	UnrealizedPnL float64 `json:"unrealized_pnl"`
 	Currency      string  `json:"currency"`
 	MarginFree    float64 `json:"margin_free"`
@@ -63,6 +86,9 @@ type mtAccountInfo struct {
 	// read by the bridge from byte 0 of the MT5 account-info frame.
 	AccountType string `json:"account_type"`
 	Company     string `json:"company"`
+	// ServerOffsetSeconds is how far the server clock runs ahead of UTC now.
+	// Nil from a bridge that does not state it.
+	ServerOffsetSeconds *int `json:"server_offset_seconds"`
 }
 
 // mtBridgeMinSecretLen is the floor CFG-005 enforces at boot; repeated here
@@ -119,6 +145,43 @@ func (m *MetaTrader) TestConnection(ctx context.Context) error {
 	return err
 }
 
+// mtAccountUnit reads the account currency as the currency every amount is
+// reported in and the factor that brings an amount to it. A cent account
+// (USC, EUC, "USD Cent") keeps its amounts in hundredths of its base currency.
+func mtAccountUnit(currency string) (string, float64) {
+	c := strings.ToUpper(strings.TrimSpace(currency))
+	switch {
+	case c == "":
+		return "USD", 1
+	case c == "USC":
+		return "USD", 0.01
+	case c == "EUC":
+		return "EUR", 0.01
+	case strings.Contains(c, "CENT"):
+		if base := strings.TrimSpace(strings.ReplaceAll(c, "CENT", "")); len(base) == 3 {
+			return base, 0.01
+		}
+	}
+	return c, 1
+}
+
+// amountScale is the factor of mtAccountUnit for this account, read from the
+// account-info frame once per connector.
+func (m *MetaTrader) amountScale(ctx context.Context) (float64, error) {
+	m.mu.Lock()
+	read, currency := m.accountInfoRead, m.currency
+	m.mu.Unlock()
+	if !read {
+		info, err := m.fetchAccountInfo(ctx)
+		if err != nil {
+			return 0, err
+		}
+		currency = info.Currency
+	}
+	_, scale := mtAccountUnit(currency)
+	return scale, nil
+}
+
 // DetectIsPaper reports a demo account. The name the holder typed is checked
 // first; when it does not say demo, the broker's own account-info is read and
 // its reported server name and account type are checked too. A failed read
@@ -171,12 +234,8 @@ func mtIsPaper(typedServer, reportedServer, accountType string) bool {
 
 // fetchAccountInfo reads /account-info and keeps the broker-reported fields.
 func (m *MetaTrader) fetchAccountInfo(ctx context.Context) (*mtAccountInfo, error) {
-	sessionID, err := m.ensureSession(ctx)
-	if err != nil {
-		return nil, err
-	}
 	var info mtAccountInfo
-	if err := m.callBridge(ctx, http.MethodGet, metatraderPathSessions+sessionID+"/account-info", nil, &info); err != nil {
+	if err := m.sessionGet(ctx, "/account-info", &info); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
@@ -184,6 +243,7 @@ func (m *MetaTrader) fetchAccountInfo(ctx context.Context) (*mtAccountInfo, erro
 	m.reportedServer = strings.TrimSpace(info.Server)
 	m.accountType = strings.TrimSpace(info.AccountType)
 	m.company = strings.TrimSpace(info.Company)
+	m.currency = info.Currency
 	m.mu.Unlock()
 	return &info, nil
 }
@@ -196,37 +256,29 @@ func (m *MetaTrader) GetBalance(ctx context.Context) (*Balance, error) {
 
 	unreal := info.UnrealizedPnL
 
-	// Parity with TS connector: when unrealized PnL is available (from position-level data),
-	// always derive equity as balance + unrealized. This avoids relying on accProfit from
-	// the binary account-info frame, which reads the wrong offset on some brokers (e.g. Exness).
+	// Equity is rebuilt from the positions' floating P&L: the frame's own profit
+	// field reads the wrong offset on some brokers. Credit stays in, as it does
+	// in the equity of a flat account.
 	var equity float64
 	if unreal != 0 {
-		equity = info.Balance + unreal
+		equity = info.Balance + info.Credit + unreal
 	} else {
 		equity = info.Equity
 	}
 
-	currency := strings.TrimSpace(info.Currency)
-	if currency == "" {
-		currency = "USD"
-	}
+	currency, scale := mtAccountUnit(info.Currency)
 
 	// Use balance (realized cash) as Available, not margin_free.
 	// margin_free = equity - margin_used and can be deeply negative on leveraged CFD accounts.
 	return &Balance{
-		Available:     info.Balance,
-		Equity:        equity,
-		UnrealizedPnL: unreal,
+		Available:     info.Balance * scale,
+		Equity:        equity * scale,
+		UnrealizedPnL: unreal * scale,
 		Currency:      currency,
 	}, nil
 }
 
 func (m *MetaTrader) GetPositions(ctx context.Context) ([]*Position, error) {
-	sessionID, err := m.ensureSession(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	var rows []struct {
 		Symbol        string  `json:"symbol"`
 		Side          string  `json:"side"`
@@ -237,7 +289,11 @@ func (m *MetaTrader) GetPositions(ctx context.Context) ([]*Position, error) {
 		Swap          float64 `json:"swap"`
 		Commission    float64 `json:"commission"`
 	}
-	if err := m.callBridge(ctx, http.MethodGet, metatraderPathSessions+sessionID+"/positions", nil, &rows); err != nil {
+	if err := m.sessionGet(ctx, "/positions", &rows); err != nil {
+		return nil, err
+	}
+	scale, err := m.amountScale(ctx)
+	if err != nil {
 		return nil, err
 	}
 
@@ -253,7 +309,7 @@ func (m *MetaTrader) GetPositions(ctx context.Context) ([]*Position, error) {
 			Size:          p.Size,
 			EntryPrice:    p.EntryPrice,
 			MarkPrice:     p.MarkPrice,
-			UnrealizedPnL: p.UnrealizedPnL + p.Swap + p.Commission,
+			UnrealizedPnL: (p.UnrealizedPnL + p.Swap + p.Commission) * scale,
 			MarketType:    MarketCFD,
 		})
 	}
@@ -262,14 +318,10 @@ func (m *MetaTrader) GetPositions(ctx context.Context) ([]*Position, error) {
 }
 
 func (m *MetaTrader) GetTrades(ctx context.Context, start, end time.Time) ([]*Trade, error) {
-	sessionID, err := m.ensureSession(ctx)
-	if err != nil {
-		return nil, err
-	}
-
+	until := mtDealsUntil(end, time.Now())
 	from := strconv.FormatInt(start.Unix(), 10)
-	to := strconv.FormatInt(end.Unix(), 10)
-	path := metatraderPathSessions + sessionID + "/history-deals?from=" + url.QueryEscape(from) + "&to=" + url.QueryEscape(to)
+	to := strconv.FormatInt(until.Unix(), 10)
+	path := "/history-deals?from=" + url.QueryEscape(from) + "&to=" + url.QueryEscape(to)
 
 	var rows []struct {
 		Ticket      int64   `json:"ticket"`
@@ -282,8 +334,13 @@ func (m *MetaTrader) GetTrades(ctx context.Context, start, end time.Time) ([]*Tr
 		Commission  float64 `json:"commission"`
 		Swap        float64 `json:"swap"`
 		CloseTime   string  `json:"close_time"`
+		Kind        string  `json:"kind"`
 	}
-	if err := m.callBridge(ctx, http.MethodGet, path, nil, &rows); err != nil {
+	if err := m.sessionGet(ctx, path, &rows); err != nil {
+		return nil, err
+	}
+	scale, err := m.amountScale(ctx)
+	if err != nil {
 		return nil, err
 	}
 
@@ -294,7 +351,7 @@ func (m *MetaTrader) GetTrades(ctx context.Context, start, end time.Time) ([]*Tr
 			ts = start
 		}
 		// Bridge ignores from/to params — filter client-side
-		if ts.Before(start) || ts.After(end) {
+		if ts.Before(start) || ts.After(until) || !mtIsTradeDeal(d.Kind, d.Symbol) {
 			continue
 		}
 		side := strings.ToLower(strings.TrimSpace(d.Side))
@@ -308,9 +365,9 @@ func (m *MetaTrader) GetTrades(ctx context.Context, start, end time.Time) ([]*Tr
 			Side:        side,
 			Price:       priceWithFallback(d.ClosePrice, d.OpenPrice),
 			Quantity:    d.Size,
-			Fee:         mathAbs(d.Commission) + mathAbs(d.Swap),
+			Fee:         (mathAbs(d.Commission) + mathAbs(d.Swap)) * scale,
 			FeeCurrency: "USD",
-			RealizedPnL: d.RealizedPnL,
+			RealizedPnL: d.RealizedPnL * scale,
 			Timestamp:   ts.UTC(),
 			MarketType:  MarketCFD,
 		})
@@ -355,6 +412,37 @@ func (m *MetaTrader) ensureSession(ctx context.Context) (string, error) {
 	m.sessionID = resp.SessionID
 	m.mu.Unlock()
 	return resp.SessionID, nil
+}
+
+// mtSessionDeadMarkers are the bridge errors of a session whose broker socket
+// is gone. Each is a transport failure, never an answer about the account, so
+// a new session is the whole remedy. The SANITY-001 re-read waits two minutes
+// on the session it already holds; a broker can close it by then, the bridge
+// answers "recv account info: response too short: 0", and a real collapse of
+// the account could never be recorded.
+var mtSessionDeadMarkers = []string{
+	"SESSION_NOT_FOUND",
+	"not connected",
+	"response too short",
+	"use of closed network connection",
+	"broken pipe",
+	"connection reset",
+	"EOF",
+}
+
+// mtSessionDead reports a bridge error that a new session cures. Anything
+// else, such as a symbol the broker does not know, is returned as it is.
+func mtSessionDead(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, marker := range mtSessionDeadMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *MetaTrader) callBridge(ctx context.Context, method, path string, body any, out any) error {
@@ -421,12 +509,34 @@ func (m *MetaTrader) callBridge(ctx context.Context, method, path string, body a
 	return json.Unmarshal(env.Data, out)
 }
 
-// isBalanceSymbol returns true for symbols that represent balance operations.
-// The bridge normalizes all balance deals (empty symbol, "Deposit", "Withdrawal",
-// "Bonus", "Credit") to "BALANCE" with a correct side based on profit sign, so
-// we only need to recognize the canonical form here.
+// The bridge reads each deal's type into a kind. Deposits, withdrawals and
+// credit also carry the symbol "BALANCE", the only mark an older bridge left.
+const (
+	mtKindTrade   = "trade"
+	mtKindBalance = "balance"
+	mtKindCredit  = "credit"
+)
+
 func isBalanceSymbol(symbol string) bool {
 	return symbol == "BALANCE"
+}
+
+func mtIsTradeDeal(kind, symbol string) bool {
+	if kind == "" {
+		return !isBalanceSymbol(symbol)
+	}
+	return kind == mtKindTrade
+}
+
+// mtIsCapitalDeal reports a deposit, a withdrawal or a credit movement. Credit
+// counts: it is in the equity, so a grant left out of the flows would read as
+// a gain. A charge, a correction, interest or a dividend is neither capital
+// nor a trade and stays in the return.
+func mtIsCapitalDeal(kind, symbol string) bool {
+	if kind == "" {
+		return isBalanceSymbol(symbol)
+	}
+	return kind == mtKindBalance || kind == mtKindCredit
 }
 
 func priceWithFallback(closePrice, openPrice float64) float64 {
@@ -445,14 +555,8 @@ func mathAbs(v float64) float64 {
 
 // GetCashflows returns deposits/withdrawals from MT history-deals with symbol=BALANCE.
 func (m *MetaTrader) GetCashflows(ctx context.Context, since time.Time) ([]*Cashflow, error) {
-	sessionID, err := m.ensureSession(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	now := time.Now().UTC()
-	path := fmt.Sprintf("/api/v1/sessions/%s/history-deals?from=%d&to=%d",
-		sessionID, since.Unix(), now.Unix())
+	until := time.Now().UTC().Add(mtDealClockSlack)
+	path := fmt.Sprintf("/history-deals?from=%d&to=%d", since.Unix(), until.Unix())
 
 	// Bridge returns a direct array of deals (same format as GetTrades)
 	var deals []struct {
@@ -460,15 +564,20 @@ func (m *MetaTrader) GetCashflows(ctx context.Context, since time.Time) ([]*Cash
 		Side        string  `json:"side"`
 		RealizedPnl float64 `json:"realized_pnl"`
 		CloseTime   string  `json:"close_time"`
+		Kind        string  `json:"kind"`
 	}
 
-	if err := m.callBridge(ctx, "GET", path, nil, &deals); err != nil {
+	if err := m.sessionGet(ctx, path, &deals); err != nil {
+		return nil, err
+	}
+	scale, err := m.amountScale(ctx)
+	if err != nil {
 		return nil, err
 	}
 
 	var cashflows []*Cashflow
 	for _, deal := range deals {
-		if !isBalanceSymbol(deal.Symbol) {
+		if !mtIsCapitalDeal(deal.Kind, deal.Symbol) {
 			continue
 		}
 		ts, _ := time.Parse(time.RFC3339, deal.CloseTime)
@@ -489,7 +598,7 @@ func (m *MetaTrader) GetCashflows(ctx context.Context, since time.Time) ([]*Cash
 			continue
 		}
 		cashflows = append(cashflows, &Cashflow{
-			Amount:    amount,
+			Amount:    amount * scale,
 			Currency:  "USD",
 			Timestamp: ts,
 		})

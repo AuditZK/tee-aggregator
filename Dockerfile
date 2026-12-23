@@ -6,7 +6,7 @@
 # reachable at this commit — are picked up deterministically. Pinned by digest
 # (SUP-02); bump it when bumping the tag via
 # `docker buildx imagetools inspect golang:1.26.4-alpine`.
-FROM golang:1.26.11-alpine@sha256:ae52b5bc6ed045a9ed26ab03dc19327a802a9cc9aa8b27ed57f5c6b60579b0bb AS builder
+FROM golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS builder
 
 WORKDIR /app
 

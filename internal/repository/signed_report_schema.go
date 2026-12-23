@@ -21,10 +21,9 @@ import (
 // The repository spoke only snake_case, so on production every INSERT and
 // every SELECT failed with 42703 and the caller swallowed the error as a
 // cache miss: reports still came out correct, each one re-signed from
-// scratch, and the table has not gained a row since 2026-04-16. The
-// freshness gate added in #16 could never fire either, having nothing to
-// gate. Nothing in the output was wrong, which is exactly why it went
-// unnoticed for five months.
+// scratch, and the table gained no row. The freshness gate added in #16 could
+// never fire either, having nothing to gate. Nothing in the output was wrong,
+// which is exactly why it went unnoticed.
 type signedReportSchema struct {
 	// name is what the flavour is called in logs and test failures.
 	name string

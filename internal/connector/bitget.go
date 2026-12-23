@@ -290,7 +290,7 @@ func (b *Bitget) GetTrades(ctx context.Context, start, end time.Time) ([]*Trade,
 //
 // Without this, every deposit lands as a fabricated return in the daily TWR
 // (the account's equity jumps with deposits=0). Field-validated against the
-// history-rebuilder's identical classification (bitget rebuild, 2026-07-08).
+// history-rebuilder's identical classification.
 
 // bitgetMixProductTypes are the stable-margined futures products in the
 // perimeter. COIN-FUTURES is excluded, matching GetBalance.

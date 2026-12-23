@@ -7,13 +7,14 @@
 #
 # Setup:
 #   crontab -e
-#   0 1 * * * /home/auditzk/trackrecord/zero-knowledge-aggregator-go/scripts/backup-db.sh >> /home/auditzk/trackrecord/backups/backup.log 2>&1
+#   0 1 * * * /path/to/zero-knowledge-aggregator-go/scripts/backup-db.sh >> /path/to/backups/backup.log 2>&1
 #
 # Restore:
-#   gunzip -c backup_20260405_010000.sql.gz | docker exec -i auditzk_postgres_enclave psql -U enclave_user -d enclave_db
+#   gunzip -c backup_<YYYYMMDD_HHMMSS>.sql.gz | docker exec -i auditzk_postgres_enclave psql -v ON_ERROR_STOP=1 --single-transaction -U enclave_user -d enclave_db
 #############################################################################
 
 set -euo pipefail
+umask 077
 
 # Configuration
 BACKUP_DIR="${HOME}/trackrecord/backups"
@@ -23,6 +24,7 @@ DB_USER="enclave_user"
 RETENTION_DAYS=30
 TIMESTAMP=$(date -u +%Y%m%d_%H%M%S)
 BACKUP_FILE="${BACKUP_DIR}/backup_${TIMESTAMP}.sql.gz"
+PARTIAL_FILE="${BACKUP_FILE}.tmp"
 
 # Create backup directory
 mkdir -p "$BACKUP_DIR"
@@ -35,18 +37,32 @@ if ! docker ps --format '{{.Names}}' | grep -q "^${CONTAINER}$"; then
   exit 1
 fi
 
-# Create compressed backup
-docker exec "$CONTAINER" pg_dump -U "$DB_USER" -d "$DB_NAME" \
-  --no-owner --no-privileges --clean --if-exists \
-  | gzip > "$BACKUP_FILE"
+# The dump lands under a .tmp name and takes the final name only once checked,
+# so a dump cut mid-stream never sits among the restorable backups.
+trap 'rm -f "$PARTIAL_FILE"' EXIT
 
-# Verify backup is not empty
-BACKUP_SIZE=$(stat -c%s "$BACKUP_FILE" 2>/dev/null || stat -f%z "$BACKUP_FILE" 2>/dev/null)
-if [ "$BACKUP_SIZE" -lt 1000 ]; then
-  echo "[ERROR] Backup file too small (${BACKUP_SIZE} bytes), something went wrong"
-  rm -f "$BACKUP_FILE"
+if ! docker exec "$CONTAINER" pg_dump -U "$DB_USER" -d "$DB_NAME" \
+  --no-owner --no-privileges --clean --if-exists \
+  | gzip > "$PARTIAL_FILE"; then
+  echo "[ERROR] pg_dump or gzip failed, no backup written"
   exit 1
 fi
+
+BACKUP_SIZE=$(stat -c%s "$PARTIAL_FILE" 2>/dev/null || stat -f%z "$PARTIAL_FILE" 2>/dev/null)
+if [ "$BACKUP_SIZE" -lt 1000 ]; then
+  echo "[ERROR] Backup file too small (${BACKUP_SIZE} bytes), something went wrong"
+  exit 1
+fi
+if ! gzip -t "$PARTIAL_FILE"; then
+  echo "[ERROR] Backup archive is corrupt"
+  exit 1
+fi
+if ! gunzip -c "$PARTIAL_FILE" | tail -n 10 | grep -q "PostgreSQL database dump complete"; then
+  echo "[ERROR] Backup dump is incomplete"
+  exit 1
+fi
+
+mv "$PARTIAL_FILE" "$BACKUP_FILE"
 
 echo "[OK] Backup created: ${BACKUP_FILE} ($(du -h "$BACKUP_FILE" | cut -f1))"
 
@@ -60,7 +76,8 @@ USER_COUNT=$(docker exec "$CONTAINER" psql -U "$DB_USER" -d "$DB_NAME" -t -c \
 
 echo "[OK] Tables: ${TABLE_COUNT}, Users: ${USER_COUNT}, Snapshots: ${SNAPSHOT_COUNT}"
 
-# Rotate old backups
+# Rotate old backups; a .tmp left by a killed run is not a backup
+find "$BACKUP_DIR" -name "backup_*.sql.gz.tmp" -mtime +1 -delete
 DELETED=0
 find "$BACKUP_DIR" -name "backup_*.sql.gz" -mtime +"$RETENTION_DAYS" -delete -print | while read f; do
   DELETED=$((DELETED + 1))

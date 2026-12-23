@@ -66,7 +66,7 @@ func TestBinance_WalletCoverage_TotalMismatch(t *testing.T) {
 	}
 }
 
-// The PM pool is read as actualEquity, about 0.15% under Binance's own
+// A PM pool kept at actualEquity runs about 0.15% under Binance's own
 // valuation of it: that is not a mismatch.
 func TestBinance_WalletCoverage_PortfolioMarginHaircutIsNoMismatch(t *testing.T) {
 	_, warnings := balanceWithWallets(t, &binancePMActivityServer{
@@ -75,6 +75,33 @@ func TestBinance_WalletCoverage_PortfolioMarginHaircutIsNoMismatch(t *testing.T)
 	})
 	if len(warnings) != 0 {
 		t.Fatalf("warnings = %v, want none", warnings)
+	}
+}
+
+// A Portfolio Margin Pro pool: Binance adds "(PM)" to the names of its
+// wallets, and GetBalance returns on a path of its own.
+func TestBinance_WalletCoverage_PortfolioMarginPro(t *testing.T) {
+	for name, tc := range map[string]struct {
+		funding string
+		want    []string
+	}{
+		"every wallet measured": {"0", nil},
+		"money in Funding":      {"5000", []string{binanceMarkerUnmeasuredWallet}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := pmProAccount()
+			srv.fapiAccount = `{"totalMarginBalance":"60000","totalUnrealizedProfit":"0","availableBalance":"0"}`
+			srv.portfolioAccount = `{"accountType":"PM_1","actualEquity":"300000"}`
+			srv.wallets = `[{"balance":"100","walletName":"Spot"},{"balance":"240000","walletName":"Cross Margin (PM)"},` +
+				`{"balance":"60000","walletName":"USDⓈ-M Futures (PM)"},{"balance":"` + tc.funding + `","walletName":"Funding"}]`
+			bal, warnings := balanceWithWallets(t, srv)
+			if bal.Equity != 300100 {
+				t.Fatalf("equity = %v, want 300100 unchanged by the check", bal.Equity)
+			}
+			if !slices.Equal(warnings, tc.want) {
+				t.Fatalf("warnings = %v, want %v", warnings, tc.want)
+			}
+		})
 	}
 }
 
@@ -113,10 +140,11 @@ func TestBinance_WalletCoverage_FailureChangesNothing(t *testing.T) {
 
 func TestBinanceWalletKey(t *testing.T) {
 	for name, want := range map[string]string{
-		"USDⓈ-M Futures":    "usdmfutures",
-		"Cross Margin (PM)": "crossmarginpm",
-		"COIN-M Futures":    "coinmfutures",
-		"Trading Bots":      "tradingbots",
+		"USDⓈ-M Futures":      "usdmfutures",
+		"Cross Margin (PM)":   "crossmarginpm",
+		"USDⓈ-M Futures (PM)": "usdmfuturespm",
+		"COIN-M Futures":      "coinmfutures",
+		"Trading Bots":        "tradingbots",
 	} {
 		if got := binanceWalletKey(name); got != want {
 			t.Errorf("binanceWalletKey(%q) = %q, want %q", name, got, want)

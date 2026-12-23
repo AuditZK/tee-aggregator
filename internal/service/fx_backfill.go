@@ -143,7 +143,7 @@ func (s *SyncService) ConvertStoredToUSD(ctx context.Context, userUID, exchange,
 
 	days, changed := planFXBackfill(rows, exchange, ccy, rates)
 	if apply && len(changed) > 0 {
-		if err := s.snapshotRepo.UpsertBatch(ctx, changed); err != nil {
+		if err := s.snapshotRepo.RewriteStored(ctx, changed); err != nil {
 			return days, fmt.Errorf("write converted rows: %w", err)
 		}
 		s.notifyHistoryRebuilt(ctx, userUID)

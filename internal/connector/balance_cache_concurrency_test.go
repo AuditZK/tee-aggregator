@@ -54,7 +54,7 @@ func TestBalanceCaches_ConcurrentReadsOfOneInstance(t *testing.T) {
 		srv := mexcTestServer(t, false)
 		defer srv.Close()
 		m := NewMEXC(&Credentials{APIKey: "k", APISecret: "s"})
-		m.base.BaseURL = srv.URL
+		m.base.BaseURL, m.futuresURL = srv.URL, srv.URL
 
 		var wg sync.WaitGroup
 		for range readers {

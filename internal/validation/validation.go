@@ -153,6 +153,47 @@ func ParseHistoryStart(fromStr string, now time.Time) (time.Time, error) {
 	return from, nil
 }
 
+// ParseClosedDay parses a YYYY-MM-DD day that has ended in UTC. A day still
+// running would answer differently from one call to the next.
+func ParseClosedDay(s string, now time.Time) (time.Time, error) {
+	if s == "" {
+		return time.Time{}, fmt.Errorf("day is required")
+	}
+	day, err := time.Parse("2006-01-02", s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid day format: use YYYY-MM-DD")
+	}
+	today := now.UTC().Truncate(24 * time.Hour)
+	if !day.Before(today) {
+		return time.Time{}, fmt.Errorf("day must have ended in UTC")
+	}
+	if day.Before(today.AddDate(-maxHistoryYears, 0, 0)) {
+		return time.Time{}, fmt.Errorf("day too far back: max %d years", maxHistoryYears)
+	}
+	return day, nil
+}
+
+// ParseRebuildFrom parses the YYYY-MM month a history rebuild starts from and
+// returns its first day, UTC. Empty means no start was asked for.
+func ParseRebuildFrom(s string, now time.Time) (time.Time, error) {
+	if s == "" {
+		return time.Time{}, nil
+	}
+	from, err := time.Parse("2006-01", s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid rebuild_from format: use YYYY-MM")
+	}
+	now = now.UTC()
+	currentMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	if from.After(currentMonth) {
+		return time.Time{}, fmt.Errorf("rebuild_from must not be after the current month")
+	}
+	if from.Before(currentMonth.AddDate(-maxHistoryYears, 0, 0)) {
+		return time.Time{}, fmt.Errorf("rebuild_from too far back: max %d years", maxHistoryYears)
+	}
+	return from, nil
+}
+
 // ValidateOptionalTimestampMillis validates optional epoch-millisecond timestamps.
 // Zero is treated as "not provided", matching gRPC optional semantics.
 func ValidateOptionalTimestampMillis(ts int64, field string) error {
@@ -283,6 +324,77 @@ func ValidateReportRequest(req *ReportRequest) error {
 	// Risk-free rate: annual percent, sane range only (0 = legacy behavior).
 	if req.RiskFreeRate < 0 || req.RiskFreeRate > 25 {
 		return fmt.Errorf("risk_free_rate must be between 0 and 25 (annual %%)")
+	}
+	return nil
+}
+
+const maxOwnershipMessageLen = 1024
+
+var (
+	walletAddressRegex   = regexp.MustCompile(`^0[xX][0-9a-fA-F]{40}$`)
+	walletSignatureRegex = regexp.MustCompile(`^(0[xX])?[0-9a-fA-F]{130}$`)
+)
+
+// ValidateConnectionRef checks how a client names one of its connections.
+func ValidateConnectionRef(exchange, label string) error {
+	if err := ValidateExchange(exchange); err != nil {
+		return err
+	}
+	return ValidateLabel(label)
+}
+
+// OwnershipChallengeRequest asks for a message the wallet at Address signs.
+type OwnershipChallengeRequest struct {
+	UserUID  string
+	Exchange string
+	Label    string
+	Address  string
+}
+
+// ValidateOwnershipChallenge validates a wallet ownership challenge request.
+func ValidateOwnershipChallenge(req *OwnershipChallengeRequest) error {
+	if err := ValidateUserUID(req.UserUID); err != nil {
+		return err
+	}
+	if err := ValidateConnectionRef(req.Exchange, req.Label); err != nil {
+		return err
+	}
+	if !walletAddressRegex.MatchString(req.Address) {
+		return fmt.Errorf("invalid address: must be 0x followed by 40 hex characters")
+	}
+	return nil
+}
+
+// OwnershipProofRequest carries a signed ownership challenge.
+type OwnershipProofRequest struct {
+	UserUID   string
+	Exchange  string
+	Label     string
+	Message   string
+	Signature string
+}
+
+// ValidateOwnershipProof validates a signed wallet ownership challenge.
+func ValidateOwnershipProof(req *OwnershipProofRequest) error {
+	if err := ValidateUserUID(req.UserUID); err != nil {
+		return err
+	}
+	if err := ValidateConnectionRef(req.Exchange, req.Label); err != nil {
+		return err
+	}
+	if req.Message == "" {
+		return fmt.Errorf("message is required")
+	}
+	if len(req.Message) > maxOwnershipMessageLen {
+		return fmt.Errorf("message too long: max %d bytes", maxOwnershipMessageLen)
+	}
+	for i := 0; i < len(req.Message); i++ {
+		if c := req.Message[i]; c != '\n' && (c < 0x20 || c > 0x7e) {
+			return fmt.Errorf("message contains a character no challenge carries")
+		}
+	}
+	if !walletSignatureRegex.MatchString(req.Signature) {
+		return fmt.Errorf("invalid signature: must be 65 bytes of hex")
 	}
 	return nil
 }

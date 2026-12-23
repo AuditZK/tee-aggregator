@@ -276,3 +276,25 @@ func TestReconstructFromStatementsRunsOnTheBackfillDeadline(t *testing.T) {
 		t.Fatalf("the caller's cancelled deadline reached the backfill: %v", p.ctxErr)
 	}
 }
+
+func TestChosenBackfillStart(t *testing.T) {
+	fallback := time.Date(2025, 12, 17, 0, 0, 0, 0, time.UTC)
+	chosen := time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC)
+	zero := time.Time{}
+	cases := []struct {
+		name   string
+		chosen *time.Time
+		want   time.Time
+	}{
+		{"nothing chosen reads the year", nil, fallback},
+		{"a zero month reads the year", &zero, fallback},
+		{"a chosen month starts on its first day", &chosen, chosen},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := chosenBackfillStart(c.chosen, fallback); !got.Equal(c.want) {
+				t.Fatalf("start = %s, want %s", got, c.want)
+			}
+		})
+	}
+}

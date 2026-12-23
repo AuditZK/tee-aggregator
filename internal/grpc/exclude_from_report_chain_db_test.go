@@ -178,14 +178,14 @@ func TestExcludeFromReportChain_DB(t *testing.T) {
 		t.Fatalf("total_return after pause = %v, want %v: the paused excluded connection came back", paused.TotalReturn, rep.TotalReturn)
 	}
 
-	// 6. Connecting the paused account again under its label is a no-op: the
+	// 6. Connecting the paused account again under its label is refused: the
 	// flag it was created with is the one that stays.
 	resp, err := client.CreateUserConnection(ctx, &pb.CreateUserConnectionRequest{
 		UserUid: uid, Exchange: "mock", Label: "hidden",
 		ApiKey: "synthetic-key-hidden-2", ApiSecret: "synthetic-secret-hidden-2",
 	})
-	if err != nil || !resp.Success || resp.Error != service.ExistingConnectionNoopMessage {
-		t.Fatalf("re-connect paused hidden: err=%v resp=%+v, want the no-op answer", err, resp)
+	if err != nil || resp.Success || resp.Error != service.ErrConnectionPaused.Error() {
+		t.Fatalf("re-connect paused hidden: err=%v resp=%+v, want connection_paused", err, resp)
 	}
 	keys, err = connSvc.GetExcludedConnectionKeys(ctx, uid)
 	if err != nil {

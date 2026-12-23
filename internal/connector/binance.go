@@ -54,12 +54,28 @@ type Binance struct {
 	// activity read keys off it, so one sync probes papi at most once and an
 	// account fapi answers never reaches papi at all.
 	pmVerdict binancePMVerdict
+	// pmBasis is the equity basis note of the last Portfolio Margin balance
+	// read (EquityBasisReporter), handed out once.
+	pmBasis EquityBasisNote
 	// activityNotes carries the markers the last GetTrades/GetFundingFees
 	// raised (pm_trades_unreadable).
 	activityNotes noteList
-	// papiPacer keeps the papi weight this connector spends under
-	// binancePapiBudgetPerMinute.
-	papiPacer binanceWeightPacer
+	// pacer keeps the weight the paced reads (papi, and the Portfolio Margin
+	// Pro reads on sapi, fapi and dapi) spend under
+	// binancePacedBudgetPerMinute.
+	pacer binanceWeightPacer
+	// pmPro is what the last /sapi/v1/portfolio/account probe found: whether
+	// the account is Portfolio Margin Pro (fapi answers, papi refuses), and
+	// the pool's cross-check. Probed once per instance, never fatal.
+	pmPro binancePMProState
+	// umHeld is the initial margin the USDⓈ-M positions of the last balance
+	// read held (binanceUMPositionMargin); umHeldKnown is false when that read
+	// carried no position list (the /fapi/v2/balance fallback).
+	umHeld      float64
+	umHeldKnown bool
+	// degradations are the causes the last GetBalance fell back to a coarser
+	// split for (BalanceDegradationReporter).
+	degradations []string
 	// walletCheckTimeout bounds the one wallet-valuation call GetBalance
 	// makes; zero means binanceWalletCheckTimeout.
 	walletCheckTimeout time.Duration
@@ -185,6 +201,8 @@ func (b *Binance) GetBalance(ctx context.Context) (*Balance, error) {
 	}
 
 	b.cachedBreakdown = nil
+	b.umHeld, b.umHeldKnown = 0, false
+	b.degradations = nil
 
 	earn, earnErr := b.getSimpleEarn(ctx)
 	if errors.Is(earnErr, ErrTransient) {
@@ -213,6 +231,7 @@ func (b *Binance) GetBalance(ctx context.Context) (*Balance, error) {
 	var futures *Balance
 	portfolioMargin := false
 	b.capabilityWarnings = nil
+	b.pmBasis = EquityBasisNote{}
 	if fut, ferr := b.getFuturesBalance(ctx, priceMap); ferr == nil && fut != nil {
 		total.Equity += fut.Equity
 		total.UnrealizedPnL += fut.UnrealizedPnL
@@ -239,8 +258,8 @@ func (b *Binance) GetBalance(ctx context.Context) (*Balance, error) {
 		// above succeeded with the same key: the UM wallet may hold value
 		// (or debt) we cannot see. Not fatal — the sync proceeds on what the
 		// key does cover — but surfaced so the frontend can ask the user to
-		// tick "Enable Futures" on the key (2026-08-05: an invisible UM
-		// wallet moved ±15k and overstated the live equity by its debt).
+		// tick "Enable Futures" on the key: an invisible UM wallet in debt
+		// overstates the live equity by that debt.
 		b.capabilityWarnings = append(b.capabilityWarnings, "futures_permission_missing")
 		b.noteWallet(binanceWalletUM, ferr)
 	} else {
@@ -251,9 +270,12 @@ func (b *Binance) GetBalance(ctx context.Context) (*Balance, error) {
 		b.pmVerdict = binancePMYes
 	}
 
+	var crossEq, coinMEq float64
+	var crossHeld bool
 	if !portfolioMargin {
 		if eq, cerr := b.getCoinMFuturesEquity(ctx, priceMap); cerr == nil {
 			total.Equity += eq
+			coinMEq = eq
 			nonUM += eq
 			b.noteWallet(binanceWalletCoinM, nil)
 		} else if errors.Is(cerr, ErrTransient) {
@@ -265,8 +287,9 @@ func (b *Binance) GetBalance(ctx context.Context) (*Balance, error) {
 			b.capabilityWarnings = append(b.capabilityWarnings, "coinm_unreadable")
 			b.noteWallet(binanceWalletCoinM, cerr)
 		}
-		if eq, merr := b.getCrossMarginEquity(ctx, priceMap); merr == nil {
+		if eq, held, merr := b.getCrossMarginEquity(ctx, priceMap); merr == nil {
 			total.Equity += eq
+			crossEq, crossHeld = eq, held
 			nonUM += eq
 			b.noteWallet(binanceWalletCross, nil)
 		} else if errors.Is(merr, ErrTransient) {
@@ -315,6 +338,31 @@ func (b *Binance) GetBalance(ctx context.Context) (*Balance, error) {
 		b.noteWallet(binanceWalletEarn, earnErr)
 	}
 
+	// Options is left out: most accounts never opened it, and its refusal
+	// would switch the total check off for nearly everyone.
+	checkTotal := !slices.ContainsFunc(b.coverage, func(c WalletCoverage) bool {
+		return c.Status == WalletUnreadable && c.Wallet != binanceWalletOption
+	})
+	b.capabilityWarnings = append(b.capabilityWarnings, b.walletCoverageMarkers(ctx, total.Equity, total.UnrealizedPnL, checkTotal)...)
+
+	// Portfolio Margin Pro shows nothing above: fapi answers and the pool reads
+	// as cross margin. Settled from /sapi/v1/portfolio/account, never fatal.
+	if !portfolioMargin {
+		pool := crossEq + coinMEq
+		if futures != nil {
+			pool += futures.Equity
+		}
+		b.settlePortfolioMarginPro(ctx, crossHeld, futures != nil, coinMEq, pool, priceMap)
+		if split, ok := b.portfolioMarginProSplit(ctx, nonUM, crossEq, coinMEq, futures); ok {
+			b.cachedBreakdown = split
+			total.Available = 0
+			for _, m := range split {
+				total.Available += m.AvailableMargin
+			}
+			return total, nil
+		}
+	}
+
 	// Per-market split, matching the history rebuilder's two-bucket convention
 	// (its "spot" carries everything non-UM — spot, COIN-M, cross+iso margin —
 	// with available=equity; "swap" is UM futures with the true free margin).
@@ -340,13 +388,6 @@ func (b *Binance) GetBalance(ctx context.Context) (*Balance, error) {
 	if futures != nil {
 		total.Available += futures.Available
 	}
-
-	// Options is left out: most accounts never opened it, and its refusal
-	// would switch the total check off for nearly everyone.
-	checkTotal := !slices.ContainsFunc(b.coverage, func(c WalletCoverage) bool {
-		return c.Status == WalletUnreadable && c.Wallet != binanceWalletOption
-	})
-	b.capabilityWarnings = append(b.capabilityWarnings, b.walletCoverageMarkers(ctx, total.Equity, total.UnrealizedPnL, checkTotal)...)
 
 	return total, nil
 }
@@ -553,39 +594,45 @@ func (b *Binance) simpleEarnPositions(ctx context.Context, path string) ([]SpotH
 
 // getCrossMarginEquity returns the cross margin wallet's net equity in USD:
 // totalNetAssetOfBtc (assets − borrowed liabilities, in BTC) × BTCUSDT.
-func (b *Binance) getCrossMarginEquity(ctx context.Context, priceMap map[string]float64) (float64, error) {
+// held is whether the wallet holds or owes anything at all (gross), which a
+// net of zero does not say.
+func (b *Binance) getCrossMarginEquity(ctx context.Context, priceMap map[string]float64) (eq float64, held bool, err error) {
 	return b.marginNetEquityUSD(ctx, "/sapi/v1/margin/account", priceMap)
 }
 
 // getIsolatedMarginEquity returns the isolated margin wallet's net equity in
 // USD (same totalNetAssetOfBtc shape, aggregated across all isolated pairs).
 func (b *Binance) getIsolatedMarginEquity(ctx context.Context, priceMap map[string]float64) (float64, error) {
-	return b.marginNetEquityUSD(ctx, "/sapi/v1/margin/isolated/account", priceMap)
+	eq, _, err := b.marginNetEquityUSD(ctx, "/sapi/v1/margin/isolated/account", priceMap)
+	return eq, err
 }
 
 // marginNetEquityUSD reads a SAPI margin account endpoint that reports
 // totalNetAssetOfBtc (net of borrowed funds, in BTC) and converts it to USD via
 // the BTCUSDT price. Best-effort: a key without margin permission errors and
 // the caller skips it.
-func (b *Binance) marginNetEquityUSD(ctx context.Context, path string, priceMap map[string]float64) (float64, error) {
+func (b *Binance) marginNetEquityUSD(ctx context.Context, path string, priceMap map[string]float64) (float64, bool, error) {
 	params := url.Values{}
 	body, err := b.doRequest(ctx, "GET", binanceSpotAPI, path, params, true)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	var resp struct {
-		TotalNetAssetOfBtc string `json:"totalNetAssetOfBtc"`
+		TotalAssetOfBtc     string `json:"totalAssetOfBtc"`
+		TotalLiabilityOfBtc string `json:"totalLiabilityOfBtc"`
+		TotalNetAssetOfBtc  string `json:"totalNetAssetOfBtc"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
+	held := !isZeroAmount(resp.TotalAssetOfBtc) || !isZeroAmount(resp.TotalLiabilityOfBtc) || !isZeroAmount(resp.TotalNetAssetOfBtc)
 	netBtc, _ := strconv.ParseFloat(resp.TotalNetAssetOfBtc, 64)
 	if netBtc == 0 {
-		return 0, nil
+		return 0, held, nil
 	}
-	return netBtc * priceMap["BTCUSDT"], nil
+	return netBtc * priceMap["BTCUSDT"], held, nil
 }
 
 func (b *Binance) getFuturesBalance(ctx context.Context, priceMap map[string]float64) (*Balance, error) {
@@ -605,11 +652,12 @@ func (b *Binance) getFuturesBalance(ctx context.Context, priceMap map[string]flo
 	// non-USDT collateral. It never overlaps the spot wallet, so summing the two
 	// in GetBalance does not double-count.
 	var resp struct {
-		TotalWalletBalance    string                   `json:"totalWalletBalance"`
-		TotalMarginBalance    string                   `json:"totalMarginBalance"`
-		TotalUnrealizedProfit string                   `json:"totalUnrealizedProfit"`
-		AvailableBalance      string                   `json:"availableBalance"`
-		Assets                []binanceFuturesAssetRow `json:"assets"`
+		TotalWalletBalance    string                      `json:"totalWalletBalance"`
+		TotalMarginBalance    string                      `json:"totalMarginBalance"`
+		TotalUnrealizedProfit string                      `json:"totalUnrealizedProfit"`
+		AvailableBalance      string                      `json:"availableBalance"`
+		Assets                []binanceFuturesAssetRow    `json:"assets"`
+		Positions             []binanceFuturesPositionRow `json:"positions"`
 	}
 
 	if err := json.Unmarshal(body, &resp); err != nil {
@@ -648,6 +696,11 @@ func (b *Binance) getFuturesBalance(ctx context.Context, priceMap map[string]flo
 			return bal, nil
 		}
 	}
+
+	// The positions count only with the answer they came in: the balance
+	// endpoint taken above carries none, and a Pro split on this degraded
+	// answer's list would hold nothing and read the whole pool as free.
+	b.umHeld, b.umHeldKnown = binanceUMPositionMargin(resp.Positions), true
 
 	return &Balance{
 		Available:     available,
@@ -764,17 +817,24 @@ func parseBinancePositions(body []byte) ([]*Position, error) {
 }
 
 // GetTrades reads the spot fills, then the UM fills from fapi or, on a
-// Portfolio Margin account, the UM, COIN-M and margin fills from papi. A
-// failed papi read returns the fills read so far with the error, and raises
-// pm_trades_unreadable: the sync keeps the day, and the gap is on record.
+// Portfolio Margin account, the UM, COIN-M and margin fills from papi. On a
+// Portfolio Margin Pro account it adds the pool's margin fills from sapi to
+// the fapi UM fills. A failed papi or sapi read returns the fills read so
+// far with the error, and raises pm_trades_unreadable: the sync keeps the
+// day, and the gap is on record. A context scoped by WithTradeMarkets skips
+// the markets it leaves out (the recount reads swap only).
 func (b *Binance) GetTrades(ctx context.Context, start, end time.Time) ([]*Trade, error) {
 	var allTrades []*Trade
 	b.activityNotes.set(nil)
 
+	spotWanted := TradeMarketWanted(ctx, MarketSpot)
+
 	// Spot trades
-	spotTrades, err := b.getSpotTrades(ctx, start, end)
-	if err == nil {
-		allTrades = append(allTrades, spotTrades...)
+	if spotWanted {
+		spotTrades, err := b.getSpotTrades(ctx, start, end)
+		if err == nil {
+			allTrades = append(allTrades, spotTrades...)
+		}
 	}
 
 	verdict := b.portfolioMarginVerdict()
@@ -783,6 +843,16 @@ func (b *Binance) GetTrades(ctx context.Context, start, end time.Time) ([]*Trade
 		futuresTrades, err := b.getFuturesTrades(ctx, start, end)
 		if err == nil {
 			allTrades = append(allTrades, futuresTrades...)
+			if pro, _ := b.portfolioMarginProState(); pro == binancePMYes && spotWanted {
+				// Portfolio Margin Pro: UM fills read on fapi above, the pool's
+				// margin fills on sapi.
+				marginTrades, merr := b.getPortfolioMarginProMarginTrades(ctx, start, end)
+				allTrades = append(allTrades, marginTrades...)
+				if merr != nil {
+					b.activityNotes.add(binancePMTradesUnreadable)
+					return allTrades, fmt.Errorf("portfolio margin pro trades: %w", merr)
+				}
+			}
 			return allTrades, nil
 		}
 		if verdict == binancePMNo || !b.probePortfolioMargin(ctx, err) {

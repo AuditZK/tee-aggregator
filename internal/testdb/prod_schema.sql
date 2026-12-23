@@ -36,7 +36,10 @@ CREATE TABLE public.exchange_connections (
     "kycLevel" text,
     "rebuildFinalizedAt" timestamp with time zone,
     "rebuildRequestedAt" timestamp with time zone,
-    "brokerAccounts" text
+    "brokerAccounts" text,
+    "rebuildFrom" date,
+    "ownershipProvedAt" timestamp with time zone,
+    "ownershipMethod" text
 );
 
 CREATE TABLE public.migrations (
@@ -113,7 +116,8 @@ CREATE TABLE public.sync_statuses (
     "errorMessage" text,
     "createdAt" timestamp(3) without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     "updatedAt" timestamp(3) without time zone NOT NULL,
-    label text DEFAULT ''::text NOT NULL
+    label text DEFAULT ''::text NOT NULL,
+    last_window_start timestamp with time zone
 );
 
 CREATE TABLE public.users (
@@ -229,3 +233,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS portfolio_members_live
 
 CREATE INDEX IF NOT EXISTS portfolio_members_portfolio
     ON portfolio_members (portfolio_id);
+
+CREATE TABLE IF NOT EXISTS label_broker_accounts (
+    user_uid   TEXT NOT NULL REFERENCES users (uid) ON UPDATE CASCADE ON DELETE CASCADE,
+    exchange   TEXT NOT NULL,
+    label      TEXT NOT NULL,
+    accounts   TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    watched_since TIMESTAMPTZ,
+    last_read_at  TIMESTAMPTZ,
+    PRIMARY KEY (user_uid, exchange, label)
+);
+
+CREATE TABLE IF NOT EXISTS label_history_floors (
+    user_uid         TEXT NOT NULL REFERENCES users (uid) ON UPDATE CASCADE ON DELETE CASCADE,
+    exchange         TEXT NOT NULL,
+    label            TEXT NOT NULL,
+    floor            DATE,
+    credentials_hash TEXT,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_uid, exchange, label)
+);

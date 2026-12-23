@@ -11,8 +11,8 @@ import (
 
 // SyncRateLimitLogRepo persists rate-limit events to sync_rate_limit_logs.
 // The table existed unused since it was created — the 23h guard was presented
-// as the anti-cherry-pick safety but never journaled anything (audit
-// 2026-08-01), so throttle behaviour was invisible in production.
+// as the anti-cherry-pick safety but never journaled anything, so throttle
+// behaviour was invisible in production.
 //
 // Two schemas exist in the wild, mirroring SyncStatusRepo:
 //   - TS/Prisma (production): camelCase columns ("userUid", "lastSyncTime",
@@ -23,7 +23,7 @@ import (
 //     the triple — upsert with an incrementing counter.
 //
 // The first deploy assumed the Go schema unconditionally and every prod
-// insert failed with 42703 (observed on the 2026-08-04 first run).
+// insert failed with 42703.
 type SyncRateLimitLogRepo struct {
 	pool           *pgxpool.Pool
 	schemaMu       sync.Mutex

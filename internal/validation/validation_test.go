@@ -401,3 +401,130 @@ func TestParseHistoryStart(t *testing.T) {
 		})
 	}
 }
+
+func TestParseRebuildFrom(t *testing.T) {
+	now := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name, in string
+		want     time.Time
+		wantErr  bool
+	}{
+		{"absent", "", time.Time{}, false},
+		{"past month", "2025-03", time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC), false},
+		{"current month", "2026-10", time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), false},
+		{"ten years to the month", "2016-10", time.Date(2016, 10, 1, 0, 0, 0, 0, time.UTC), false},
+		{"next month", "2026-11", time.Time{}, true},
+		{"over ten years", "2016-09", time.Time{}, true},
+		{"day given", "2025-03-01", time.Time{}, true},
+		{"single digit month", "2025-3", time.Time{}, true},
+		{"month out of range", "2025-13", time.Time{}, true},
+		{"reversed", "03-2025", time.Time{}, true},
+		{"padded", " 2025-03", time.Time{}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseRebuildFrom(tt.in, now)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ParseRebuildFrom(%q) err = %v, wantErr %v", tt.in, err, tt.wantErr)
+			}
+			if !got.Equal(tt.want) || got.Location() != time.UTC {
+				t.Fatalf("ParseRebuildFrom(%q) = %v, want %v UTC", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// The current month is read in UTC: just after midnight on the first, east of
+// UTC, the UTC month has not turned yet.
+func TestParseRebuildFromReadsTheMonthInUTC(t *testing.T) {
+	east := time.FixedZone("UTC+3", 3*3600)
+	now := time.Date(2026, 11, 1, 1, 0, 0, 0, east)
+	if _, err := ParseRebuildFrom("2026-11", now); err == nil {
+		t.Fatal("next UTC month accepted")
+	}
+	if _, err := ParseRebuildFrom("2026-10", now); err != nil {
+		t.Fatalf("current UTC month refused: %v", err)
+	}
+}
+
+func TestParseClosedDay(t *testing.T) {
+	now := time.Date(2026, 3, 10, 0, 30, 0, 0, time.UTC)
+	for in, ok := range map[string]bool{
+		"2026-03-09":            true,
+		"2016-03-10":            true,
+		"2026-03-10":            false,
+		"2026-03-11":            false,
+		"2016-03-09":            false,
+		"":                      false,
+		"2026-03-09T12:00:00Z":  false,
+		"2026-03-01/2026-03-09": false,
+		"2026-03":               false,
+	} {
+		day, err := ParseClosedDay(in, now)
+		if (err == nil) != ok {
+			t.Errorf("ParseClosedDay(%q) err = %v, want ok %v", in, err, ok)
+		}
+		if ok && day.Format("2006-01-02") != in {
+			t.Errorf("ParseClosedDay(%q) = %s", in, day)
+		}
+	}
+}
+
+func TestValidateOwnershipChallenge(t *testing.T) {
+	valid := OwnershipChallengeRequest{
+		UserUID: "user_abc1234567890", Exchange: "hyperliquid", Label: "main",
+		Address: "0x" + strings.Repeat("ab", 20),
+	}
+	if err := ValidateOwnershipChallenge(&valid); err != nil {
+		t.Fatalf("valid request refused: %v", err)
+	}
+	for name, mutate := range map[string]func(*OwnershipChallengeRequest){
+		"missing user":       func(r *OwnershipChallengeRequest) { r.UserUID = "" },
+		"exchange casing":    func(r *OwnershipChallengeRequest) { r.Exchange = "Hyper Liquid" },
+		"empty label":        func(r *OwnershipChallengeRequest) { r.Label = " " },
+		"label with slash":   func(r *OwnershipChallengeRequest) { r.Label = "main/other" },
+		"address no prefix":  func(r *OwnershipChallengeRequest) { r.Address = strings.Repeat("ab", 20) },
+		"address short":      func(r *OwnershipChallengeRequest) { r.Address = "0x" + strings.Repeat("ab", 19) },
+		"address not hex":    func(r *OwnershipChallengeRequest) { r.Address = "0x" + strings.Repeat("zz", 20) },
+		"address with space": func(r *OwnershipChallengeRequest) { r.Address = " 0x" + strings.Repeat("ab", 20) },
+	} {
+		req := valid
+		mutate(&req)
+		if err := ValidateOwnershipChallenge(&req); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestValidateOwnershipProof(t *testing.T) {
+	valid := OwnershipProofRequest{
+		UserUID: "user_abc1234567890", Exchange: "lighter", Label: "main",
+		Message:   "app.example.com wants you to prove control of\n0x" + strings.Repeat("ab", 20),
+		Signature: "0x" + strings.Repeat("cd", 65),
+	}
+	if err := ValidateOwnershipProof(&valid); err != nil {
+		t.Fatalf("valid request refused: %v", err)
+	}
+	noPrefix := valid
+	noPrefix.Signature = strings.Repeat("cd", 65)
+	if err := ValidateOwnershipProof(&noPrefix); err != nil {
+		t.Errorf("unprefixed signature refused: %v", err)
+	}
+	for name, mutate := range map[string]func(*OwnershipProofRequest){
+		"missing user":      func(r *OwnershipProofRequest) { r.UserUID = "" },
+		"missing message":   func(r *OwnershipProofRequest) { r.Message = "" },
+		"oversized message": func(r *OwnershipProofRequest) { r.Message = strings.Repeat("a", 1025) },
+		"control character": func(r *OwnershipProofRequest) { r.Message = "line\x00break" },
+		"carriage return":   func(r *OwnershipProofRequest) { r.Message = "line\r\nbreak" },
+		"non ascii":         func(r *OwnershipProofRequest) { r.Message = "café" },
+		"short signature":   func(r *OwnershipProofRequest) { r.Signature = "0x" + strings.Repeat("cd", 64) },
+		"long signature":    func(r *OwnershipProofRequest) { r.Signature = "0x" + strings.Repeat("cd", 66) },
+		"signature not hex": func(r *OwnershipProofRequest) { r.Signature = "0x" + strings.Repeat("gg", 65) },
+		"missing label":     func(r *OwnershipProofRequest) { r.Label = "" },
+	} {
+		req := valid
+		mutate(&req)
+		if err := ValidateOwnershipProof(&req); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
