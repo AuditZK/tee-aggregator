@@ -76,6 +76,9 @@ type Binance struct {
 	// degradations are the causes the last GetBalance fell back to a coarser
 	// split for (BalanceDegradationReporter).
 	degradations []string
+	// walletCheckTimeout bounds the one wallet-valuation call GetBalance
+	// makes; zero means binanceWalletCheckTimeout.
+	walletCheckTimeout time.Duration
 }
 
 // Binance wallet names. Their own vocabulary, not market types: cross and
@@ -334,6 +337,13 @@ func (b *Binance) GetBalance(ctx context.Context) (*Balance, error) {
 		b.capabilityWarnings = append(b.capabilityWarnings, "simple_earn_unreadable")
 		b.noteWallet(binanceWalletEarn, earnErr)
 	}
+
+	// Options is left out: most accounts never opened it, and its refusal
+	// would switch the total check off for nearly everyone.
+	checkTotal := !slices.ContainsFunc(b.coverage, func(c WalletCoverage) bool {
+		return c.Status == WalletUnreadable && c.Wallet != binanceWalletOption
+	})
+	b.capabilityWarnings = append(b.capabilityWarnings, b.walletCoverageMarkers(ctx, total.Equity, total.UnrealizedPnL, checkTotal)...)
 
 	// Portfolio Margin Pro shows nothing above: fapi answers and the pool reads
 	// as cross margin. Settled from /sapi/v1/portfolio/account, never fatal.
