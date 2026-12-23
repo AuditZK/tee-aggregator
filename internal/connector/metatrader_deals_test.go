@@ -276,6 +276,11 @@ func TestMetaTraderDatesPastDealsAcrossAClockChange(t *testing.T) {
 		{"EU dates, a suffix on the metals only", brussels, []string{"XAUUSD+"}, pairOnly("EURUSD")},
 		{"no change, coins computed as pairs", still, []string{"ADAUSD", "BTCUSD", "ETHUSD"}, coinsAnd("EURUSD", "ADAUSD", "BTCUSD", "ETHUSD")},
 		{"no change, a coin and the only pair", still, []string{"BTCUSD", "GBPJPY"}, coinsAnd("GBPJPY", "BTCUSD")},
+		{"EU dates, EURUSD without prices and a coin before the pair that tells", brussels, []string{"BTCUSD", "EURUSD", "GBPJPY"}, func(a *fakeMTAccount) {
+			delete(a.bars, "EURUSD")
+			a.quoteCoin("BTCUSD")
+			a.quote(mtPair("GBPJPY"))
+		}},
 		{"EU dates, an index and the only pair", brussels, []string{"DE40", "GBPJPY"}, func(a *fakeMTAccount) {
 			a.specs = nil
 			a.quoteIndex("DE40")

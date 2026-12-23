@@ -54,12 +54,7 @@ func (st *mtDayState) marginState() mtMarginState {
 		sum := &out.Positions[n]
 		total := sum.Size + lots
 		sum.EntryPrice = (sum.EntryPrice*sum.Size + p.openPrice*lots) / total
-		// No rate is one the bridge has to find, not a rate of zero to average.
-		if sum.RateMargin != 0 && p.rateMargin != 0 {
-			sum.RateMargin = (sum.RateMargin*sum.Size + p.rateMargin*lots) / total
-		} else {
-			sum.RateMargin = 0
-		}
+		sum.RateMargin = mtAverageRate(sum.RateMargin, sum.Size, p.rateMargin, lots)
 		sum.Size = total
 		sum.UnrealizedPnL += p.profit
 		sum.Swap += p.swap

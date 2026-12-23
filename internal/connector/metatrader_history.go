@@ -491,7 +491,7 @@ func (m *MetaTrader) tellClock(ctx context.Context, deals []*mtDeal, offsetNow i
 func (m *MetaTrader) chooseClock(ctx context.Context, symbols []string, specs map[string]*mtSymbolSpec, offsetNow int64, now time.Time, diag *MTHistoryDiagnostics) (mtClock, error) {
 	var pairs []string
 	for _, name := range append(mtCommonPairs(symbols), symbols...) {
-		if s := specs[name]; s != nil && s.isForex() {
+		if s := specs[name]; s != nil && s.isForex() && !slices.Contains(pairs, name) {
 			pairs = append(pairs, name)
 		}
 	}

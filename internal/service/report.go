@@ -330,7 +330,7 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 		// is dated by the day it describes.
 		snapshots = snapshotsInPortfolio(snapshots, req.Portfolio.Stays)
 	}
-	snapshots = reportDays(onMeasuredDays(snapshots), req.StartDate, req.EndDate)
+	snapshots = fundingInUSD(reportDays(onMeasuredDays(snapshots), req.StartDate, req.EndDate))
 
 	if len(snapshots) < 2 {
 		return nil, fmt.Errorf("insufficient data: need at least 2 snapshots, got %d", len(snapshots))

@@ -82,14 +82,28 @@ func snapshotsInCurrency(snapshots []*repository.Snapshot, rates fxRates, ccy st
 			m.LongVolume /= r
 			m.ShortVolume /= r
 			m.TradingFees /= r
-			// Stored in the account's own currency, which only balances and
-			// flows leave when a row is written.
-			m.FundingFees *= accountRate(snap) / r
+			m.FundingFees /= r
 			return m
 		})
 		out = append(out, &c)
 	}
 	return out, nil
+}
+
+// fundingInUSD values the funding of each row at the rate its balances took.
+// It is stored in the account's own currency, which only balances and flows
+// leave when a row is written.
+func fundingInUSD(snapshots []*repository.Snapshot) []*repository.Snapshot {
+	out := make([]*repository.Snapshot, len(snapshots))
+	for i, snap := range snapshots {
+		c := *snap
+		c.Breakdown = withEntries(snap.Breakdown, func(m repository.MarketMetrics) repository.MarketMetrics {
+			m.FundingFees *= accountRate(snap)
+			return m
+		})
+		out[i] = &c
+	}
+	return out
 }
 
 // snapshotRate is the USD value of one unit of ccy on the day snap was

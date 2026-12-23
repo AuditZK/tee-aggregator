@@ -319,6 +319,15 @@ func (p *mtOpenPosition) average(held, added float64, units int64) float64 {
 	return (held*float64(p.units) + added*float64(units)) / float64(p.units+units)
 }
 
+// mtAverageRate weighs two margin rates by volume. No rate is one the bridge
+// has to find, not a rate of zero to average.
+func mtAverageRate(held, heldVolume, added, addedVolume float64) float64 {
+	if held == 0 || added == 0 {
+		return 0
+	}
+	return (held*heldVolume + added*addedVolume) / (heldVolume + addedVolume)
+}
+
 // mtDayState is the account at the midnight opening day, with the activity of
 // the day before.
 type mtDayState struct {
@@ -373,7 +382,7 @@ func mtApplyTrade(positions map[string]*mtOpenPosition, d *mtDeal) {
 			return
 		}
 		p.openPrice = p.average(p.openPrice, d.Price, units)
-		p.rateMargin = p.average(p.rateMargin, d.RateMargin, units)
+		p.rateMargin = mtAverageRate(p.rateMargin, float64(p.units), d.RateMargin, float64(units))
 		p.units += units
 		p.rate = d.RateProfit
 	case mtEntryOut, mtEntryOutBy:

@@ -195,6 +195,8 @@ func TestFundingOfAConvertedAccountFollowsItsOwnCurrency(t *testing.T) {
 		{"held in the report's currency", "EUR", 1.25, "EUR", 10},
 		{"held in a third currency", "GBP", 1.5, "EUR", 12},
 		{"held in dollars", "USD", 1, "EUR", 8},
+		{"held in euros, reported in dollars", "EUR", 1.25, "USD", 12.5},
+		{"held and reported in dollars", "USD", 1, "USD", 10},
 	} {
 		for _, live := range []bool{true, false} {
 			m := repository.MarketMetrics{Equity: 1000, AvailableMargin: 400, FundingFees: 10}
@@ -207,9 +209,15 @@ func TestFundingOfAConvertedAccountFollowsItsOwnCurrency(t *testing.T) {
 			rows := []*repository.Snapshot{usdRow("ig", "2026-09-02", 1000, 0), usdRow("ig", "2026-09-03", 1000, 0)}
 			rows[1].Breakdown = b
 
-			out, err := snapshotsInCurrency(onMeasuredDays(rows), rates, tc.report, ymd("2026-09-04"))
-			if err != nil {
-				t.Fatalf("%s: %v", tc.name, err)
+			out := fundingInUSD(onMeasuredDays(rows))
+			if tc.report != "USD" {
+				var err error
+				if out, err = snapshotsInCurrency(out, rates, tc.report, ymd("2026-09-04")); err != nil {
+					t.Fatalf("%s: %v", tc.name, err)
+				}
+			}
+			if b.Global.FundingFees != 10 {
+				t.Fatalf("%s: conversion mutated the stored breakdown", tc.name)
 			}
 			if got := *convertSnapshotsToDailyReturns(out)[0].activity.fundingFees; math.Abs(got-tc.want) > 1e-9 {
 				t.Errorf("%s, live %v: funding %v %s, want %v", tc.name, live, got, tc.report, tc.want)

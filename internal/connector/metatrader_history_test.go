@@ -506,6 +506,24 @@ func TestMTApplyTradeReversesAndNets(t *testing.T) {
 	}
 }
 
+// A deal that states no margin rate leaves the position without one, whichever
+// side of the average it is on: the bridge then finds it.
+func TestMTApplyTradeKeepsAnUnknownMarginRate(t *testing.T) {
+	for name, rates := range map[string][]float64{
+		"on the first deal":    {0, 1.10},
+		"on the second deal":   {1.10, 0},
+		"on one before others": {1.10, 0, 1.10},
+	} {
+		positions := map[string]*mtOpenPosition{}
+		for _, rate := range rates {
+			mtApplyTrade(positions, &mtDeal{Type: mtDealBuy, Entry: mtEntryIn, Symbol: "EURUSD", PositionID: 9, Price: 1.1, Volume: 0.1, RateMargin: rate})
+		}
+		if p := positions["9"]; p.rateMargin != 0 || math.Abs(p.openPrice-1.1) > 1e-12 {
+			t.Errorf("%s: margin rate %v at %v, want none at 1.1", name, p.rateMargin, p.openPrice)
+		}
+	}
+}
+
 func hourlyBars(c mtClock, from, to time.Time) []int64 {
 	var out []int64
 	for at := from; at.Before(to); at = at.Add(time.Hour) {
