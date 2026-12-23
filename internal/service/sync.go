@@ -171,6 +171,8 @@ var instantLedgerExchanges = map[string]bool{
 	"okx":         true,
 	"polymarket":  true,
 	"predictfun":  true,
+
+	"kraken_futures": true,
 }
 
 // lastLiveRead is when the sync that wrote the connection's latest snapshot
@@ -2554,7 +2556,7 @@ func (s *SyncService) finalizeEmptyRebuild(ctx context.Context, connMeta *reposi
 // series (cumulative flows and marked PnL per midnight), so a wallet address
 // rebuilds as well as a read-only token and EndEquityOverride is ignored. The
 // midnight pass is the idempotent re-read that finalizes.
-var externalRebuilderExchanges = []string{"hyperliquid", "bitget", "binance", "okx", "alpaca", "bybit", "kraken", "mexc", "lighter"}
+var externalRebuilderExchanges = []string{"hyperliquid", "bitget", "binance", "okx", "alpaca", "bybit", "kraken", "mexc", "lighter", "kraken_futures"}
 
 // externalRebuilderSupports reports whether the deployed rebuilder registers
 // this exchange — the gate for every dispatch that carries plaintext
@@ -4268,6 +4270,10 @@ func primaryMarketType(exchange string) string {
 		// under swap: one bucket carried the equity with no trades, the other
 		// the trades with no equity, and per-market return divided by that
 		// zero. Send equity where the trades already are.
+		return connector.MarketSwap
+	case "kraken_futures":
+		// Perpetuals carry the account and type their fills swap. A dated
+		// contract's fills are typed futures and have no equity of their own.
 		return connector.MarketSwap
 	default:
 		return connector.MarketSpot

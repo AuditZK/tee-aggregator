@@ -15,6 +15,8 @@ func TestFactoryCreateSupportsDeribitAndMetaTrader(t *testing.T) {
 		wantConn string
 	}{
 		{name: "deribit", exchange: "deribit", wantConn: "deribit"},
+		{name: "kraken_futures", exchange: "kraken_futures", wantConn: "kraken_futures"},
+		{name: "kraken_futures mixed case", exchange: " Kraken_Futures ", wantConn: "kraken_futures"},
 		{name: "mt4", exchange: "mt4", wantConn: "mt4"},
 		{name: "mt5", exchange: "mt5", wantConn: "mt5"},
 		{name: "binance_futures", exchange: "binance_futures", wantConn: "binance"},
@@ -58,7 +60,7 @@ func TestFactorySupportedExchangesIncludesDeribitAndMetaTrader(t *testing.T) {
 		got[ex] = struct{}{}
 	}
 
-	for _, ex := range []string{"deribit", "mt4", "mt5", "binance_futures", "binanceusdm"} {
+	for _, ex := range []string{"deribit", "kraken_futures", "mt4", "mt5", "binance_futures", "binanceusdm"} {
 		if _, ok := got[ex]; !ok {
 			t.Fatalf("supported exchanges missing %q", ex)
 		}

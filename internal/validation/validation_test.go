@@ -43,6 +43,7 @@ func TestValidateExchange(t *testing.T) {
 		{"binanceusdm", "binanceusdm", false},
 		{"bybit", "bybit", false},
 		{"kraken", "kraken", false},
+		{"kraken_futures", "kraken_futures", false},
 		{"deribit", "deribit", false},
 		{"mt4", "mt4", false},
 		{"mt5", "mt5", false},

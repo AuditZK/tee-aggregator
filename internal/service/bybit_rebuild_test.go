@@ -57,6 +57,13 @@ func TestExternalRebuilderSupports_Bybit(t *testing.T) {
 			t.Fatalf("externalRebuilderSupports(%q) = false", name)
 		}
 	}
+	// Kraken Futures is its own venue with its own module: the spot one reads
+	// a different ledger, so neither name stands in for the other.
+	for _, name := range []string{"kraken_futures", " Kraken_Futures "} {
+		if !externalRebuilderSupports(name) {
+			t.Fatalf("externalRebuilderSupports(%q) = false", name)
+		}
+	}
 	// Still outside the gate: the rebuilder has no module for them, and
 	// dispatching would egress credentials for a guaranteed 400.
 	for _, name := range []string{"kucoin", "coinbase", "gate", "bingx", "huobi"} {

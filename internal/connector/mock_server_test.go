@@ -188,6 +188,7 @@ func TestFactoryCreatesNativeConnectors(t *testing.T) {
 		{"bybit", "*connector.Bybit"},
 		{"okx", "*connector.OKX"},
 		{"kraken", "*connector.Kraken"},
+		{"kraken_futures", "*connector.KrakenFutures"},
 		{"deribit", "*connector.Deribit"},
 		{"ibkr", "*connector.IBKR"},
 		{"alpaca", "*connector.Alpaca"},
@@ -237,7 +238,7 @@ func TestNativeConnectorMemory_MEXC(t *testing.T) {
 func TestAllExchangesAreNative(t *testing.T) {
 	factory := NewFactory()
 	allExchanges := []string{
-		"binance", "bybit", "okx", "kraken", "deribit",
+		"binance", "bybit", "okx", "kraken", "kraken_futures", "deribit",
 		"mexc", "bitget", "kucoin", "coinbase", "gate", "bingx", "huobi", "bitstamp",
 		"ibkr", "alpaca", "tradestation",
 		"hyperliquid", "lighter", "polymarket", "predictfun",
