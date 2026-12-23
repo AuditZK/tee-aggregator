@@ -33,7 +33,7 @@ func TestDBReportSignsFundingInDollars(t *testing.T) {
 	}
 
 	svc := NewReportService(NewMetricsService(h.snaps), h.snaps, signing.MustNewReportSignerGenerate())
-	report, err := svc.GenerateReport(h.ctx, &GenerateReportRequest{UserUID: dbUser})
+	report, err := svc.GenerateReport(h.ctx, &GenerateReportRequest{UserUID: dbUser, StartDate: today.AddDate(0, 0, -10), EndDate: today})
 	if err != nil {
 		t.Fatal(err)
 	}
