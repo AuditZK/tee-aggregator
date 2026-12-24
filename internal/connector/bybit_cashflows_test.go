@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"math"
 	"net/http"
@@ -15,7 +16,8 @@ import (
 )
 
 // bybitLogServer answers the transaction-log endpoint from a scripted list of
-// pages, one per call, and records every query it was asked.
+// pages, one per call, and records every query it was asked. A query naming a
+// type walks the script on its own and gets that type's rows alone.
 type bybitLogServer struct {
 	srv          *httptest.Server
 	mu           sync.Mutex
@@ -34,11 +36,12 @@ func newBybitLogServer(t *testing.T, pages []string, tickers string) *bybitLogSe
 		switch r.URL.Path {
 		case "/v5/account/transaction-log":
 			s.mu.Lock()
-			idx := len(s.queries)
+			typ := r.URL.Query().Get("type")
+			idx := len(s.ofTypeLocked(typ))
 			s.queries = append(s.queries, r.URL.Query())
 			page := ""
 			if idx < len(s.pages) {
-				page = s.pages[idx]
+				page = bybitPageOfType(t, s.pages[idx], typ)
 			}
 			s.mu.Unlock()
 			if page == "" {
@@ -77,6 +80,46 @@ func (s *bybitLogServer) recorded() []url.Values {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]url.Values(nil), s.queries...)
+}
+
+func (s *bybitLogServer) ofTypeLocked(typ string) []url.Values {
+	var out []url.Values
+	for _, q := range s.queries {
+		if q.Get("type") == typ {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+func (s *bybitLogServer) recordedOfType(typ string) []url.Values {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ofTypeLocked(typ)
+}
+
+func bybitPageOfType(t *testing.T, page, typ string) string {
+	t.Helper()
+	if typ == "" {
+		return page
+	}
+	var body struct {
+		Result struct {
+			NextPageCursor string            `json:"nextPageCursor"`
+			List           []json.RawMessage `json:"list"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(page), &body); err != nil {
+		t.Errorf("decode scripted page: %v", err)
+		return page
+	}
+	var rows []string
+	for _, raw := range body.Result.List {
+		if strings.Contains(string(raw), `"type":"`+typ+`"`) {
+			rows = append(rows, string(raw))
+		}
+	}
+	return bybitPageJSON(body.Result.NextPageCursor, rows...)
 }
 
 func (s *bybitLogServer) tickerCalls() int {
@@ -150,9 +193,14 @@ func TestBybitGetCashflows_WindowsCursorAndDedupe(t *testing.T) {
 		t.Fatalf("got dep=%v wd=%v, want dep=540 wd=120.5", dep, wd)
 	}
 
+	for _, typ := range bybitTransferTypes {
+		if n := len(s.recordedOfType(typ)); n != 4 {
+			t.Fatalf("%s: got %d requests, want 4 (3 windows, one of them paged)", typ, n)
+		}
+	}
 	queries := s.recorded()
-	if len(queries) != 4 {
-		t.Fatalf("got %d requests, want 4 (3 windows, one of them paged): %v", len(queries), queries)
+	if len(queries) != 8 {
+		t.Fatalf("got %d requests, want 8, none of them reading the whole log: %v", len(queries), queries)
 	}
 	if queries[0].Get("cursor") != "" {
 		t.Fatalf("first page carried a cursor: %q", queries[0].Get("cursor"))
@@ -193,27 +241,92 @@ func TestBybitGetCashflows_SplitsIntoWindowsTheEndpointAccepts(t *testing.T) {
 		t.Fatalf("GetCashflows: %v", err)
 	}
 
-	queries := s.recorded()
-	if len(queries) == 0 {
-		t.Fatal("no transaction-log request was issued")
-	}
+	for _, typ := range bybitTransferTypes {
+		queries := s.recordedOfType(typ)
+		if len(queries) == 0 {
+			t.Fatalf("no transaction-log request was issued for %s", typ)
+		}
 
-	prevEnd := since.UnixMilli()
-	for i, q := range queries {
-		start, _ := strconv.ParseInt(q.Get("startTime"), 10, 64)
-		end, _ := strconv.ParseInt(q.Get("endTime"), 10, 64)
-		if span := time.Duration(end-start) * time.Millisecond; span > 7*24*time.Hour {
-			t.Fatalf("window %d spans %v, over the endpoint's 7-day limit", i, span)
+		prevEnd := since.UnixMilli()
+		for i, q := range queries {
+			start, _ := strconv.ParseInt(q.Get("startTime"), 10, 64)
+			end, _ := strconv.ParseInt(q.Get("endTime"), 10, 64)
+			if span := time.Duration(end-start) * time.Millisecond; span > 7*24*time.Hour {
+				t.Fatalf("%s window %d spans %v, over the endpoint's 7-day limit", typ, i, span)
+			}
+			if start != prevEnd {
+				t.Fatalf("%s window %d starts at %v, leaving a hole after %v",
+					typ, i, time.UnixMilli(start).UTC(), time.UnixMilli(prevEnd).UTC())
+			}
+			prevEnd = end
 		}
-		if start != prevEnd {
-			t.Fatalf("window %d starts at %v, leaving a hole after %v",
-				i, time.UnixMilli(start).UTC(), time.UnixMilli(prevEnd).UTC())
+		if prevEnd < now.UnixMilli() {
+			t.Fatalf("the %s windows stopped at %v, short of the requested end",
+				typ, time.UnixMilli(prevEnd).UTC())
 		}
-		prevEnd = end
 	}
-	if prevEnd < now.UnixMilli() {
-		t.Fatalf("the windows stopped at %v, short of the requested end",
-			time.UnixMilli(prevEnd).UTC())
+}
+
+// The whole log of a busy account can stall its cursor. The transfers of the
+// same window must still be read, both ways.
+func TestBybitGetCashflows_BusyLogDoesNotHideTransfers(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Hour)
+	settlement := bybitRowJSON("s1", at, "USDT", "SETTLEMENT", "0")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("type") {
+		case "TRANSFER_IN":
+			io.WriteString(w, bybitPageJSON("", bybitRowJSON("t1", at, "USDT", "TRANSFER_IN", "500")))
+		case "TRANSFER_OUT":
+			io.WriteString(w, bybitPageJSON("", bybitRowJSON("t2", at, "USDT", "TRANSFER_OUT", "-120")))
+		default:
+			io.WriteString(w, bybitPageJSON("c1", settlement))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	b := NewBybitWithClient(
+		&Credentials{Exchange: "bybit", APIKey: "key", APISecret: "secret"},
+		&http.Client{Timeout: 5 * time.Second},
+	)
+	b.baseURL = srv.URL
+
+	flows, err := b.GetCashflows(context.Background(), at.Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("GetCashflows: %v", err)
+	}
+	dep, wd := bySum(flows)
+	if len(flows) != 2 || !byApprox(dep, 500) || !byApprox(wd, 120) {
+		t.Fatalf("got %d flows dep=%v wd=%v, want 2 flows dep=500 wd=120", len(flows), dep, wd)
+	}
+}
+
+// A venue that ignored the type filter would answer both reads with the same
+// rows; each transfer still counts once.
+func TestBybitGetCashflows_IgnoredFilterCountsEachTransferOnce(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Hour)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, bybitPageJSON("",
+			bybitRowJSON("t1", at, "USDT", "TRANSFER_IN", "500"),
+			bybitRowJSON("t2", at, "USDT", "TRANSFER_OUT", "-120"),
+		))
+	}))
+	t.Cleanup(srv.Close)
+
+	b := NewBybitWithClient(
+		&Credentials{Exchange: "bybit", APIKey: "key", APISecret: "secret"},
+		&http.Client{Timeout: 5 * time.Second},
+	)
+	b.baseURL = srv.URL
+
+	flows, err := b.GetCashflows(context.Background(), at.Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("GetCashflows: %v", err)
+	}
+	dep, wd := bySum(flows)
+	if len(flows) != 2 || !byApprox(dep, 500) || !byApprox(wd, 120) {
+		t.Fatalf("got %d flows dep=%v wd=%v, want 2 flows dep=500 wd=120", len(flows), dep, wd)
 	}
 }
 

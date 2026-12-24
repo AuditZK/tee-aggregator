@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,10 +41,7 @@ const (
 	bybitLogPagePace   = 120 * time.Millisecond
 )
 
-var bybitTransferTypes = map[string]bool{
-	"TRANSFER_IN":  true,
-	"TRANSFER_OUT": true,
-}
+var bybitTransferTypes = []string{"TRANSFER_IN", "TRANSFER_OUT"}
 
 type bybitLogRow struct {
 	ID       string
@@ -66,7 +64,7 @@ func (b *Bybit) GetCashflows(ctx context.Context, since time.Time) ([]*Cashflow,
 	b.resetCashflowWarnings()
 
 	now := time.Now().UTC()
-	rows, err := b.fetchTransactionLog(ctx, since.UTC(), now)
+	rows, err := b.fetchTransfers(ctx, since.UTC(), now)
 	if err != nil {
 		return nil, fmt.Errorf("fetch bybit transaction log: %w", err)
 	}
@@ -94,7 +92,7 @@ func bybitClassifyCashflows(rows []bybitLogRow, prices map[string]float64) ([]*C
 	var flows []*Cashflow
 
 	for _, r := range rows {
-		if !bybitTransferTypes[r.Type] || r.CashFlow == 0 {
+		if !slices.Contains(bybitTransferTypes, r.Type) || r.CashFlow == 0 {
 			continue
 		}
 		usd, ok := bybitValueUSD(r.Coin, math.Abs(r.CashFlow), prices)
@@ -130,7 +128,7 @@ func bybitNonStableTransferCoins(rows []bybitLogRow) []string {
 	seen := map[string]bool{}
 	var coins []string
 	for _, r := range rows {
-		if !bybitTransferTypes[r.Type] || r.CashFlow == 0 || IsStablecoinUSD(r.Coin) || seen[r.Coin] {
+		if !slices.Contains(bybitTransferTypes, r.Type) || r.CashFlow == 0 || IsStablecoinUSD(r.Coin) || seen[r.Coin] {
 			continue
 		}
 		seen[r.Coin] = true
@@ -139,16 +137,30 @@ func bybitNonStableTransferCoins(rows []bybitLogRow) []string {
 	return coins
 }
 
-// fetchTransactionLog walks [since, now] in windows the endpoint accepts. A
-// window that fails aborts the whole call: a partial ledger under-reports a
-// deposit, and an under-reported deposit is indistinguishable from profit once
-// the snapshot is written.
-func (b *Bybit) fetchTransactionLog(ctx context.Context, since, now time.Time) ([]bybitLogRow, error) {
-	return b.fetchTransactionLogFiltered(ctx, since, now, "")
+// fetchTransfers asks the venue for the transfer rows alone: read whole, the
+// log of a busy account can stall its cursor, and the window's deposits are
+// lost with it.
+func (b *Bybit) fetchTransfers(ctx context.Context, since, now time.Time) ([]bybitLogRow, error) {
+	var out []bybitLogRow
+	for _, typ := range bybitTransferTypes {
+		rows, err := b.fetchTransactionLogFiltered(ctx, since, now, "&type="+typ)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			if r.Type == typ {
+				out = append(out, r)
+			}
+		}
+	}
+	return out, nil
 }
 
-// fetchTransactionLogFiltered narrows the read with the endpoint's own query
-// filters, given as "&name=value" pairs.
+// fetchTransactionLogFiltered walks [since, now] in windows the endpoint
+// accepts, narrowed by the endpoint's own query filters, given as
+// "&name=value" pairs. A window that fails aborts the whole call: a partial
+// ledger under-reports a deposit, and an under-reported deposit is
+// indistinguishable from profit once the snapshot is written.
 func (b *Bybit) fetchTransactionLogFiltered(ctx context.Context, since, now time.Time, filter string) ([]bybitLogRow, error) {
 	seen := map[string]bool{}
 	var rows []bybitLogRow
@@ -275,7 +287,7 @@ func (b *Bybit) fetchLogWindow(ctx context.Context, winStart, winEnd time.Time, 
 			return nil, errors.New("read bybit transaction log: cursor stalled")
 		}
 		cursor = next
-		if cursor == "" || len(resp.Result.List) == 0 {
+		if cursor == "" {
 			break
 		}
 	}
