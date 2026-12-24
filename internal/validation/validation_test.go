@@ -272,6 +272,16 @@ func TestValidateReportRequest(t *testing.T) {
 			false,
 		},
 		{
+			"index with dividends reinvested",
+			&ReportRequest{UserUID: "user_abc1234567890", Benchmark: "SPY-TR"},
+			false,
+		},
+		{
+			"benchmark that would leave its path segment",
+			&ReportRequest{UserUID: "user_abc1234567890", Benchmark: "SPY/../fx"},
+			true,
+		},
+		{
 			"missing start (optional)",
 			&ReportRequest{
 				UserUID: "user_abc1234567890", EndDate: "2025-12-31",
