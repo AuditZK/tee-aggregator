@@ -10,10 +10,10 @@ import (
 
 // Free margin cannot exceed the equity it is drawn from. Two venues report the
 // pair on different bases — Binance derives availableBalance from the wallet
-// while equity is the margin balance, MT5 reports free margin against the
-// account balance — so an unrealized loss made the dashboard show more margin
-// free than the account owned. Every offending row was off by exactly the
-// unrealized loss.
+// while equity is the margin balance, an MT5 account whose free margin is not
+// known gives its balance instead — so an unrealized loss made the dashboard
+// show more margin free than the account owned. Every offending row was off by
+// exactly the unrealized loss.
 func TestClampAvailableMargin_NeverExceedsEquity(t *testing.T) {
 	cases := []struct {
 		name                      string
@@ -78,5 +78,39 @@ func TestBuildHistoricalSnapshots_GlobalAvailableMarginIsCappedAtEquity(t *testi
 	}
 	if got.AvailableMargin != 56000.80 {
 		t.Fatalf("global available margin = %v, want 56000.80", got.AvailableMargin)
+	}
+}
+
+// A reconstruction that states the free margin of the account as a whole has it
+// on the global entry alone: filed under a market, the rebuilt day would pass
+// for one the live sync measured, and the next rebuild would keep it.
+func TestBuildHistoricalSnapshots_AccountFreeMarginStaysOnGlobal(t *testing.T) {
+	today := day(2026, time.August, 31)
+	connMeta := &repository.ExchangeConnection{UserUID: "user_42", Exchange: "mt5", Label: "main"}
+	for _, tc := range []struct {
+		name                 string
+		equity, stated, want float64
+	}{
+		{"positions open", 10000, 8200.5, 8200.5},
+		{"margin held beyond the equity", 900, -150, -150},
+		{"above the equity", 10000, 10500, 10000},
+		{"not stated", 10000, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshots, _ := buildHistoricalSnapshots(connMeta, []*connector.HistoricalSnapshot{
+				{Date: today.AddDate(0, 0, -2), TotalEquity: tc.equity, AvailableMargin: tc.stated},
+			}, today, false)
+			if len(snapshots) != 1 || snapshots[0].Breakdown.Global == nil {
+				t.Fatalf("snapshots = %+v, want one with a global entry", snapshots)
+			}
+			row := snapshots[0]
+			if got := row.Breakdown.Global.AvailableMargin; got != tc.want {
+				t.Fatalf("global available margin = %v, want %v", got, tc.want)
+			}
+			row.IsHistorical = false // the production schema does not keep the flag
+			if isLiveMeasurement(row) {
+				t.Fatal("the rebuilt day passes for a live one")
+			}
+		})
 	}
 }

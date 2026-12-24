@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +33,14 @@ const (
 	// mtBarsLead reaches back from a midnight to the last bar before it.
 	mtBarsLead = mtMarkStale + 24*time.Hour
 
+	// mtClockEvidenceSpan holds the weekly opens of every season, and of the
+	// weeks between the US and the EU clock changes.
+	mtClockEvidenceSpan = 365 * 24 * time.Hour
+	// mtClockTries is how many pairs are read before the clock is guessed.
+	mtClockTries = 3
+	// mtCommonPair is a pair every server that trades currencies quotes.
+	mtCommonPair = "EURUSD"
+
 	mtSpecBatch = 60
 )
 
@@ -46,12 +57,9 @@ func (m *MetaTrader) GetHistoricalSnapshots(ctx context.Context, since time.Time
 	if err != nil {
 		return nil, err
 	}
-	if info.ServerOffsetSeconds == nil {
-		return nil, fmt.Errorf("mt5 history: the bridge does not state the server clock")
-	}
-	offsetNow := int64(*info.ServerOffsetSeconds)
-	if offsetNow%900 != 0 || offsetNow < -12*3600 || offsetNow > 14*3600 {
-		return nil, fmt.Errorf("mt5 history: implausible server clock offset")
+	offsetNow, err := mtServerOffset(info.ServerOffsetSeconds)
+	if err != nil {
+		return nil, err
 	}
 	diag.ServerOffsetSeconds = offsetNow
 	currency := strings.ToUpper(strings.TrimSpace(info.Currency))
@@ -67,10 +75,7 @@ func (m *MetaTrader) GetHistoricalSnapshots(ctx context.Context, since time.Time
 	}
 	diag.OpenPositionsNow = len(live)
 
-	now := time.Now().UTC()
-	if m.clock != nil {
-		now = m.clock().UTC()
-	}
+	now := m.now()
 	deals, types, err := m.fetchWholeDealHistory(ctx, info.Balance, info.Credit, now.Unix()+offsetNow, diag)
 	if err != nil {
 		return nil, err
@@ -87,15 +92,18 @@ func (m *MetaTrader) GetHistoricalSnapshots(ctx context.Context, since time.Time
 	})
 
 	symbols := mtTradedSymbols(deals)
-	specs, err := m.fetchSymbolSpecs(ctx, symbols)
+	specs, err := m.fetchSymbolSpecs(ctx, append(mtCommonPairs(symbols), symbols...))
 	if err != nil {
 		return nil, err
 	}
 	diag.Symbols = len(symbols)
-	diag.SymbolsWithoutSpec = len(symbols) - len(specs)
+	for _, symbol := range symbols {
+		if specs[symbol] == nil {
+			diag.SymbolsWithoutSpec++
+		}
+	}
 
-	firstServer, nowServer := deals[0].Time, now.Unix()+offsetNow
-	clock, err := m.chooseClock(ctx, deals, specs, offsetNow, now, firstServer, nowServer, diag)
+	clock, err := m.chooseClock(ctx, symbols, specs, offsetNow, now, diag)
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +113,10 @@ func (m *MetaTrader) GetHistoricalSnapshots(ctx context.Context, since time.Time
 	diag.FirstDeal = deals[0].at.Format(time.DateOnly)
 
 	days := mtWalkDeals(deals, info.Balance, info.Credit, types, truncUTCDay(now))
+	if !since.IsZero() {
+		from := truncUTCDay(since)
+		days = slices.DeleteFunc(days, func(st *mtDayState) bool { return st.day.Before(from) })
+	}
 
 	valuer := &mtValuer{
 		clock:    clock,
@@ -112,33 +124,34 @@ func (m *MetaTrader) GetHistoricalSnapshots(ctx context.Context, since time.Time
 		specs:    specs,
 		bars:     map[string][]mtBar{},
 		crosses:  map[string]mtCross{},
-		lives:    mtPositionLives(deals, live, nowServer),
+		lives:    mtPositionLives(deals, live, now.Unix()+offsetNow),
 		diag:     diag,
 	}
 	if err := m.loadMarks(ctx, valuer, days); err != nil {
 		return nil, err
 	}
+	for _, st := range days {
+		valuer.mark(st)
+	}
+	m.loadFreeMargins(ctx, days, diag)
 
-	from := truncUTCDay(since)
 	out := make([]*HistoricalSnapshot, 0, len(days))
 	for _, st := range days {
-		if !since.IsZero() && st.day.Before(from) {
-			continue
-		}
-		settled := st.balance + st.credit
 		out = append(out, &HistoricalSnapshot{
 			Date:            st.day,
-			TotalEquity:     (settled + valuer.floating(st)) * scale,
-			RealizedBalance: settled * scale,
+			TotalEquity:     (st.settled() + st.floating()) * scale,
+			RealizedBalance: st.settled() * scale,
+			AvailableMargin: st.free * scale,
 			Deposits:        st.deposits * scale,
 			Withdrawals:     st.withdrawals * scale,
 			TotalTrades:     st.trades,
-			TotalVolume:     st.volume,
+			TotalVolume:     st.volume * scale,
 			TotalFees:       st.fees * scale,
+			FundingFees:     st.funding * scale,
 			LongTrades:      st.longTrades,
 			ShortTrades:     st.shortTrades,
-			LongVolume:      st.longVolume,
-			ShortVolume:     st.shortVolume,
+			LongVolume:      st.longVolume * scale,
+			ShortVolume:     st.shortVolume * scale,
 			Currency:        unit,
 			MeasuredOn:      st.day.Add(-24 * time.Hour),
 		})
@@ -182,16 +195,20 @@ func (m *MetaTrader) HistoryCoverage() HistoryCoverage {
 	}
 }
 
-// sessionGet reads a session path, opening a new session once when the one
+func (m *MetaTrader) sessionGet(ctx context.Context, path string, out any) error {
+	return m.sessionCall(ctx, http.MethodGet, path, nil, out)
+}
+
+// sessionCall reads a session path, opening a new session once when the one
 // held is dead: the bridge expires a session after minutes idle, and the
 // broker can close the socket under a session the bridge still lists.
-func (m *MetaTrader) sessionGet(ctx context.Context, path string, out any) error {
+func (m *MetaTrader) sessionCall(ctx context.Context, method, path string, body, out any) error {
 	for attempt := 0; ; attempt++ {
 		sessionID, err := m.ensureSession(ctx)
 		if err != nil {
 			return err
 		}
-		err = m.callBridge(ctx, http.MethodGet, metatraderPathSessions+sessionID+path, nil, out)
+		err = m.callBridge(ctx, method, metatraderPathSessions+sessionID+path, body, out)
 		if err == nil || attempt > 0 || !mtSessionDead(err) {
 			return err
 		}
@@ -233,21 +250,14 @@ func (m *MetaTrader) fetchWholeDealHistory(ctx context.Context, balance, credit 
 	empty := 0
 
 	for hi := nowServer + 86400; hi > 0 && diag.Windows < mtHistoryMaxWindows; hi -= window {
-		lo := max(hi-window+1, 0)
-		var page struct {
-			Deals []*mtDeal `json:"deals"`
-		}
-		path := "/deals?from=" + strconv.FormatInt(lo, 10) + "&to=" + strconv.FormatInt(hi, 10)
-		if err := m.sessionGet(ctx, path, &page); err != nil {
-			return nil, types, fmt.Errorf("read mt5 deals: %w", err)
+		page, err := m.dealPage(ctx, max(hi-window+1, 0), hi)
+		if err != nil {
+			return nil, types, err
 		}
 		diag.Windows++
 
 		added := 0
-		for _, d := range page.Deals {
-			if d == nil {
-				continue
-			}
+		for _, d := range page {
 			if _, dup := seen[d.Ticket]; dup {
 				continue
 			}
@@ -281,6 +291,33 @@ func (m *MetaTrader) fetchWholeDealHistory(ctx context.Context, balance, credit 
 	return deals, types, nil
 }
 
+// dealPage asks the bridge for the deals the server dates lo..hi on its own
+// clock, both bounds included.
+func (m *MetaTrader) dealPage(ctx context.Context, lo, hi int64) ([]*mtDeal, error) {
+	var page struct {
+		Deals []*mtDeal `json:"deals"`
+	}
+	path := "/deals?from=" + strconv.FormatInt(lo, 10) + "&to=" + strconv.FormatInt(hi, 10)
+	if err := m.sessionGet(ctx, path, &page); err != nil {
+		return nil, fmt.Errorf("read mt5 deals: %w", err)
+	}
+	return slices.DeleteFunc(page.Deals, func(d *mtDeal) bool { return d == nil }), nil
+}
+
+// readDeals reads the deals the server dates lo..hi, a window at a time.
+func (m *MetaTrader) readDeals(ctx context.Context, lo, hi int64) ([]*mtDeal, error) {
+	window := int64(mtHistoryWindow / time.Second)
+	var out []*mtDeal
+	for start := max(lo, 0); start <= hi; start += window {
+		page, err := m.dealPage(ctx, start, min(start+window-1, hi))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page...)
+	}
+	return out, nil
+}
+
 func mtTradedSymbols(deals []*mtDeal) []string {
 	seen := map[string]struct{}{}
 	var out []string
@@ -295,6 +332,33 @@ func mtTradedSymbols(deals []*mtDeal) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// mtBareName is the market a symbol names, before what the broker adds to it:
+// XAUUSD in XAUUSDPRO, US30 in US30.r, GOLD in GOLDm.
+var mtBareName = regexp.MustCompile(`^(?:[A-Z]{6}|[A-Z0-9]+)`)
+
+// mtSuffixes returns what the server may add to a pair's name, judging by
+// symbols: nothing first, then each ending they carry.
+func mtSuffixes(symbols []string) []string {
+	out := []string{""}
+	for _, symbol := range symbols {
+		if bare := mtBareName.FindString(symbol); bare != "" {
+			out = append(out, symbol[len(bare):])
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// mtCommonPairs returns the names mtCommonPair may have on a server that
+// quotes symbols.
+func mtCommonPairs(symbols []string) []string {
+	names := mtSuffixes(symbols)
+	for i, suffix := range names {
+		names[i] = mtCommonPair + suffix
+	}
+	return names
 }
 
 // fetchSymbolSpecs reads the specifications the server still has for names.
@@ -349,33 +413,105 @@ func (m *MetaTrader) fetchBars(ctx context.Context, symbol string, from, to int6
 	return out, nil
 }
 
-// chooseClock settles how the server clock maps to UTC over the history, on
-// the weekly opens of the currency pair the account traded most.
-func (m *MetaTrader) chooseClock(ctx context.Context, deals []*mtDeal, specs map[string]*mtSymbolSpec, offsetNow int64, now time.Time, firstServer, nowServer int64, diag *MTHistoryDiagnostics) (mtClock, error) {
-	counts := map[string]int{}
-	for _, d := range deals {
-		if s := specs[d.Symbol]; d.isTrade() && s != nil && s.isForex() {
-			counts[d.Symbol]++
-		}
+// mtServerOffset reads the offset an account frame states, refusing one no
+// clock can have.
+func mtServerOffset(stated *int) (int64, error) {
+	if stated == nil {
+		return 0, fmt.Errorf("the mt5 bridge does not state the server clock")
 	}
-	var pair string
-	for symbol, n := range counts {
-		if n > counts[pair] || (n == counts[pair] && symbol < pair) {
-			pair = symbol
+	offset := int64(*stated)
+	if offset%900 != 0 || offset < -12*3600 || offset > 14*3600 {
+		return 0, fmt.Errorf("implausible mt5 server clock offset")
+	}
+	return offset, nil
+}
+
+// serverOffset returns how far the server clock runs ahead of UTC, and when
+// the account frame stated it.
+func (m *MetaTrader) serverOffset(ctx context.Context) (int64, time.Time, error) {
+	m.mu.Lock()
+	stated, at := m.offsetSeconds, m.accountInfoAt
+	m.mu.Unlock()
+	if at.IsZero() || m.now().Sub(at) > mtClockFresh {
+		info, err := m.fetchAccountInfo(ctx)
+		if err != nil {
+			return 0, time.Time{}, err
+		}
+		stated, at = info.ServerOffsetSeconds, m.now()
+	}
+	offset, err := mtServerOffset(stated)
+	return offset, at, err
+}
+
+// dealClock settles how the server clock maps to UTC since from. The offset it
+// has now held all along unless the US or the EU changed their clocks in
+// between: what the server follows is then told, or guessed when nothing tells
+// it, which a read that wants exact dates refuses.
+func (m *MetaTrader) dealClock(ctx context.Context, deals []*mtDeal, from time.Time, offsetNow int64, now time.Time) (mtClock, error) {
+	if len(deals) == 0 || !mtClocksChanged(from, now) {
+		return mtClock{model: mtClockFixed, standard: offsetNow}, nil
+	}
+	clock, err := m.tellClock(ctx, deals, offsetNow, now)
+	if err != nil && ExactDatesWanted(ctx) {
+		return mtClock{}, fmt.Errorf("date mt5 deals: %w", err)
+	}
+	return clock, nil
+}
+
+// tellClock tells the server clock as the reconstruction does. Its error says
+// that the clock returned with it is a guess, by the usual convention.
+func (m *MetaTrader) tellClock(ctx context.Context, deals []*mtDeal, offsetNow int64, now time.Time) (mtClock, error) {
+	guess, _, _, _ := mtChooseClock(offsetNow, now, nil)
+	// Around a change the deals are those of a weekend, when no pair trades: a
+	// month of them shows how the server names its pairs.
+	nowServer := now.Unix() + offsetNow
+	if month, err := m.dealPage(ctx, nowServer-int64(mtHistoryWindow/time.Second)+1, nowServer); err == nil {
+		deals = append(month, deals...)
+	}
+	symbols := mtTradedSymbols(deals)
+	specs, err := m.fetchSymbolSpecs(ctx, append(mtCommonPairs(symbols), symbols...))
+	if err != nil {
+		return guess, err
+	}
+	diag := &MTHistoryDiagnostics{}
+	clock, err := m.chooseClock(ctx, symbols, specs, offsetNow, now, diag)
+	if err != nil {
+		return guess, err
+	}
+	if !diag.ClockSettled {
+		return clock, errors.New("no currency pair tells what clock the mt5 server follows")
+	}
+	return clock, nil
+}
+
+// chooseClock settles how the server clock maps to UTC on the weekly opens of a
+// currency pair over the past year: mtCommonPair under the name the server
+// gives it, then the pairs among the traded symbols. It reads past a pair quoted
+// around the clock, such as a coin the server computes as one.
+func (m *MetaTrader) chooseClock(ctx context.Context, symbols []string, specs map[string]*mtSymbolSpec, offsetNow int64, now time.Time, diag *MTHistoryDiagnostics) (mtClock, error) {
+	var pairs []string
+	for _, name := range append(mtCommonPairs(symbols), symbols...) {
+		if s := specs[name]; s != nil && s.isForex() && !slices.Contains(pairs, name) {
+			pairs = append(pairs, name)
 		}
 	}
 
-	var barTimes []int64
-	if pair != "" {
-		raw, err := m.fetchBars(ctx, pair, firstServer, nowServer, mtClock{model: mtClockFixed})
+	nowServer := now.Unix() + offsetNow
+	since := nowServer - int64(mtClockEvidenceSpan/time.Second)
+	clock, weeks, deviations, settled := mtChooseClock(offsetNow, now, nil)
+	for _, pair := range pairs[:min(len(pairs), mtClockTries)] {
+		raw, err := m.fetchBars(ctx, pair, since, nowServer, mtClock{model: mtClockFixed})
 		if err != nil {
 			return mtClock{}, err
 		}
+		barTimes := make([]int64, 0, len(raw))
 		for _, b := range raw {
 			barTimes = append(barTimes, b.at.Unix())
 		}
+		if clock, weeks, deviations, settled = mtChooseClock(offsetNow, now, barTimes); settled {
+			break
+		}
 	}
-	clock, weeks, deviations, settled := mtChooseClock(offsetNow, now, barTimes)
 	diag.ClockModel, diag.ClockWeeks, diag.ClockDeviations, diag.ClockSettled = clock.model, weeks, deviations, settled
 	return clock, nil
 }
@@ -437,29 +573,20 @@ func (m *MetaTrader) loadMarks(ctx context.Context, v *mtValuer, days []*mtDaySt
 // the pair the server quotes between the two, and asks for its bars over the
 // days that currency is held.
 func (m *MetaTrader) resolveCrosses(ctx context.Context, v *mtValuer, need map[string]*mtDaySpan, want func(string, time.Time)) error {
-	suffixes := map[string]struct{}{"": {}}
 	held := map[string][]string{}
 	for symbol := range need {
-		spec := v.specs[symbol]
-		if spec == nil {
-			continue
-		}
-		if spec.isForex() {
-			if rest, ok := strings.CutPrefix(symbol, spec.BaseCurrency+spec.ProfitCurrency); ok {
-				suffixes[rest] = struct{}{}
-			}
-		}
-		if p := spec.ProfitCurrency; p != "" && p != v.currency {
-			held[p] = append(held[p], symbol)
+		if spec := v.specs[symbol]; spec != nil && spec.ProfitCurrency != "" && spec.ProfitCurrency != v.currency {
+			held[spec.ProfitCurrency] = append(held[spec.ProfitCurrency], symbol)
 		}
 	}
 	if len(held) == 0 {
 		return nil
 	}
 
+	suffixes := mtSuffixes(slices.Collect(maps.Keys(need)))
 	var candidates []string
 	for p := range held {
-		for sfx := range suffixes {
+		for _, sfx := range suffixes {
 			candidates = append(candidates, p+v.currency+sfx, v.currency+p+sfx)
 		}
 	}

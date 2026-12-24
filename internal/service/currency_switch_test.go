@@ -35,6 +35,7 @@ func TestRestateHistoryKeepsTheStoredCurrency(t *testing.T) {
 		rebasedDay("2026-09-29", 1130, 1.13),
 		rebasedDay("2026-09-30", 1276, 1.16, deposit),
 	}
+	rows[1].AvailableMargin = 638
 
 	n, from := restateHistory(rows, "EUR")
 	if n != 2 || from != "USD" {
@@ -43,6 +44,7 @@ func TestRestateHistoryKeepsTheStoredCurrency(t *testing.T) {
 	fxNear(t, "day 1 equity in EUR", rows[0].TotalEquity, 1000)
 	fxNear(t, "day 2 equity in EUR", rows[1].TotalEquity, 1100)
 	fxNear(t, "breakdown in EUR", rows[1].Breakdown[connector.MarketStocks].Equity, 1100)
+	fxNear(t, "account free margin in EUR", rows[1].AvailableMargin, 550)
 	if deposit.Currency != "EUR" {
 		t.Fatalf("deposit currency = %s, want EUR", deposit.Currency)
 	}

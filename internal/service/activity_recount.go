@@ -38,6 +38,8 @@ var activityRecountScopes = map[string]recountScope{
 	// Funding records page back with no time filter; past fills are not read
 	// back by range.
 	"mexc": {fundingOnly: true},
+	// The whole deal history is served for any window.
+	"mt5": {markets: []string{connector.MarketCFD}},
 }
 
 func recountScopeFor(exchange string) (recountScope, bool) {
@@ -101,6 +103,7 @@ func (s *SyncService) RecountActivity(ctx context.Context, userUID, exchange, la
 		return nil, err
 	}
 
+	ctx = connector.WithExactDates(ctx)
 	since := reflowSince(rows, from)
 	// A venue asked past its horizon answers with nothing, which would empty
 	// the day rather than fix it.
@@ -228,7 +231,7 @@ func (s *SyncService) recountDay(rows []*repository.Snapshot, i int, exchange st
 		d.OldLongTrades, d.OldShortTrades = g.LongTrades, g.ShortTrades
 	}
 	switch {
-	case r.FromExternalRebuilder || r.IsHistorical:
+	case r.FromExternalRebuilder || r.IsHistorical || (markedReconstruction(exchange) && !isLiveMeasurement(r)):
 		d.Kept = "reconstructed day"
 	case !marketsAddUp(r.Breakdown):
 		d.Kept = "global does not add up to its markets"

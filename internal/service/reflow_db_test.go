@@ -1,6 +1,9 @@
 package service
 
 import (
+	"context"
+	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -100,5 +103,65 @@ func TestDBReflowRefusesAnOversizedWindow(t *testing.T) {
 	}
 	if _, err := h.sync.ReflowCashflows(h.ctx, dbUser, "binance", "main", days[4], days[0], false); err == nil {
 		t.Error("a reversed window was accepted")
+	}
+}
+
+// datedConnector records, for each read of activity, whether it was asked for
+// exact dates.
+type datedConnector struct {
+	*scriptedConnector
+	exact map[string]bool
+}
+
+func (c *datedConnector) GetTrades(ctx context.Context, from, to time.Time) ([]*connector.Trade, error) {
+	c.exact["trades"] = connector.ExactDatesWanted(ctx)
+	return c.scriptedConnector.GetTrades(ctx, from, to)
+}
+
+func (c *datedConnector) GetFundingFees(ctx context.Context, _ []string, _ time.Time) ([]*connector.FundingFee, error) {
+	c.exact["funding"] = connector.ExactDatesWanted(ctx)
+	return nil, nil
+}
+
+func (c *datedConnector) GetCashflows(ctx context.Context, since time.Time) ([]*connector.Cashflow, error) {
+	c.exact["cashflows"] = connector.ExactDatesWanted(ctx)
+	return c.scriptedConnector.GetCashflows(ctx, since)
+}
+
+// A tool that rewrites stored days asks for exact dates; the nightly sync takes
+// a guess over a day without its activity.
+func TestDBRewritesOfStoredDaysWantExactDates(t *testing.T) {
+	h := newDBHarness(t)
+	h.seedConnection(t, "mt5", "main", dbKey, dbSecret)
+	conn := &datedConnector{scriptedConnector: &scriptedConnector{exchange: "mt5", balances: []connector.Balance{{Equity: 1000, Available: 1000}}}}
+	h.plant(dbKey, dbSecret, conn)
+	today := startOfTodayUTC()
+	for _, tc := range []struct {
+		name string
+		run  func() error
+		want map[string]bool
+	}{
+		{"nightly sync", func() error {
+			if res := h.sync.SyncConnectionScheduledByLabel(h.ctx, dbUser, "mt5", "main"); !res.Success {
+				return errors.New(res.Error)
+			}
+			return nil
+		}, map[string]bool{"trades": false, "funding": false, "cashflows": false}},
+		{"recount", func() error {
+			_, err := h.sync.RecountActivity(h.ctx, dbUser, "mt5", "main", today, today, false)
+			return err
+		}, map[string]bool{"trades": true, "funding": true}},
+		{"reflow", func() error {
+			_, err := h.sync.ReflowCashflows(h.ctx, dbUser, "mt5", "main", today, today, false)
+			return err
+		}, map[string]bool{"cashflows": true}},
+	} {
+		conn.exact = map[string]bool{}
+		if err := tc.run(); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !maps.Equal(conn.exact, tc.want) {
+			t.Errorf("%s asked for exact dates %v, want %v", tc.name, conn.exact, tc.want)
+		}
 	}
 }

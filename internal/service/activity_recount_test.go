@@ -73,6 +73,46 @@ func TestRecountDayKeepsAReconstructedDay(t *testing.T) {
 	}
 }
 
+// A day MT5 rebuilt in the enclave carries no flag once stored. Recounted, a
+// night of swap would give it a market, and it would pass for a live day.
+func TestRecountDayKeepsADayRebuiltInTheEnclave(t *testing.T) {
+	d1 := time.Date(2026, 9, 12, 0, 0, 0, 0, time.UTC)
+	rows := []*repository.Snapshot{markedRebuiltRow(d1, 1000, 0, 0)}
+	swap := []*connector.FundingFee{{Amount: -3, Timestamp: d1.Add(-2 * time.Hour)}}
+
+	d := (&SyncService{}).recountDay(rows, 0, "mt5", []string{connector.MarketCFD}, nil, swap, true)
+	if d.Kept != "reconstructed day" || d.changed() || d.breakdown != nil {
+		t.Fatalf("reconstructed day touched: %+v", d)
+	}
+}
+
+// Live MT5 days were stored in lots, with the swap counted in the trading fees.
+func TestRecountDayRewritesALiveMT5Day(t *testing.T) {
+	d1 := time.Date(2026, 9, 12, 0, 0, 0, 0, time.UTC)
+	row := markedLiveRow(d1, 1000, 0)
+	for _, m := range []*repository.MarketMetrics{row.Breakdown.CFD, row.Breakdown.Global} {
+		m.AvailableMargin, m.Trades, m.LongTrades, m.Volume, m.LongVolume, m.TradingFees = 700, 1, 1, 0.11, 0.11, 6.5
+	}
+	trades := []*connector.Trade{{
+		ID: "1", Price: 1.1, Quantity: 0.1, USDNotional: 11000, Fee: 3.5, Side: "buy",
+		MarketType: connector.MarketCFD, Timestamp: d1.Add(-5 * time.Hour),
+	}}
+	swap := []*connector.FundingFee{{Amount: -3, Timestamp: d1.Add(-5 * time.Hour)}}
+
+	d := (&SyncService{}).recountDay([]*repository.Snapshot{row}, 0, "mt5", []string{connector.MarketCFD}, trades, swap, true)
+	if d.Kept != "" || !d.changed() {
+		t.Fatalf("live day kept: %+v", d)
+	}
+	for _, m := range []*repository.MarketMetrics{d.breakdown.CFD, d.breakdown.Global} {
+		if m.Trades != 1 || m.Volume != 11000 || m.TradingFees != 3.5 || m.FundingFees != 3 {
+			t.Fatalf("activity = %+v, want 1 trade, 11000 traded, 3.5 of commission and 3 of swap", m)
+		}
+		if m.Equity != 1000 || m.AvailableMargin != 700 {
+			t.Fatalf("equity or free margin moved: %+v", m)
+		}
+	}
+}
+
 func TestRecountOnlyVenuesThatReadAPastRange(t *testing.T) {
 	if _, ok := recountScopeFor("Bybit"); !ok {
 		t.Fatal("bybit not recountable")
@@ -86,6 +126,10 @@ func TestRecountOnlyVenuesThatReadAPastRange(t *testing.T) {
 		if !ok || !sc.fundingOnly || len(sc.markets) != 0 {
 			t.Fatalf("%s scope = %+v, want funding only: its fills are not read back", venue, sc)
 		}
+	}
+	mt, ok := recountScopeFor("mt5")
+	if !ok || mt.fundingOnly || len(mt.markets) != 1 || !containsMarket(mt.markets, connector.MarketCFD) {
+		t.Fatalf("mt5 scope = %+v, want its CFD fills", mt)
 	}
 	if _, ok := recountScopeFor("okx"); ok {
 		t.Fatal("okx recountable without a checked past-range reader")

@@ -161,6 +161,9 @@ func sortedKeys[V any](m map[string]V) []string {
 //     rebuilt from broker statements (IBKR Flex), which carry the equity and
 //     nothing about the trades, so the day's activity is unknown.
 //   - turnover: volume ÷ the equity of the same connections.
+//
+// A rebuilt day has its funding on global alone, the account's total, and its
+// free margin there too when the rebuild splits nothing by market.
 func activityOf(snaps map[string]*repository.Snapshot) dayActivity {
 	var out dayActivity
 	if len(snaps) == 0 {
@@ -180,12 +183,13 @@ func activityOf(snaps map[string]*repository.Snapshot) dayActivity {
 	for _, ex := range sortedKeys(snaps) {
 		snap := snaps[ex]
 		equity += snap.TotalEquity
-		markets := marketsOf(snap.Breakdown)
-		stated := false
-		for _, m := range markets {
+		split, stated := false, false
+		charged := 0.0
+		for _, m := range marketsOf(snap.Breakdown) {
 			if m == nil {
 				continue
 			}
+			split = true
 			if m.Equity != 0 || m.AvailableMargin != 0 {
 				stated = true
 				free += m.AvailableMargin
@@ -193,8 +197,22 @@ func activityOf(snaps map[string]*repository.Snapshot) dayActivity {
 					anyFree = true
 				}
 			}
-			funding += m.FundingFees
+			charged += m.FundingFees
 		}
+		commissions := snap.TotalFees
+		if b := snap.Breakdown; b != nil && b.Global != nil {
+			// A row read back has its funding in TotalFees too.
+			commissions = b.Global.TradingFees
+			if !split && b.Global.AvailableMargin != 0 {
+				stated, anyFree = true, true
+				free += b.Global.AvailableMargin
+			}
+			if charged == 0 {
+				charged = b.Global.FundingFees
+			}
+		}
+		funding += charged
+		fees += commissions
 		if !stated {
 			balancesKnown = false
 		}
@@ -203,7 +221,6 @@ func activityOf(snaps map[string]*repository.Snapshot) dayActivity {
 		}
 		trades += snap.TotalTrades
 		volume += snap.TotalVolume
-		fees += snap.TotalFees
 	}
 
 	if balancesKnown && anyFree && equity > 0 {
@@ -313,7 +330,7 @@ func (s *ReportService) GenerateReport(ctx context.Context, req *GenerateReportR
 		// is dated by the day it describes.
 		snapshots = snapshotsInPortfolio(snapshots, req.Portfolio.Stays)
 	}
-	snapshots = reportDays(onMeasuredDays(snapshots), req.StartDate, req.EndDate)
+	snapshots = fundingInUSD(reportDays(onMeasuredDays(snapshots), req.StartDate, req.EndDate))
 
 	if len(snapshots) < 2 {
 		return nil, fmt.Errorf("insufficient data: need at least 2 snapshots, got %d", len(snapshots))

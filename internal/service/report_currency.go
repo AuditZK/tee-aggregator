@@ -75,9 +75,35 @@ func snapshotsInCurrency(snapshots []*repository.Snapshot, rates fxRates, ccy st
 		c.Withdrawals /= r
 		c.TotalVolume /= r
 		c.TotalFees /= r
+		c.Breakdown = withEntries(snap.Breakdown, func(m repository.MarketMetrics) repository.MarketMetrics {
+			m.Equity /= r
+			m.AvailableMargin /= r
+			m.Volume /= r
+			m.LongVolume /= r
+			m.ShortVolume /= r
+			m.TradingFees /= r
+			m.FundingFees /= r
+			return m
+		})
 		out = append(out, &c)
 	}
 	return out, nil
+}
+
+// fundingInUSD values the funding of each row at the rate its balances took.
+// It is stored in the account's own currency, which only balances and flows
+// leave when a row is written.
+func fundingInUSD(snapshots []*repository.Snapshot) []*repository.Snapshot {
+	out := make([]*repository.Snapshot, len(snapshots))
+	for i, snap := range snapshots {
+		c := *snap
+		c.Breakdown = withEntries(snap.Breakdown, func(m repository.MarketMetrics) repository.MarketMetrics {
+			m.FundingFees *= accountRate(snap)
+			return m
+		})
+		out[i] = &c
+	}
+	return out
 }
 
 // snapshotRate is the USD value of one unit of ccy on the day snap was
@@ -89,6 +115,15 @@ func snapshotRate(snap *repository.Snapshot, rates fxRates, ccy string) (float64
 		return b.Global.FXRateToUSD, true
 	}
 	return rates.rate(ccy, truncDay(snap.Timestamp))
+}
+
+// accountRate is the USD value of one unit of the currency snap's account is
+// held in, on the day it was measured.
+func accountRate(snap *repository.Snapshot) float64 {
+	if b := snap.Breakdown; b != nil && b.Global != nil && b.Global.FXRateToUSD > 0 {
+		return b.Global.FXRateToUSD
+	}
+	return 1
 }
 
 // beforeDay keeps the snapshots dated before day: a day is dropped whole, not

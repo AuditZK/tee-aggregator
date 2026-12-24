@@ -167,7 +167,7 @@ var instantLedgerExchanges = map[string]bool{
 	"hyperliquid": true,
 	"ig":          true,
 	"ig_demo":     true,
-	"mt5":         true, // the connector reads deals the bridge dates ahead of the clock (mtDealClockSlack)
+	"mt5":         true,
 	"okx":         true,
 	"polymarket":  true,
 	"predictfun":  true,
@@ -3652,12 +3652,12 @@ func contradictedDayOf(rebuilt, existing []*repository.Snapshot, lagged bool) (*
 // clampAvailableMargin holds the invariant that free margin cannot exceed the
 // equity it is drawn from. Venues report the two on different bases: Binance
 // derives availableBalance from the wallet while equity is the margin balance,
-// and MT5 reports free margin against the account balance — so an account
-// sitting on an unrealized loss came out with more margin free than it owned.
-// Every offending row was off by exactly the unrealized loss. A venue that
-// genuinely lends beyond equity (an MT5 credit line) is flattened to equity
-// here too; representing that would take a field of its own rather than a
-// free-margin figure the dashboard reads against equity.
+// and an MT5 account whose free margin is not known gives its balance instead
+// — so an account sitting on an unrealized loss came out with more margin free
+// than it owned. Every offending row was off by exactly the unrealized loss. A
+// venue that genuinely lends beyond equity (an MT5 credit line) is flattened to
+// equity here too; representing that would take a field of its own rather than
+// a free-margin figure the dashboard reads against equity.
 func clampAvailableMargin(available, equity float64) float64 {
 	if available > equity {
 		return equity
@@ -3797,7 +3797,7 @@ func buildHistoricalSnapshots(
 		}
 
 		breakdown := &repository.MarketBreakdown{}
-		var totalAvailMargin float64
+		totalAvailMargin := h.AvailableMargin
 		for mt, mb := range h.Breakdown {
 			metrics := &repository.MarketMetrics{
 				Equity:          mb.Equity,
