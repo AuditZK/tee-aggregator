@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -51,6 +52,38 @@ func TestBenchmarkService_InternalTokenHeader(t *testing.T) {
 			t.Fatalf("X-Internal-Token must be absent when no token is configured")
 		}
 	})
+}
+
+// SPY and SPY-TR differ only by their dividends, so a report signed under one
+// name with the series of the other would look right. The name goes out as
+// asked, and the returns are those of the series that came back.
+func TestBenchmarkService_TotalReturnIndexIsItsOwnSeries(t *testing.T) {
+	const day = `{"date":"2026-01-0%d","close":%v,"adjustedClose":%v}`
+	series := map[string][2]float64{
+		"/api/v1/benchmarks/SPY/daily":    {100, 99},
+		"/api/v1/benchmarks/SPY-TR/daily": {100, 101},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		closes, ok := series[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"success":true,"data":{"data":[`+day+`,`+day+`]}}`,
+			1, closes[0], closes[0], 2, closes[1], closes[1])
+	}))
+	defer srv.Close()
+
+	s := NewBenchmarkService(srv.URL, "")
+	for name, want := range map[string]float64{"SPY": -0.01, "SPY-TR": 0.01} {
+		got, err := s.DailyReturnsByDate(context.Background(), name, time.Now().AddDate(0, -1, 0), time.Now())
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if math.Abs(got["2026-01-02"]-want) > 1e-12 {
+			t.Fatalf("%s returned %v, want %v", name, got["2026-01-02"], want)
+		}
+	}
 }
 
 // The enclave annualises on 365 calendar days everywhere — snapshots are taken

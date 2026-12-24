@@ -26,7 +26,7 @@ var (
 	cuidRegex     = regexp.MustCompile(`^c[a-z0-9]{20,30}$`)
 	exchangeRegex = regexp.MustCompile(`^[a-z0-9_-]+$`)
 	// Format check only — the benchmark-service is the authority on which
-	// symbols exist (SPY, QQQ, VTI, BTC-USD, CD20, CD100, ...).
+	// symbols exist (SPY, SPY-TR, QQQ, VTI, BTC-USD, CD20, CD100, ...).
 	benchmarkRegex = regexp.MustCompile(`^[A-Za-z0-9-]{1,16}$`)
 	currencyRegex  = regexp.MustCompile(`^[A-Z]{3}$`)
 )
