@@ -112,6 +112,7 @@ This is a full rewrite of the [TypeScript enclave](https://github.com/AuditZK/ze
 ║  │  Exchange Connectors (internal/connector)             │ ║
 ║  │  - Native HTTP connectors (no CCXT)                  │ ║
 ║  │  - Binance, Bybit, OKX, Kraken, Deribit, MEXC       │ ║
+║  │  - Kraken Futures (perps and dated futures)          │ ║
 ║  │  - Bitget, KuCoin, Coinbase, Gate, BingX, Huobi,     │ ║
 ║  │    Bitstamp                                          │ ║
 ║  │  - IBKR (Flex Report), Alpaca, TradeStation          │ ║

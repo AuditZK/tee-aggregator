@@ -53,6 +53,7 @@ func TestFundingFeesLandWithTheirTrades(t *testing.T) {
 		// Perp venues fund swaps — today's behaviour, which must not move.
 		{exchange: "hyperliquid", want: connector.MarketSwap},
 		{exchange: "deribit", want: connector.MarketSwap},
+		{exchange: "kraken_futures", want: connector.MarketSwap},
 		{exchange: "mexc", want: connector.MarketSwap},
 	}
 
@@ -102,5 +103,25 @@ func TestIGEquityAndTradesLandInOneBucket(t *testing.T) {
 
 	if tradeBucket.equity != 10000 {
 		t.Fatal("IG equity filed in a different bucket than IG trades — one bucket carries trades with no equity, the other equity with no trades")
+	}
+}
+
+// Kraken Futures files one equity figure under the venue's primary market, and
+// its perpetual fills carry the swap type. They must meet, or the snapshot
+// splits into a bucket of trades with no equity and one of equity with none.
+func TestKrakenFuturesEquityAndPerpetualFillsLandInOneBucket(t *testing.T) {
+	svc := &SyncService{}
+
+	agg := svc.aggregateTrades([]*connector.Trade{
+		{ID: "t1", Price: 60000, Quantity: 0.1, Side: "buy", MarketType: connector.MarketSwap, Timestamp: time.Now()},
+	})
+	tradeBucket := agg.getOrCreateMarket(connector.MarketSwap)
+	if tradeBucket.trades != 1 {
+		t.Fatalf("swap trades = %d, want 1", tradeBucket.trades)
+	}
+
+	agg.getOrCreateMarket(primaryMarketType("kraken_futures")).equity = 10000
+	if tradeBucket.equity != 10000 {
+		t.Fatal("Kraken Futures equity filed away from its perpetual fills")
 	}
 }

@@ -116,6 +116,18 @@ func TestSpotPricingOutage_FailsTheBalance(t *testing.T) {
 			},
 		},
 		{
+			name: "kraken_futures",
+			routes: map[string]func(w http.ResponseWriter){
+				"/derivatives/api/v3/accounts": body(`{"result":"success","accounts":{"cash":{"type":"cashAccount","balances":{"xbt":"1.0"}}}}`),
+				"/derivatives/api/v3/tickers":  down(http.StatusForbidden),
+			},
+			connect: func(_ *testing.T, srv *httptest.Server) Connector {
+				c := NewKrakenFutures(&Credentials{APIKey: "k", APISecret: "c2VjcmV0"})
+				c.baseURL = srv.URL
+				return c
+			},
+		},
+		{
 			name: "kraken",
 			routes: map[string]func(w http.ResponseWriter){
 				"/0/private/Balance": body(`{"error":[],"result":{"XXBT":"1.0"}}`),

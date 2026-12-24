@@ -51,6 +51,8 @@ func (f *Factory) Create(creds *Credentials) (Connector, error) {
 		return NewOKX(creds), nil
 	case "kraken":
 		return NewKraken(creds), nil
+	case "kraken_futures":
+		return NewKrakenFutures(creds), nil
 	case "deribit":
 		return NewDeribit(creds), nil
 	case "mexc":
@@ -130,6 +132,7 @@ func (f *Factory) SupportedExchanges() []string {
 		"bybit",
 		"okx",
 		"kraken",
+		"kraken_futures",
 		"deribit",
 		"bitget",
 		"mexc",

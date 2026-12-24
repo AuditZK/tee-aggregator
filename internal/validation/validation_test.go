@@ -43,6 +43,7 @@ func TestValidateExchange(t *testing.T) {
 		{"binanceusdm", "binanceusdm", false},
 		{"bybit", "bybit", false},
 		{"kraken", "kraken", false},
+		{"kraken_futures", "kraken_futures", false},
 		{"deribit", "deribit", false},
 		{"mt4", "mt4", false},
 		{"mt5", "mt5", false},
@@ -269,6 +270,16 @@ func TestValidateReportRequest(t *testing.T) {
 				UserUID: "user_abc1234567890", StartDate: "2025-01-01", EndDate: "2025-12-31",
 			},
 			false,
+		},
+		{
+			"index with dividends reinvested",
+			&ReportRequest{UserUID: "user_abc1234567890", Benchmark: "SPY-TR"},
+			false,
+		},
+		{
+			"benchmark that would leave its path segment",
+			&ReportRequest{UserUID: "user_abc1234567890", Benchmark: "SPY/../fx"},
+			true,
 		},
 		{
 			"missing start (optional)",
