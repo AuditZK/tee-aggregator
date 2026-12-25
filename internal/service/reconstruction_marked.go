@@ -44,6 +44,18 @@ type LiveDayOverlap struct {
 	LiveDeposits       float64
 	RebuiltWithdrawals float64
 	LiveWithdrawals    float64
+	RebuiltFreeMargin  *float64
+	LiveFreeMargin     *float64
+}
+
+// statedFreeMargin is a row's free margin, nil at zero: a margin the broker
+// did not give is stored as zero.
+func statedFreeMargin(sn *repository.Snapshot) *float64 {
+	if sn.Breakdown == nil || sn.Breakdown.Global == nil || sn.Breakdown.Global.AvailableMargin == 0 {
+		return nil
+	}
+	free := sn.Breakdown.Global.AvailableMargin
+	return &free
 }
 
 // markedCut is a marked reconstruction split at the connection's first live
@@ -109,6 +121,7 @@ func cutMarkedAtFirstLiveDay(rebuilt, stored []*repository.Snapshot) markedCut {
 			RebuiltRealized: r.RealizedBalance, LiveRealized: e.RealizedBalance,
 			RebuiltDeposits: r.Deposits, LiveDeposits: e.Deposits,
 			RebuiltWithdrawals: r.Withdrawals, LiveWithdrawals: e.Withdrawals,
+			RebuiltFreeMargin: statedFreeMargin(r), LiveFreeMargin: statedFreeMargin(e),
 		})
 		gap := math.Abs(r.TotalEquity-e.TotalEquity) / e.TotalEquity
 		if gap > c.maxGap {

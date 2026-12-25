@@ -48,6 +48,9 @@ func TestCutMarkedAtFirstLiveDay(t *testing.T) {
 		markedLiveRow(utcDay(2026, 9, 12), 5310, 0),
 	}
 
+	rebuilt[3].Breakdown.Global.AvailableMargin = 4700
+	stored[2].Breakdown.Global.AvailableMargin = 4710
+
 	c := cutMarkedAtFirstLiveDay(rebuilt, stored)
 	if !c.firstLive.Equal(firstLive) || len(c.kept) != 2 || c.dropped != 4 {
 		t.Fatalf("first live %s, kept %d, dropped %d", c.firstLive, len(c.kept), c.dropped)
@@ -60,6 +63,14 @@ func TestCutMarkedAtFirstLiveDay(t *testing.T) {
 	}
 	if o := c.overlap[2]; !o.Day.Equal(utcDay(2026, 9, 12)) || o.RebuiltEquity != 5300 || o.LiveEquity != 5310 || o.RebuiltWithdrawals != 50 {
 		t.Errorf("third pair: %+v", o)
+	}
+	if o := c.overlap[1]; o.RebuiltFreeMargin == nil || *o.RebuiltFreeMargin != 4700 || o.LiveFreeMargin == nil || *o.LiveFreeMargin != 4710 {
+		t.Errorf("free margin of the second pair: %v rebuilt, %v live, want 4700 and 4710", o.RebuiltFreeMargin, o.LiveFreeMargin)
+	}
+	for _, i := range []int{0, 2} {
+		if o := c.overlap[i]; o.RebuiltFreeMargin != nil || o.LiveFreeMargin != nil {
+			t.Errorf("pair %d states a free margin no row gives: %+v", i, o)
+		}
 	}
 	h := c.handover
 	if h == nil || h.Deposits != 1000 || h.TotalEquity != 5400 || h.Breakdown.CFD == nil {

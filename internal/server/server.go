@@ -598,6 +598,8 @@ func liveDayCutJSON(c *service.LiveDayCut) map[string]any {
 			"live_deposits":       o.LiveDeposits,
 			"rebuilt_withdrawals": o.RebuiltWithdrawals,
 			"live_withdrawals":    o.LiveWithdrawals,
+			"rebuilt_free_margin": o.RebuiltFreeMargin,
+			"live_free_margin":    o.LiveFreeMargin,
 		})
 	}
 	out["overlap"] = overlap
