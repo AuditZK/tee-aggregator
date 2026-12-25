@@ -81,6 +81,10 @@ func (f *Factory) Create(creds *Credentials) (Connector, error) {
 		return NewTradeStation(creds), nil
 	case "tastytrade":
 		return NewTastytrade(creds), nil
+	case "saxo":
+		return NewSaxo(creds, false), nil
+	case "saxo_sim":
+		return NewSaxo(creds, true), nil
 
 	// DEX (read-only, wallet address)
 	case "hyperliquid":
@@ -146,6 +150,8 @@ func (f *Factory) SupportedExchanges() []string {
 		"alpaca",
 		"tradestation",
 		"tastytrade",
+		"saxo",
+		"saxo_sim",
 		"hyperliquid",
 		"lighter",
 		"polymarket",

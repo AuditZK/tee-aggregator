@@ -7,10 +7,11 @@ import (
 	"github.com/trackrecord/enclave/internal/repository"
 )
 
-// Only the venues whose accounts were inventoried are converted; adding one
-// must be a decision, not a side effect.
+// Only the venues whose accounts were inventoried are converted, and Saxo,
+// converted from its first stored day; adding one must be a decision, not a
+// side effect.
 func TestConvertedVenuesAreExactlyTheInventoriedOnes(t *testing.T) {
-	want := map[string]bool{"ibkr": true, "ctrader": true, "ig": true}
+	want := map[string]bool{"ibkr": true, "ctrader": true, "ig": true, "saxo": true, "saxo_sim": true}
 	for _, ex := range connector.NewFactory().SupportedExchanges() {
 		if got := convertsExchange(ex); got != want[ex] {
 			t.Errorf("convertsExchange(%q) = %v, want %v", ex, got, want[ex])

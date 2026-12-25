@@ -56,7 +56,11 @@ var fxConvertible = map[string]bool{
 // which accounts are not in USD. Its stored days are converted by the first
 // converted sync (ensureStoredConverted), so it joins once its accounts are
 // known. IG joined once every IG account was inventoried.
-var fxConvertedExchanges = map[string]bool{"ibkr": true, "ctrader": true, "ig": true}
+var fxConvertedExchanges = map[string]bool{
+	"ibkr": true, "ctrader": true, "ig": true,
+	// No Saxo day was ever stored unconverted, so there is no history to inventory.
+	"saxo": true, "saxo_sim": true,
+}
 
 func convertsExchange(exchange string) bool {
 	return fxConvertedExchanges[strings.ToLower(strings.TrimSpace(exchange))]
