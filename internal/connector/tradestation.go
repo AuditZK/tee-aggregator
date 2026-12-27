@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,6 +27,9 @@ type TradeStation struct {
 	accessToken  string
 	tokenExpiry  time.Time
 	client       *http.Client
+
+	mu      sync.Mutex
+	account string
 }
 
 // NewTradeStation creates a new TradeStation connector
@@ -142,31 +146,42 @@ func (t *TradeStation) TestConnection(ctx context.Context) error {
 	return err
 }
 
-func (t *TradeStation) GetBalance(ctx context.Context) (*Balance, error) {
-	// Get accounts first
+// firstAccount is the account every read goes to, "" when the login has none.
+// It is settled once: the venue can list them in another order the next time,
+// and the account checked must be the one whose balance was read.
+func (t *TradeStation) firstAccount(ctx context.Context) (string, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.account != "" {
+		return t.account, nil
+	}
 	body, err := t.doRequest(ctx, tradestationPathAccounts)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Accounts []struct {
+			AccountID venueID `json:"AccountID"`
+		} `json:"Accounts"`
+	}
+	if err := parseAccountID("tradestation", body, &resp); err != nil {
+		return "", err
+	}
+	if len(resp.Accounts) > 0 {
+		t.account = string(resp.Accounts[0].AccountID)
+	}
+	return t.account, nil
+}
+
+func (t *TradeStation) GetBalance(ctx context.Context) (*Balance, error) {
+	accountID, err := t.firstAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	var accountsResp struct {
-		Accounts []struct {
-			AccountID   string `json:"AccountID"`
-			AccountType string `json:"AccountType"`
-		} `json:"Accounts"`
-	}
-
-	if err := json.Unmarshal(body, &accountsResp); err != nil {
-		return nil, err
-	}
-
-	if len(accountsResp.Accounts) == 0 {
+	if accountID == "" {
 		return nil, fmt.Errorf("no accounts found")
 	}
-
-	// Get balances for first account
-	accountID := accountsResp.Accounts[0].AccountID
-	body, err = t.doRequest(ctx, fmt.Sprintf("/brokerage/accounts/%s/balances", accountID))
+	body, err := t.doRequest(ctx, fmt.Sprintf("/brokerage/accounts/%s/balances", accountID))
 	if err != nil {
 		return nil, err
 	}
@@ -199,28 +214,11 @@ func (t *TradeStation) GetBalance(ctx context.Context) (*Balance, error) {
 }
 
 func (t *TradeStation) GetPositions(ctx context.Context) ([]*Position, error) {
-	// Get accounts first
-	body, err := t.doRequest(ctx, tradestationPathAccounts)
-	if err != nil {
+	accountID, err := t.firstAccount(ctx)
+	if err != nil || accountID == "" {
 		return nil, err
 	}
-
-	var accountsResp struct {
-		Accounts []struct {
-			AccountID string `json:"AccountID"`
-		} `json:"Accounts"`
-	}
-
-	if err := json.Unmarshal(body, &accountsResp); err != nil {
-		return nil, err
-	}
-
-	if len(accountsResp.Accounts) == 0 {
-		return nil, nil
-	}
-
-	accountID := accountsResp.Accounts[0].AccountID
-	body, err = t.doRequest(ctx, fmt.Sprintf("/brokerage/accounts/%s/positions", accountID))
+	body, err := t.doRequest(ctx, fmt.Sprintf("/brokerage/accounts/%s/positions", accountID))
 	if err != nil {
 		return nil, err
 	}
@@ -277,31 +275,14 @@ func (t *TradeStation) GetPositions(ctx context.Context) ([]*Position, error) {
 }
 
 func (t *TradeStation) GetTrades(ctx context.Context, start, end time.Time) ([]*Trade, error) {
-	// Get accounts first
-	body, err := t.doRequest(ctx, tradestationPathAccounts)
-	if err != nil {
+	accountID, err := t.firstAccount(ctx)
+	if err != nil || accountID == "" {
 		return nil, err
 	}
-
-	var accountsResp struct {
-		Accounts []struct {
-			AccountID string `json:"AccountID"`
-		} `json:"Accounts"`
-	}
-
-	if err := json.Unmarshal(body, &accountsResp); err != nil {
-		return nil, err
-	}
-
-	if len(accountsResp.Accounts) == 0 {
-		return nil, nil
-	}
-
-	accountID := accountsResp.Accounts[0].AccountID
 	path := fmt.Sprintf("/brokerage/accounts/%s/orders?since=%s",
 		accountID, start.Format("2006-01-02"))
 
-	body, err = t.doRequest(ctx, path)
+	body, err := t.doRequest(ctx, path)
 	if err != nil {
 		return nil, err
 	}

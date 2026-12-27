@@ -327,22 +327,8 @@ func (t *TradeStation) PicksAccount() bool { return true }
 
 // AccountID is the first account of the login, the one GetBalance reads.
 func (t *TradeStation) AccountID(ctx context.Context) (string, error) {
-	body, err := t.doRequest(ctx, tradestationPathAccounts)
-	if err != nil {
-		return "", err
-	}
-	var resp struct {
-		Accounts []struct {
-			AccountID venueID `json:"AccountID"`
-		} `json:"Accounts"`
-	}
-	if err := parseAccountID("tradestation", body, &resp); err != nil {
-		return "", err
-	}
-	if len(resp.Accounts) == 0 {
-		return "", nil
-	}
-	return statedAccountID(resp.Accounts[0].AccountID), nil
+	account, err := t.firstAccount(ctx)
+	return statedAccountID(venueID(account)), err
 }
 
 // AccountID names the login at its broker. The server's own name stays out of
