@@ -262,7 +262,7 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 	// refresh token every time it does — storing the request's pair wrote a
 	// refresh token the broker had already invalidated, so the connection was
 	// born dead and failed its first nightly sync with ACCESS_DENIED.
-	pinnedAccounts, err := s.brokerAccountsAtConnect(ctx, testConn, req.UserUID, normalizedExchange, normalizedLabel)
+	pinnedAccounts, err := s.brokerAccountsAtConnect(ctx, testConn, req.UserUID, normalizedExchange, normalizedLabel, credentialsHash)
 	if err != nil {
 		return err
 	}
@@ -321,7 +321,7 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 		}
 	}
 
-	if err := s.createInPlace(ctx, conn, req, testConn, testErr == nil); err != nil {
+	if err := s.createInPlace(ctx, conn, req, testConn, testErr == nil, pinnedAccounts); err != nil {
 		if errors.Is(err, repository.ErrAlreadyExists) {
 			return fmt.Errorf("%w: %s", ErrConnectionAlreadyExists, ExistingConnectionNoopMessage)
 		}

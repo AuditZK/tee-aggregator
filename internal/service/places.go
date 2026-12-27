@@ -97,8 +97,8 @@ func (s *ConnectionService) precheckPlace(ctx context.Context, req *CreateConnec
 // createInPlace stores the connection if its place is still free. A label
 // with snapshots keeps them apart: unless the new connection is proven to read
 // the same account, nothing older than today may be imported under it.
-func (s *ConnectionService) createInPlace(ctx context.Context, conn *repository.ExchangeConnection, req *CreateConnectionRequest, testConn connector.Connector, tested bool) error {
-	knownAccount, err := s.heldToLabelAccounts(ctx, testConn, tested, conn)
+func (s *ConnectionService) createInPlace(ctx context.Context, conn *repository.ExchangeConnection, req *CreateConnectionRequest, testConn connector.Connector, tested bool, pinned string) error {
+	knownAccount, err := s.heldToLabelAccounts(ctx, testConn, tested, conn, pinned)
 	if err != nil {
 		return err
 	}

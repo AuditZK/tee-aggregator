@@ -109,8 +109,13 @@ func (s *ConnectionService) rememberCredentials(ctx context.Context, conn *repos
 // heldToLabelAccounts reports whether conn can only read the accounts already
 // recorded for its label: brokerAccountsAtConnect refused any other, and when
 // the broker did not answer the test GuardBrokerAccounts will. A broker that
-// answered without naming an account proves nothing.
-func (s *ConnectionService) heldToLabelAccounts(ctx context.Context, testConn connector.Connector, tested bool, conn *repository.ExchangeConnection) (bool, error) {
+// answered without naming an account proves nothing. A key that opens one
+// account is held to it only by the pin its test just took.
+func (s *ConnectionService) heldToLabelAccounts(ctx context.Context, testConn connector.Connector, tested bool, conn *repository.ExchangeConnection, pinned string) (bool, error) {
+	if _, ok := s.identifiesAccount(ctx, testConn); ok {
+		known, err := s.repo.LabelAccounts(ctx, conn.UserUID, conn.Exchange, conn.Label)
+		return pinned != "" && known == pinned, err
+	}
 	scoped, ok := testConn.(connector.AccountScoped)
 	if !ok || !s.repo.HasBrokerAccountsCol(ctx) || (tested && len(scoped.MeasuredAccounts()) == 0) {
 		return false, nil

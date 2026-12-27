@@ -14,7 +14,7 @@ func (h *dbHarness) dropConnection(t *testing.T, label string) {
 }
 
 func (h *dbHarness) atConnect(label string, accounts ...string) (string, error) {
-	return h.connSvc.brokerAccountsAtConnect(h.ctx, &scopedStub{accounts: accounts}, dbUser, "ibkr", label)
+	return h.connSvc.brokerAccountsAtConnect(h.ctx, &scopedStub{accounts: accounts}, dbUser, "ibkr", label, "")
 }
 
 // The gateway deletes the row of a removed connection and keeps its

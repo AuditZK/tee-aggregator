@@ -1408,6 +1408,16 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 	if !ok {
 		return result
 	}
+	if err := s.connSvc.PinKeyAccount(ctx, conn, connMeta); err != nil {
+		result.Error = egressSyncError("check account", err)
+		s.logger.Error("live snapshot refused: account not the connection's",
+			zap.String("user_uid", connMeta.UserUID),
+			zap.String("exchange", connMeta.Exchange),
+			zap.String("label", connMeta.Label),
+			zap.Error(err),
+		)
+		return result
+	}
 
 	// The snapshot lands at startOfDay (today 00:00 UTC), so trades and
 	// cashflows come from the window before it: 24h, or back to the last

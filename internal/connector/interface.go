@@ -109,6 +109,18 @@ type AccountScoped interface {
 	MeasuredAccounts() []string
 }
 
+// AccountIdentifier is implemented by connectors whose credentials open one
+// account, for as long as they last. The service pins a connection to it, so a
+// key of another account cannot continue the history a label already holds.
+// Connectors whose credentials reach several accounts are AccountScoped.
+type AccountIdentifier interface {
+	// AccountID returns the venue's own id of the account the credentials
+	// read: the same for every key of that account, another for a sub-account.
+	// "" when the venue answered without naming one. It is personal data: only
+	// its per-user fingerprint is stored, and it never reaches a log.
+	AccountID(ctx context.Context) (string, error)
+}
+
 // CapabilityWarner is implemented by connectors that can discover, during a
 // balance fetch, that the stored API key cannot read part of the account —
 // e.g. a Binance key without the Futures scope answering -2015 on every fapi

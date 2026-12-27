@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/trackrecord/enclave/internal/connector"
+	"github.com/trackrecord/enclave/internal/repository"
 )
 
 // ErrBrokerAccountsChanged refuses a statement that measures other broker
@@ -137,7 +138,11 @@ func (s *ConnectionService) checkLabelAccounts(ctx context.Context, userUID, exc
 // user on the same exchange already measures. On an OAuth exchange a paused one
 // counts too: its label is numbered, and the account would take a second number.
 func (s *ConnectionService) checkBrokerAccountsFree(ctx context.Context, userUID, exchange, ownLabel, pinned string) error {
-	others, err := s.repo.BrokerAccountsByUser(ctx, userUID, exchange, isOAuthExchange(exchange))
+	return s.checkAccountsFree(ctx, userUID, exchange, ownLabel, pinned, isOAuthExchange(exchange))
+}
+
+func (s *ConnectionService) checkAccountsFree(ctx context.Context, userUID, exchange, ownLabel, pinned string, paused bool) error {
+	others, err := s.repo.BrokerAccountsByUser(ctx, userUID, exchange, paused)
 	if err != nil {
 		return fmt.Errorf("read other pinned accounts: %w", err)
 	}
@@ -152,7 +157,10 @@ func (s *ConnectionService) checkBrokerAccountsFree(ctx context.Context, userUID
 // brokerAccountsAtConnect returns the pin a new connection takes from the
 // statement its test read, refusing accounts another connection measures.
 // Empty when the connector cannot tell or the test read no statement.
-func (s *ConnectionService) brokerAccountsAtConnect(ctx context.Context, conn connector.Connector, userUID, exchange, label string) (string, error) {
+func (s *ConnectionService) brokerAccountsAtConnect(ctx context.Context, conn connector.Connector, userUID, exchange, label, credentialsHash string) (string, error) {
+	if identifier, ok := s.identifiesAccount(ctx, conn); ok {
+		return s.keyAccountAtConnect(ctx, identifier, userUID, exchange, label, credentialsHash)
+	}
 	scoped, ok := conn.(connector.AccountScoped)
 	if !ok || s.repo == nil || !s.repo.HasBrokerAccountsCol(ctx) {
 		return "", nil
@@ -182,6 +190,10 @@ func (s *ConnectionService) UnpinBrokerAccounts(ctx context.Context, userUID, ex
 		return fmt.Errorf("connection service not configured")
 	}
 	conn, err := s.repo.GetByUserExchangeLabel(ctx, userUID, exchange, label)
+	if errors.Is(err, repository.ErrNotFound) {
+		// Deleted, and its label now refuses the key meant to replace it.
+		return s.repo.ForgetLabelAccounts(ctx, userUID, exchange, label)
+	}
 	if err != nil {
 		return fmt.Errorf("look up connection: %w", err)
 	}
