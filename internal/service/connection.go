@@ -262,7 +262,7 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 	// refresh token every time it does — storing the request's pair wrote a
 	// refresh token the broker had already invalidated, so the connection was
 	// born dead and failed its first nightly sync with ACCESS_DENIED.
-	pinnedAccounts, err := s.brokerAccountsAtConnect(ctx, testConn, req.UserUID, normalizedExchange, normalizedLabel)
+	pinnedAccounts, err := s.brokerAccountsAtConnect(ctx, testConn, req.UserUID, normalizedExchange, normalizedLabel, credentialsHash)
 	if err != nil {
 		return err
 	}
@@ -321,26 +321,11 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 		}
 	}
 
-	if err := s.createInPlace(ctx, conn, req, testConn, testErr == nil); err != nil {
+	if err := s.createInPlace(ctx, conn, req, testConn, testErr == nil, pinnedAccounts); err != nil {
 		if errors.Is(err, repository.ErrAlreadyExists) {
 			return fmt.Errorf("%w: %s", ErrConnectionAlreadyExists, ExistingConnectionNoopMessage)
 		}
 		return err
-	}
-	if pinnedAccounts != "" {
-		err := s.repo.SetBrokerAccounts(ctx, conn.ID, pinnedAccounts)
-		if err == nil {
-			err = s.repo.RememberLabelAccounts(ctx, req.UserUID, normalizedExchange, normalizedLabel, pinnedAccounts, conn.CreatedAt)
-		}
-		if err != nil && s.logger != nil {
-			// The first statement pins it instead.
-			s.logger.Warn("pin broker accounts at connect failed",
-				zap.String("user_uid", req.UserUID),
-				zap.String("exchange", normalizedExchange),
-				zap.String("label", normalizedLabel),
-				zap.Error(err),
-			)
-		}
 	}
 
 	// TS parity: capture exchange metadata (KYC level + paper/live status)

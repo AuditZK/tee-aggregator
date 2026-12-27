@@ -110,10 +110,10 @@ func TestDBBrokerAccountsAtConnect_RefusesAnAccountAlreadyConnected(t *testing.T
 	if err := h.connSvc.GuardBrokerAccounts(h.ctx, dbUser, "ibkr", "main", []string{"U0000001"}, false); err != nil {
 		t.Fatalf("pin main: %v", err)
 	}
-	if _, err := h.connSvc.brokerAccountsAtConnect(h.ctx, &scopedStub{accounts: []string{"U0000001"}}, dbUser, "ibkr", "copy"); !errors.Is(err, ErrBrokerAccountMeasured) {
+	if _, err := h.connSvc.brokerAccountsAtConnect(h.ctx, &scopedStub{accounts: []string{"U0000001"}}, dbUser, "ibkr", "copy", ""); !errors.Is(err, ErrBrokerAccountMeasured) {
 		t.Fatalf("error %v, want ErrBrokerAccountMeasured", err)
 	}
-	pinned, err := h.connSvc.brokerAccountsAtConnect(h.ctx, &scopedStub{accounts: []string{"U0000001F"}}, dbUser, "ibkr", "segment")
+	pinned, err := h.connSvc.brokerAccountsAtConnect(h.ctx, &scopedStub{accounts: []string{"U0000001F"}}, dbUser, "ibkr", "segment", "")
 	if err != nil || pinned == "" {
 		t.Fatalf("pin %q, error %v: the segment alone is free", pinned, err)
 	}

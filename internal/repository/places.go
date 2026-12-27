@@ -8,10 +8,15 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type rowQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
 type placeQuerier interface {
@@ -26,6 +31,9 @@ type PlaceRow struct {
 	Active       bool
 	Paused       bool
 	HasSnapshots bool
+	// Accounts holds the fingerprints of every connection under the label,
+	// comma separated, empty when none is pinned.
+	Accounts string
 }
 
 // LabelMemory is what label_history_floors keeps of a label, zero when it
@@ -33,6 +41,9 @@ type PlaceRow struct {
 type LabelMemory struct {
 	Floor           time.Time
 	CredentialsHash string
+	// Accounts is the label's record in label_broker_accounts, given to the
+	// decision of CreateInPlace and nowhere else.
+	Accounts string
 }
 
 // HasLabelFloors reports whether the schema includes label_history_floors
@@ -59,12 +70,16 @@ func (r *ConnectionRepo) placeRows(ctx context.Context, q placeQuerier, userUID 
 	}
 	r.capMu.Unlock()
 	uid, active := r.qcol("user_uid"), "COALESCE("+r.qcol("is_active")+", false)"
+	accounts := "''"
+	if r.HasBrokerAccountsCol(ctx) {
+		accounts = "COALESCE(string_agg(" + r.qcol("broker_accounts") + ", ','), '')"
+	}
 
 	rows, err := q.Query(ctx, `
-		SELECT exchange, TRIM(COALESCE(label, '')), bool_or(`+active+`), bool_or(NOT `+active+`), false
+		SELECT exchange, TRIM(COALESCE(label, '')), bool_or(`+active+`), bool_or(NOT `+active+`), false, `+accounts+`
 		FROM exchange_connections WHERE `+uid+` = $1 GROUP BY 1, 2
 		UNION ALL
-		SELECT DISTINCT exchange, `+snapshotLabel+`, false, false, true
+		SELECT DISTINCT exchange, `+snapshotLabel+`, false, false, true, ''
 		FROM snapshot_data WHERE `+uid+` = $1 AND LOWER(TRIM(exchange)) <> 'all'`, userUID)
 	if err != nil {
 		return nil, fmt.Errorf("list places: %w", err)
@@ -78,12 +93,15 @@ func (r *ConnectionRepo) placeRows(ctx context.Context, q placeQuerier, userUID 
 
 // CreateInPlace inserts a connection once decide accepts it, given the user's
 // places and what is remembered of the label, and stores the memory decide
-// returns. One user's calls run one at a time, so two of them cannot both take
-// the last place. decide must not touch the database or the network: the
+// returns and the connection's accounts. One user's calls run one at a time, so two
+// of them cannot both take the last place, nor the same account under two
+// labels. decide must not touch the database or the network: the
 // transaction holds a connection of the pool.
 func (r *ConnectionRepo) CreateInPlace(ctx context.Context, conn *ExchangeConnection, decide func([]PlaceRow, LabelMemory) (LabelMemory, error)) error {
 	// Probed before the transaction: the probe takes its own pool connection.
 	hasFloors := r.HasLabelFloors(ctx)
+	pins := conn.BrokerAccounts != "" && r.HasBrokerAccountsCol(ctx)
+	hasAccounts, watched := r.HasLabelAccountsTable(ctx), r.hasLabelWatch(ctx)
 
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -104,12 +122,27 @@ func (r *ConnectionRepo) CreateInPlace(ctx context.Context, conn *ExchangeConnec
 			return err
 		}
 	}
+	if hasAccounts {
+		if memory.Accounts, err = labelAccounts(ctx, tx, conn.UserUID, conn.Exchange, conn.Label); err != nil {
+			return err
+		}
+	}
 	next, err := decide(places, memory)
 	if err != nil {
 		return err
 	}
 	if err := r.create(ctx, tx, conn); err != nil {
 		return err
+	}
+	if pins {
+		if _, err := tx.Exec(ctx, `UPDATE exchange_connections SET `+r.qcol("broker_accounts")+` = $1 WHERE id = $2`, conn.BrokerAccounts, conn.ID); err != nil {
+			return fmt.Errorf("pin new connection: %w", err)
+		}
+		if hasAccounts {
+			if err := rememberLabelAccounts(ctx, tx, watched, conn.UserUID, conn.Exchange, conn.Label, conn.BrokerAccounts, conn.CreatedAt); err != nil {
+				return err
+			}
+		}
 	}
 	if hasFloors {
 		var floor *time.Time

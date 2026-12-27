@@ -109,6 +109,35 @@ type AccountScoped interface {
 	MeasuredAccounts() []string
 }
 
+// AccountIdentifier is implemented by connectors whose credentials open one
+// account, for as long as they last. The service pins a connection to it, so a
+// key of another account cannot continue the history a label already holds.
+// Connectors whose credentials reach several accounts are AccountScoped.
+type AccountIdentifier interface {
+	// AccountID returns the venue's own id of the account the credentials
+	// read: the same for every key of that account, another for a sub-account.
+	// "" when the venue answered without naming one. It is personal data: only
+	// its per-user fingerprint is stored, and it never reaches a log.
+	AccountID(ctx context.Context) (string, error)
+}
+
+// AccountPicker is an AccountIdentifier that settles on one of the accounts
+// its credentials reach each time it is built. The same credentials can then
+// come to read another account, so its pin is compared at every sync.
+type AccountPicker interface {
+	AccountIdentifier
+	// PicksAccount is false when the credentials name the account themselves.
+	PicksAccount() bool
+}
+
+// HolderIdentifier is an AccountIdentifier whose venue names the holder and
+// not the account: every sub-account gives the same id. Another id is another
+// account; the same one proves nothing.
+type HolderIdentifier interface {
+	AccountIdentifier
+	NamesHolderOnly() bool
+}
+
 // CapabilityWarner is implemented by connectors that can discover, during a
 // balance fetch, that the stored API key cannot read part of the account —
 // e.g. a Binance key without the Futures scope answering -2015 on every fapi
@@ -464,6 +493,9 @@ type Credentials struct {
 	// Demo is the connection's stored paper flag, for venues where one key
 	// reaches both the live and the demo account (BingX).
 	Demo bool
+	// DemoStored says Demo was read from a connection. A key being tested has
+	// none yet, and false then decides nothing.
+	DemoStored bool
 }
 
 // BalanceCrossCheck compares part of the equity a GetBalance measured with

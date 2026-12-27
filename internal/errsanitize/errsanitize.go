@@ -46,7 +46,7 @@ const (
 	MsgBrokerAccountsChanged = "the broker report now covers different accounts than this connection, contact support to include them"
 	// MsgBrokerAccountMeasured is an account another connection already
 	// measures: counted in both, it would count twice.
-	MsgBrokerAccountMeasured = "an account in this broker report is already connected, untick it in the report or add the others to the existing connection"
+	MsgBrokerAccountMeasured = "an account in this broker report is already connected, use the existing connection or leave that account out of this one"
 	// MsgLabelHoldsOtherAccount is a name whose stored history was measured
 	// on another account: connected under it, the two would read as one.
 	MsgLabelHoldsOtherAccount = "this connection name already holds the history of another account, choose another name"

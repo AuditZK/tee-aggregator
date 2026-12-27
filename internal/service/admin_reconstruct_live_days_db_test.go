@@ -236,6 +236,9 @@ func TestDBConnectReconstructStillOverwritesTheConnectDay(t *testing.T) {
 	h := newDBHarness(t)
 	h.seedConnection(t, "binance", "main", dbKey, dbSecret)
 	connectDay := utcDay(2026, 11, 25)
+	if _, err := h.pool.Exec(h.ctx, `UPDATE exchange_connections SET "createdAt" = $1`, connectDay.Add(14*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	if err := h.snaps.UpsertBatch(h.ctx, []*repository.Snapshot{binanceRow(connectDay, 2000, false)}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}

@@ -97,13 +97,16 @@ func (s *ConnectionService) precheckPlace(ctx context.Context, req *CreateConnec
 // createInPlace stores the connection if its place is still free. A label
 // with snapshots keeps them apart: unless the new connection is proven to read
 // the same account, nothing older than today may be imported under it.
-func (s *ConnectionService) createInPlace(ctx context.Context, conn *repository.ExchangeConnection, req *CreateConnectionRequest, testConn connector.Connector, tested bool) error {
-	knownAccount, err := s.heldToLabelAccounts(ctx, testConn, tested, conn)
+func (s *ConnectionService) createInPlace(ctx context.Context, conn *repository.ExchangeConnection, req *CreateConnectionRequest, testConn connector.Connector, tested bool, pinned string) error {
+	knownAccount, err := s.heldToLabelAccounts(ctx, testConn, tested, conn, pinned)
 	if err != nil {
 		return err
 	}
 	tracked := s.repo.HasLabelFloors(ctx)
 	key := placeKey{conn.Exchange, conn.Label}
+	_, keyed := s.identifiesAccount(ctx, testConn)
+	pausedCounts := keyed || isOAuthExchange(conn.Exchange)
+	conn.BrokerAccounts = pinned
 	today := calendarDay(time.Now().UTC())
 
 	var floor time.Time
@@ -111,8 +114,20 @@ func (s *ConnectionService) createInPlace(ctx context.Context, conn *repository.
 		if err := checkPlace(rows, key, req.Places); err != nil {
 			return repository.LabelMemory{}, err
 		}
+		if accountTaken(rows, key, pinned, pausedCounts) {
+			return repository.LabelMemory{}, ErrBrokerAccountMeasured
+		}
+		sameKey := memory.CredentialsHash != "" && memory.CredentialsHash == conn.CredentialsHash
+		if known := memory.Accounts; known != "" && known != pinned {
+			switch {
+			case pinned != "":
+				return repository.LabelMemory{}, ErrLabelHoldsOtherAccount
+			case keyed && !sameKey:
+				return repository.LabelMemory{}, ErrAccountUnread
+			}
+		}
 		floor = memory.Floor
-		sameAccount := knownAccount || (memory.CredentialsHash != "" && memory.CredentialsHash == conn.CredentialsHash)
+		sameAccount := knownAccount || sameKey
 		if tracked && hasSnapshotsUnder(rows, key) && !sameAccount {
 			floor = laterOf(floor, today)
 		}
@@ -135,6 +150,19 @@ func (s *ConnectionService) createInPlace(ctx context.Context, conn *repository.
 	}
 	req.RebuildHistory = false
 	return nil
+}
+
+// accountTaken repeats the connect-time account check under the user's lock,
+// as createInPlace does the label's: two connects at once both passed the
+// first one.
+func accountTaken(rows []repository.PlaceRow, key placeKey, pinned string, pausedCounts bool) bool {
+	for _, row := range rows {
+		k := placeKeyOf(row)
+		if k.exchange == key.exchange && k != key && (row.Active || (row.Paused && pausedCounts)) && pinsOverlap(pinned, row.Accounts) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasSnapshotsUnder(rows []repository.PlaceRow, key placeKey) bool {

@@ -66,6 +66,10 @@ type ExchangeConnection struct {
 	// ownership proof (migration 023). Only ListOwnershipByUser reads them.
 	OwnershipProvedAt *time.Time `json:"ownership_proved_at,omitempty"`
 	OwnershipMethod   string     `json:"ownership_method,omitempty"`
+	// BrokerAccounts is the pin a new connection is created with. Only
+	// CreateInPlace reads it, to store both at once; BrokerAccounts(id) reads
+	// a stored one.
+	BrokerAccounts string `json:"-"`
 }
 
 // ConnectionRepo handles exchange connection persistence.
@@ -1447,9 +1451,13 @@ func (r *ConnectionRepo) LabelAccounts(ctx context.Context, userUID, exchange, l
 	if !r.HasLabelAccountsTable(ctx) {
 		return "", nil
 	}
+	return labelAccounts(ctx, r.pool, userUID, exchange, label)
+}
+
+func labelAccounts(ctx context.Context, q rowQuerier, userUID, exchange, label string) (string, error) {
 	exchange, label = labelAccountsKey(exchange, label)
 	var accounts string
-	err := r.pool.QueryRow(ctx,
+	err := q.QueryRow(ctx,
 		`SELECT accounts FROM label_broker_accounts WHERE user_uid = $1 AND exchange = $2 AND label = $3`,
 		userUID, exchange, label).Scan(&accounts)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1461,6 +1469,16 @@ func (r *ConnectionRepo) LabelAccounts(ctx context.Context, userUID, exchange, l
 	return accounts, nil
 }
 
+// holderPinPrefix marks a fingerprint of the holder of an account, for a venue
+// that names nothing closer (connector.HolderIdentifier).
+const holderPinPrefix = "holder:"
+
+// HolderPin states pin as the holder's: another one is another account, the
+// same one may be two of the holder's sub-accounts.
+func HolderPin(pin string) string { return holderPinPrefix + pin }
+
+func IsHolderPin(pin string) bool { return strings.HasPrefix(pin, holderPinPrefix) }
+
 // ReconnectGrace is how long after the last read of an account its connection
 // can be replaced without starting the watched period again.
 const ReconnectGrace = 14 * 24 * time.Hour
@@ -1468,34 +1486,39 @@ const ReconnectGrace = 14 * 24 * time.Hour
 // RememberLabelAccounts records the accounts a label was just read on, by the
 // connection created at connectedAt, replacing an earlier record. The label
 // keeps the day it was first watched when that connection reads the same
-// accounts and came within ReconnectGrace of the last read. The gap is taken
-// from the reads, not from the snapshots: a statement fills those back in.
+// accounts and came within ReconnectGrace of the last read, unless they are
+// known by their holder only. The gap is taken from the reads, not from the
+// snapshots: a statement fills those back in.
 // No-op when the table is absent.
 func (r *ConnectionRepo) RememberLabelAccounts(ctx context.Context, userUID, exchange, label, accounts string, connectedAt time.Time) error {
 	if accounts == "" || !r.HasLabelAccountsTable(ctx) {
 		return nil
 	}
+	return rememberLabelAccounts(ctx, r.pool, r.hasLabelWatch(ctx), userUID, exchange, label, accounts, connectedAt)
+}
+
+func rememberLabelAccounts(ctx context.Context, db execer, watched bool, userUID, exchange, label, accounts string, connectedAt time.Time) error {
 	exchange, label = labelAccountsKey(exchange, label)
-	if r.hasLabelWatch(ctx) {
-		_, err := r.pool.Exec(ctx,
+	if watched {
+		_, err := db.Exec(ctx,
 			`INSERT INTO label_broker_accounts AS l (user_uid, exchange, label, accounts, watched_since, last_read_at)
 			 VALUES ($1, $2, $3, $4, $5, now())
 			 ON CONFLICT (user_uid, exchange, label) DO UPDATE SET
 			   watched_since = CASE
-			     WHEN l.accounts = EXCLUDED.accounts
+			     WHEN l.accounts = EXCLUDED.accounts AND NOT $7
 			      AND EXCLUDED.watched_since <= l.last_read_at + make_interval(secs => $6)
 			     THEN LEAST(l.watched_since, EXCLUDED.watched_since)
 			     ELSE EXCLUDED.watched_since END,
 			   updated_at = CASE WHEN l.accounts = EXCLUDED.accounts THEN l.updated_at ELSE now() END,
 			   accounts = EXCLUDED.accounts,
 			   last_read_at = now()`,
-			userUID, exchange, label, accounts, connectedAt.UTC(), ReconnectGrace.Seconds())
+			userUID, exchange, label, accounts, connectedAt.UTC(), ReconnectGrace.Seconds(), IsHolderPin(accounts))
 		if err != nil {
 			return fmt.Errorf("remember label accounts: %w", err)
 		}
 		return nil
 	}
-	_, err := r.pool.Exec(ctx,
+	_, err := db.Exec(ctx,
 		`INSERT INTO label_broker_accounts (user_uid, exchange, label, accounts) VALUES ($1, $2, $3, $4)
 		 ON CONFLICT (user_uid, exchange, label) DO UPDATE SET accounts = EXCLUDED.accounts, updated_at = now()
 		 WHERE label_broker_accounts.accounts IS DISTINCT FROM EXCLUDED.accounts`,
@@ -1506,17 +1529,33 @@ func (r *ConnectionRepo) RememberLabelAccounts(ctx context.Context, userUID, exc
 	return nil
 }
 
-// ForgetLabelAccounts drops a label's record, so the next statement decides
-// the accounts again.
-func (r *ConnectionRepo) ForgetLabelAccounts(ctx context.Context, userUID, exchange, label string) error {
-	if !r.HasLabelAccountsTable(ctx) {
+// UnpinLabel clears what holds a label to its accounts, so the next read
+// decides them again: the pin of its connection, paused or not, and the record
+// a deleted one left. ErrNotFound when the label has neither a connection nor
+// a record.
+func (r *ConnectionRepo) UnpinLabel(ctx context.Context, userUID, exchange, label string) error {
+	if !r.HasBrokerAccountsCol(ctx) {
 		return nil
 	}
-	exchange, label = labelAccountsKey(exchange, label)
-	if _, err := r.pool.Exec(ctx,
-		`DELETE FROM label_broker_accounts WHERE user_uid = $1 AND exchange = $2 AND label = $3`,
-		userUID, exchange, label); err != nil {
-		return fmt.Errorf("forget label accounts: %w", err)
+	tag, err := r.pool.Exec(ctx, `UPDATE exchange_connections SET `+r.qcol("broker_accounts")+` = NULL
+		WHERE `+r.qcol("user_uid")+` = $1 AND exchange = $2 AND TRIM(COALESCE(label, '')) = $3`,
+		userUID, exchange, strings.TrimSpace(label))
+	if err != nil {
+		return fmt.Errorf("unpin label: %w", err)
+	}
+	found := tag.RowsAffected()
+	if r.HasLabelAccountsTable(ctx) {
+		exchange, label = labelAccountsKey(exchange, label)
+		tag, err := r.pool.Exec(ctx,
+			`DELETE FROM label_broker_accounts WHERE user_uid = $1 AND exchange = $2 AND label = $3`,
+			userUID, exchange, label)
+		if err != nil {
+			return fmt.Errorf("forget label accounts: %w", err)
+		}
+		found += tag.RowsAffected()
+	}
+	if found == 0 {
+		return ErrNotFound
 	}
 	return nil
 }

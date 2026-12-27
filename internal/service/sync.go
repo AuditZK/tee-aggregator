@@ -310,6 +310,9 @@ type reconstructOpts struct {
 	// recalibration leave it false on purpose: there the rebuilt rows upsert
 	// over the connect-day live row to retire its inception deposit.
 	keepLiveDays bool
+	// connecting marks the connect-time backfill, which sets keepLiveDays
+	// itself when the label was measured before (measuredBefore).
+	connecting bool
 	// cut receives how keepLiveDays cut the series, when a live day is stored.
 	// For the dry-run answer, which otherwise shows only the kept days.
 	cut func(LiveDayCut)
@@ -1408,6 +1411,16 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 	if !ok {
 		return result
 	}
+	if err := s.connSvc.PinKeyAccount(ctx, conn, connMeta); err != nil {
+		result.Error = egressSyncError("check account", err)
+		s.logger.Error("live snapshot refused: account not the connection's",
+			zap.String("user_uid", connMeta.UserUID),
+			zap.String("exchange", connMeta.Exchange),
+			zap.String("label", connMeta.Label),
+			zap.Error(err),
+		)
+		return result
+	}
 
 	// The snapshot lands at startOfDay (today 00:00 UTC), so trades and
 	// cashflows come from the window before it: 24h, or back to the last
@@ -2201,7 +2214,31 @@ func (s *SyncService) enrichBreakdownWithBalances(agg *aggregatedBreakdown, bala
 // syncConnection (Flex returns the full window cheaply and can carry
 // retroactive corrections).
 func (s *SyncService) ReconstructHistoryOnConnect(ctx context.Context, userUID, exchange, label string) {
-	s.reconstructHistoryFor(ctx, userUID, exchange, label, reconstructOpts{})
+	s.reconstructHistoryFor(ctx, userUID, exchange, label, reconstructOpts{connecting: true})
+}
+
+// measuredBefore reports whether the label holds a day the live sync measured
+// before this connection was made: reconnected under a new key, it keeps those
+// days instead of having them rebuilt. A failed read keeps them too.
+func (s *SyncService) measuredBefore(ctx context.Context, connMeta *repository.ExchangeConnection) bool {
+	created := calendarDay(connMeta.CreatedAt.UTC())
+	stored, err := s.snapshotRepo.GetByUserAndDateRange(ctx, connMeta.UserUID, time.Unix(0, 0).UTC(), created)
+	if err != nil {
+		return true
+	}
+	for _, sn := range stored {
+		if sn.Exchange != connMeta.Exchange || sn.Label != connMeta.Label || !sn.Timestamp.Before(created) {
+			continue
+		}
+		if markedReconstruction(connMeta.Exchange) {
+			if isLiveMeasurement(sn) {
+				return true
+			}
+		} else if !sn.FromExternalRebuilder {
+			return true
+		}
+	}
+	return false
 }
 
 // ReconstructHistoryAdmin is the full reconstruction an operator asks for on an
@@ -2331,6 +2368,21 @@ func (s *SyncService) reconstructHistoryFor(ctx context.Context, userUID, exchan
 			zap.Error(err),
 		)
 		return
+	}
+	if !opts.dryRun {
+		// The first sync may have refused the account: nor may its past be written.
+		if err := s.connSvc.PinKeyAccount(ctx, conn, connMeta); err != nil {
+			s.logger.Error("history backfill refused: account not the connection's",
+				zap.String("user_uid", userUID),
+				zap.String("exchange", exchange),
+				zap.String("label", label),
+				zap.Error(err),
+			)
+			return
+		}
+	}
+	if opts.connecting {
+		opts.keepLiveDays = s.measuredBefore(ctx, connMeta)
 	}
 	s.reconstructHistory(ctx, connMeta, conn, creds, opts)
 }
@@ -2752,7 +2804,8 @@ func (s *SyncService) recalibrateOne(ctx context.Context, conn *repository.Excha
 	if err != nil {
 		return fmt.Errorf("get latest snapshot: %w", err)
 	}
-	if latest == nil || latest.TotalEquity <= 0 {
+	// An older day is no anchor, and may be all a refused account left.
+	if latest == nil || latest.TotalEquity <= 0 || latest.Timestamp.Before(calendarDay(time.Now().UTC())) {
 		return fmt.Errorf("no usable midnight snapshot (equity zero or missing)")
 	}
 
@@ -2808,7 +2861,7 @@ func (s *SyncService) recalibrateOne(ctx context.Context, conn *repository.Excha
 	// failure leaves rebuild_finalized_at NULL so the connection retries on the
 	// next tick (bounded by maxRebuildRetryDays) instead of being silently
 	// marked done with no recalibrated history written.
-	if err := s.persistHistoricalSnapshots(ctx, conn, res.Snapshots, false, sourceExternalRebuilder, reconstructOpts{coveredFrom: res.CoveredFrom}); errors.Is(err, errConnectionGone) {
+	if err := s.persistHistoricalSnapshots(ctx, conn, res.Snapshots, false, sourceExternalRebuilder, reconstructOpts{coveredFrom: res.CoveredFrom, keepLiveDays: s.measuredBefore(ctx, conn)}); errors.Is(err, errConnectionGone) {
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("persist recalibrated snapshots: %w", err)
@@ -4134,6 +4187,7 @@ func (s *SyncService) getOrCreateConnector(exchange, userUID, label string, cred
 			APISecret:  creds.APISecret,
 			Passphrase: creds.Passphrase,
 			Demo:       creds.Demo,
+			DemoStored: true,
 		})
 		if err != nil {
 			return nil, err
