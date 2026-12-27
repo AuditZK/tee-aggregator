@@ -292,3 +292,26 @@ func TestBitstamp_ErrorClasses(t *testing.T) {
 		}
 	})
 }
+
+func TestBitstampAccountID_SignedAndWithoutTheToken(t *testing.T) {
+	const token = "synthetic-stream-token"
+	b, _ := newBitstampFake(t, map[string]string{"/api/v2/websockets_token/": `{"token":"` + token + `","valid_sec":60,"user_id":4920183}`})
+	if id, err := b.AccountID(context.Background()); err != nil || id != "4920183" {
+		t.Fatalf("AccountID = %q, %v", id, err)
+	}
+	for name, answer := range map[string]string{
+		"refused":   `status:403 {"status":"error","reason":"No permission found","code":"API0003"}`,
+		"down":      `status:500 {}`,
+		"not json":  token,
+		"an array":  `["` + token + `"]`,
+		"truncated": `{"token":"` + token,
+	} {
+		b, _ := newBitstampFake(t, map[string]string{"/api/v2/websockets_token/": answer})
+		id, err := b.AccountID(context.Background())
+		if err == nil || id != "" {
+			t.Errorf("%s: AccountID = %q, %v; want an error", name, id, err)
+		} else if strings.Contains(err.Error(), token) {
+			t.Errorf("%s: the error repeats the token", name)
+		}
+	}
+}

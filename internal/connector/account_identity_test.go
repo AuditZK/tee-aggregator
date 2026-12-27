@@ -75,6 +75,8 @@ func identityCases() []identityCase {
 			build: func(c *http.Client) AccountIdentifier { v := NewKrakenFutures(creds()); v.client = c; return v }},
 		{venue: "coinbase", path: "/api/v3/brokerage/key_permissions", answer: `{"can_view":true,"portfolio_uuid":"%ID%"}`, id: "8bfc20d7-f7c6-4422-bf07-8243ca4169fe",
 			build: func(c *http.Client) AccountIdentifier { v := NewCoinbase(creds()); v.base.Client = c; return v }},
+		{venue: "bitstamp", path: "/api/v2/websockets_token/", answer: `{"token":"synthetic","valid_sec":60,"user_id":%ID%}`, id: "4920183",
+			build: func(c *http.Client) AccountIdentifier { v := NewBitstamp(creds()); v.client = c; return v }},
 		{venue: "alpaca", path: "/v2/account", answer: `{"id":"%ID%","account_number":"PA0000001"}`, id: "904837e3-3b76-47ec-b432-046db621571b",
 			build: func(c *http.Client) AccountIdentifier { v := NewAlpaca(creds()); v.client = c; return v }},
 		{venue: "tradestation", path: "/brokerage/accounts", answer: `{"Accounts":[{"AccountID":"%ID%"},{"AccountID":"999"}]}`, id: "123456782",
@@ -284,7 +286,7 @@ func TestAccountPicker_OnlyWhereTheVenueChooses(t *testing.T) {
 func TestAccountIdentifier_EveryVenueSaysWhichAccountItReads(t *testing.T) {
 	t.Setenv("MT_BRIDGE_URL", "https://bridge.test")
 	t.Setenv("MT_BRIDGE_HMAC_SECRET", strings.Repeat("s", 32))
-	unnamed := map[string]string{"bitstamp": "its id is the main account's, shared by every sub-account"}
+	holderOnly := map[string]bool{"bitstamp": true}
 	f := NewFactory()
 	for _, venue := range []string{
 		"binance", "binance_futures", "bybit", "okx", "kraken", "kraken_futures", "deribit", "mexc", "bitget", "kucoin",
@@ -297,11 +299,8 @@ func TestAccountIdentifier_EveryVenueSaysWhichAccountItReads(t *testing.T) {
 		}
 		_, scoped := conn.(AccountScoped)
 		_, identifier := conn.(AccountIdentifier)
-		if _, known := unnamed[venue]; known {
-			if scoped || identifier {
-				t.Errorf("%s now names its account: drop it from the exceptions", venue)
-			}
-			continue
+		if holder, ok := conn.(HolderIdentifier); (ok && holder.NamesHolderOnly()) != holderOnly[venue] {
+			t.Errorf("%s: names its holder only = %v, want %v", venue, !holderOnly[venue], holderOnly[venue])
 		}
 		if scoped == identifier {
 			t.Errorf("%s: scoped=%v identifier=%v, want exactly one", venue, scoped, identifier)

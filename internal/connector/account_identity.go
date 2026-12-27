@@ -135,6 +135,25 @@ func (k *KuCoin) AccountID(ctx context.Context) (string, error) {
 	return statedAccountID(resp.Data.UID), nil
 }
 
+// AccountID reads the holder's id. The answer also carries a token opening
+// private streams for a minute, which is never decoded.
+func (b *Bitstamp) AccountID(ctx context.Context) (string, error) {
+	var body json.RawMessage
+	if err := b.private(ctx, http.MethodPost, "/api/v2/websockets_token/", nil, &body); err != nil {
+		return "", err
+	}
+	var resp struct {
+		UserID venueID `json:"user_id"`
+	}
+	if err := parseAccountID("bitstamp", body, &resp); err != nil {
+		return "", err
+	}
+	return statedAccountID(resp.UserID), nil
+}
+
+// NamesHolderOnly: the venue states a sub-account's own id only on its orders.
+func (b *Bitstamp) NamesHolderOnly() bool { return true }
+
 func (g *Gate) AccountID(ctx context.Context) (string, error) {
 	body, err := g.doRequest(ctx, http.MethodGet, "/api/v4/account/detail", "")
 	if err != nil {

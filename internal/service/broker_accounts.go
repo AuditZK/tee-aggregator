@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/trackrecord/enclave/internal/connector"
+	"github.com/trackrecord/enclave/internal/repository"
 )
 
 // ErrBrokerAccountsChanged refuses a statement that measures other broker
@@ -54,7 +55,8 @@ func pinCovers(pinned, current string) bool {
 	return true
 }
 
-// pinsOverlap reports whether two pinned values share an account.
+// pinsOverlap reports whether two pinned values share an account. A holder's
+// fingerprint never does: two sub-accounts carry the same one.
 func pinsOverlap(a, b string) bool {
 	if a == "" || b == "" {
 		return false
@@ -64,7 +66,7 @@ func pinsOverlap(a, b string) bool {
 		set[fp] = true
 	}
 	for _, fp := range strings.Split(b, ",") {
-		if set[fp] {
+		if set[fp] && !repository.IsHolderPin(fp) {
 			return true
 		}
 	}

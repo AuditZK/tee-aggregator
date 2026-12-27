@@ -33,7 +33,11 @@ func (s *ConnectionService) statedAccountPin(ctx context.Context, identifier con
 	defer cancel()
 	id, err := identifier.AccountID(ctx)
 	if err == nil && id != "" {
-		return pinBrokerAccounts(userUID, []string{id})
+		pin := pinBrokerAccounts(userUID, []string{id})
+		if holder, ok := identifier.(connector.HolderIdentifier); ok && holder.NamesHolderOnly() {
+			return repository.HolderPin(pin)
+		}
+		return pin
 	}
 	if s.logger != nil {
 		s.logger.Warn("venue did not state the account a key opens",

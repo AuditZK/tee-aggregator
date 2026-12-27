@@ -1469,6 +1469,16 @@ func labelAccounts(ctx context.Context, q rowQuerier, userUID, exchange, label s
 	return accounts, nil
 }
 
+// holderPinPrefix marks a fingerprint of the holder of an account, for a venue
+// that names nothing closer (connector.HolderIdentifier).
+const holderPinPrefix = "holder:"
+
+// HolderPin states pin as the holder's: another one is another account, the
+// same one may be two of the holder's sub-accounts.
+func HolderPin(pin string) string { return holderPinPrefix + pin }
+
+func IsHolderPin(pin string) bool { return strings.HasPrefix(pin, holderPinPrefix) }
+
 // ReconnectGrace is how long after the last read of an account its connection
 // can be replaced without starting the watched period again.
 const ReconnectGrace = 14 * 24 * time.Hour
@@ -1476,8 +1486,9 @@ const ReconnectGrace = 14 * 24 * time.Hour
 // RememberLabelAccounts records the accounts a label was just read on, by the
 // connection created at connectedAt, replacing an earlier record. The label
 // keeps the day it was first watched when that connection reads the same
-// accounts and came within ReconnectGrace of the last read. The gap is taken
-// from the reads, not from the snapshots: a statement fills those back in.
+// accounts and came within ReconnectGrace of the last read, unless they are
+// known by their holder only. The gap is taken from the reads, not from the
+// snapshots: a statement fills those back in.
 // No-op when the table is absent.
 func (r *ConnectionRepo) RememberLabelAccounts(ctx context.Context, userUID, exchange, label, accounts string, connectedAt time.Time) error {
 	if accounts == "" || !r.HasLabelAccountsTable(ctx) {
@@ -1494,14 +1505,14 @@ func rememberLabelAccounts(ctx context.Context, db execer, watched bool, userUID
 			 VALUES ($1, $2, $3, $4, $5, now())
 			 ON CONFLICT (user_uid, exchange, label) DO UPDATE SET
 			   watched_since = CASE
-			     WHEN l.accounts = EXCLUDED.accounts
+			     WHEN l.accounts = EXCLUDED.accounts AND NOT $7
 			      AND EXCLUDED.watched_since <= l.last_read_at + make_interval(secs => $6)
 			     THEN LEAST(l.watched_since, EXCLUDED.watched_since)
 			     ELSE EXCLUDED.watched_since END,
 			   updated_at = CASE WHEN l.accounts = EXCLUDED.accounts THEN l.updated_at ELSE now() END,
 			   accounts = EXCLUDED.accounts,
 			   last_read_at = now()`,
-			userUID, exchange, label, accounts, connectedAt.UTC(), ReconnectGrace.Seconds())
+			userUID, exchange, label, accounts, connectedAt.UTC(), ReconnectGrace.Seconds(), IsHolderPin(accounts))
 		if err != nil {
 			return fmt.Errorf("remember label accounts: %w", err)
 		}

@@ -51,6 +51,9 @@ type life struct {
 	silent, down, offline bool
 	// picks: the venue chooses which account a key reads, and may change it.
 	picks bool
+	// holders: the venue names who holds an account, not the account. The
+	// first two are then one holder's, the last a stranger's.
+	holders bool
 	// deaf: the enclave cannot write what it remembers of labels.
 	deaf bool
 
@@ -103,19 +106,30 @@ func (v *lifeVenue) GetBalance(context.Context) (*connector.Balance, error) {
 }
 
 func (v *lifeVenue) AccountID(context.Context) (string, error) {
+	id := lifeAccountID(v.life.told(v.key.account))
 	if v.life.offline {
-		return lifeAccountID(v.key.account), nil
+		return id, nil
 	}
 	if err := v.reach(); err != nil {
-		return "", fmt.Errorf("%w for %s", err, lifeAccountID(v.key.account))
+		return "", fmt.Errorf("%w for %s", err, id)
 	}
 	if v.life.silent {
 		return "", nil
 	}
-	return lifeAccountID(v.key.account), nil
+	return id, nil
 }
 
-func (v *lifeVenue) PicksAccount() bool { return v.life.picks }
+func (v *lifeVenue) PicksAccount() bool    { return v.life.picks }
+func (v *lifeVenue) NamesHolderOnly() bool { return v.life.holders }
+
+// told is the account the venue makes of one: the first of its holder when it
+// names nothing closer.
+func (l *life) told(account int) int {
+	if l.holders && account < lifeAccounts {
+		return 1
+	}
+	return account
+}
 
 func lifeEquity(account int) float64   { return 1000 + float64(account) }
 func lifeAccountID(account int) string { return fmt.Sprintf("synthetic-account-%d", account) }
@@ -125,10 +139,25 @@ func (l *life) named(key string) bool {
 }
 
 func (l *life) pinOf(account int) string {
-	return pinBrokerAccounts(l.uid, []string{lifeAccountID(account)})
+	pin := pinBrokerAccounts(l.uid, []string{lifeAccountID(l.told(account))})
+	if l.holders {
+		return repository.HolderPin(pin)
+	}
+	return pin
 }
 
-// record is the account the enclave recorded for a label, 0 without one.
+// sharing are the connections among pins that measure what account is told as.
+func (l *life) sharing(pins map[string]int, label string, account int) []string {
+	var out []string
+	for other, a := range pins {
+		if other != label && a == l.told(account) && !l.holders {
+			out = append(out, other)
+		}
+	}
+	return out
+}
+
+// record is the account the enclave recorded for a label, as told, 0 without one.
 func (l *life) record(t *rapid.T, label string) int {
 	stored, err := l.h.conns.LabelAccounts(l.h.ctx, l.uid, "bybit", label)
 	if err != nil {
@@ -220,7 +249,7 @@ func (l *life) floor(t *rapid.T, label string) time.Time {
 }
 
 func (l *life) connect(t *rapid.T, label, key string) {
-	account := l.keys[key].account
+	account := l.told(l.keys[key].account)
 	before, rowsBefore := l.record(t, label), l.written(t, label)
 	pinsBefore, floorBefore := l.pins(t), l.floor(t, label)
 	sameKey := l.lastKey[label] == key
@@ -261,16 +290,14 @@ func (l *life) connect(t *rapid.T, label, key string) {
 		t.Fatalf("%q holds account %d and took a key nobody could check", label, before)
 	}
 	if named {
-		for other, a := range pinsBefore {
-			if other != label && a == account {
-				t.Fatalf("account %d connected under %q while %q measures it", account, label, other)
-			}
+		if others := l.sharing(pinsBefore, label, account); others != nil {
+			t.Fatalf("account %d connected under %q while %q measures it", account, label, others)
 		}
 		if got := l.pins(t)[label]; got != account {
 			t.Fatalf("%q pinned to account %d, want %d", label, got, account)
 		}
 	}
-	proven := sameKey || (before == account && named)
+	proven := sameKey || (before == account && named && !l.holders)
 	today := startOfTodayUTC()
 	if len(rowsBefore) > 0 && !proven && (!l.floor(t, label).Equal(today) || req.RebuildHistory) {
 		t.Fatalf("%q may import the past of an account not proven the same", label)
@@ -316,17 +343,15 @@ func (l *life) imports(t *rapid.T, which string, run func()) {
 			switch {
 			case d.account != account:
 				t.Fatalf("the %s rebuild of %q wrote account %d, its key opens %d", which, label, d.account, account)
-			case records[label] != 0 && records[label] != account:
+			case records[label] != 0 && records[label] != l.told(account):
 				t.Fatalf("%q holds account %d and the %s rebuild imported account %d", label, records[label], which, account)
-			case pins[label] != 0 && pins[label] != account:
+			case pins[label] != 0 && pins[label] != l.told(account):
 				t.Fatalf("%q is pinned to account %d and the %s rebuild imported account %d", label, pins[label], which, account)
 			case day.Before(floor):
 				t.Fatalf("the %s rebuild of %q wrote %s, below its floor", which, label, day)
 			}
-			for other, a := range pins {
-				if other != label && a == account && !c.wrote {
-					t.Fatalf("the %s rebuild imported under %q the account %q measures", which, label, other)
-				}
+			if others := l.sharing(pins, label, account); others != nil && !c.wrote {
+				t.Fatalf("the %s rebuild imported under %q the account %q measures", which, label, others)
 			}
 		}
 		if imported > 0 {
@@ -374,33 +399,29 @@ func (l *life) mayRefuse(t *rapid.T, label, key string, record int, pins map[str
 			return
 		}
 		// The key the label last held: its account is known without the venue.
-		for other, a := range pins {
-			if sameKey && other != label && a == record && errors.Is(err, ErrBrokerAccountMeasured) {
-				return
-			}
+		if sameKey && record != 0 && l.sharing(pins, label, record) != nil && errors.Is(err, ErrBrokerAccountMeasured) {
+			return
 		}
 		t.Fatalf("%q refused while the venue names nobody and nothing contradicts the key: %v", label, err)
 	}
-	if record != 0 && record != k.account {
+	if record != 0 && record != l.told(k.account) {
 		if !errors.Is(err, ErrLabelHoldsOtherAccount) {
 			t.Fatalf("%q: another account refused as %v", label, err)
 		}
 		return
 	}
-	for other, a := range pins {
-		if other != label && a == k.account {
-			if !errors.Is(err, ErrBrokerAccountMeasured) {
-				t.Fatalf("%q: an account %q measures refused as %v", label, other, err)
-			}
-			return
+	if others := l.sharing(pins, label, k.account); others != nil {
+		if !errors.Is(err, ErrBrokerAccountMeasured) {
+			t.Fatalf("%q: an account %q measures refused as %v", label, others, err)
 		}
+		return
 	}
 	t.Fatalf("an honest holder was refused %q: %v", label, err)
 }
 
 func (l *life) sync(t *rapid.T, label string) {
 	c := l.conns[label]
-	account := l.keys[c.key].account
+	account := l.told(l.keys[c.key].account)
 	before := l.record(t, label)
 	pins := l.pins(t)
 	pinned := pins[label] != 0
@@ -442,12 +463,30 @@ func (l *life) sync(t *rapid.T, label string) {
 	case before != 0 && (before != account || !l.named(c.key)):
 		return
 	}
-	for other, a := range pins {
-		if other != label && a == account {
-			return
-		}
+	if l.sharing(pins, label, account) != nil {
+		return
 	}
 	t.Fatalf("%q lost its day for nothing: %s", label, res.Error)
+}
+
+// checkWatch fails when a connection is said to be watched since before it was
+// made, on a venue where nothing proves the label kept its account.
+func (l *life) checkWatch(t *rapid.T) {
+	days, err := l.h.connSvc.ConnectionDays(l.h.ctx, l.uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := map[int]bool{}
+	for label, account := range l.pins(t) {
+		if shared[account] && account != 0 {
+			l.seen["sub-accounts side by side"]++
+		}
+		shared[account] = true
+		want := startOfTodayUTC().AddDate(0, 0, -l.conns[label].days)
+		if got := days[snapshotConnectionKey("bybit", label)]; !got.Equal(want) {
+			t.Fatalf("%q watched since %s, its connection was made %s", label, got, want)
+		}
+	}
 }
 
 // dayPasses moves everything stored one day into the past.
@@ -500,8 +539,10 @@ func TestDBPropertyALabelStaysOnItsAccount(t *testing.T) {
 		l := &life{
 			h: h, uid: fmt.Sprintf("life-%d", run),
 			offline: rapid.Bool().Draw(t, "accountInCredentials"), picks: rapid.Bool().Draw(t, "venuePicksAccount"),
-			keys: map[string]*lifeKey{}, conns: map[string]*lifeConn{}, lastKey: map[string]string{}, seen: seen,
+			holders: rapid.IntRange(0, 2).Draw(t, "venueNamesHolders") == 0,
+			keys:    map[string]*lifeKey{}, conns: map[string]*lifeConn{}, lastKey: map[string]string{}, seen: seen,
 		}
+		l.picks = l.picks && !l.holders // no venue does both
 		current = l
 		defer func() { // the midnight pass reads every connection there is
 			_, _ = h.pool.Exec(h.ctx, `DELETE FROM exchange_connections WHERE "userUid" = $1`, l.uid)
@@ -524,6 +565,10 @@ func TestDBPropertyALabelStaysOnItsAccount(t *testing.T) {
 		t.Repeat(map[string]func(*rapid.T){
 			"": func(t *rapid.T) {
 				l.seen["steps"]++
+				if l.holders {
+					l.checkWatch(t)
+					return
+				}
 				holder := map[int]string{}
 				for name, account := range l.pins(t) {
 					if other, twice := holder[account]; twice && account != 0 {
@@ -643,7 +688,7 @@ func TestDBPropertyALabelStaysOnItsAccount(t *testing.T) {
 	})
 
 	t.Logf("%d holders: %v", run, seen)
-	for _, must := range []string{"connection taken", "connection refused", "day written", "days imported by the connect rebuild"} {
+	for _, must := range []string{"connection taken", "connection refused", "day written", "days imported by the connect rebuild", "sub-accounts side by side"} {
 		if seen[must] == 0 {
 			t.Errorf("never simulated: %s", must)
 		}
@@ -661,7 +706,13 @@ func TestDBPropertyALabelStaysOnItsAccount(t *testing.T) {
 // and made again on another account. In a world where every account is named, a
 // label must only ever hold the days of one.
 func TestDBPropertyAccountsHeldUnderFire(t *testing.T) {
+	t.Run("the venue names accounts", func(t *testing.T) { underFire(t, false) })
+	t.Run("the venue names holders", func(t *testing.T) { underFire(t, true) })
+}
+
+func underFire(t *testing.T, holders bool) {
 	const hands, moves = 6, 40
+	world := &life{holders: holders}
 	h := newDBHarness(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		l := &life{keys: map[string]*lifeKey{}}
@@ -682,7 +733,7 @@ func TestDBPropertyAccountsHeldUnderFire(t *testing.T) {
 		if _, err := fmt.Sscanf(creds.APIKey, "fire-key-%d", &account); err != nil {
 			return nil, err
 		}
-		return &lifeVenue{scriptedConnector: scriptedConnector{exchange: "bybit"}, life: &life{}, key: &lifeKey{account: account}}, nil
+		return &lifeVenue{scriptedConnector: scriptedConnector{exchange: "bybit"}, life: world, key: &lifeKey{account: account}}, nil
 	}
 	if _, err := h.users.GetOrCreate(h.ctx, dbUser); err != nil {
 		t.Fatal(err)
@@ -732,26 +783,32 @@ func TestDBPropertyAccountsHeldUnderFire(t *testing.T) {
 	if taken.Load() == 0 {
 		t.Fatal("no connection was taken")
 	}
-	rows, err := h.pool.Query(h.ctx, `SELECT label, count(DISTINCT "totalEquity"), count(*) FROM snapshot_data GROUP BY label`)
+	rows, err := h.pool.Query(h.ctx, `SELECT DISTINCT label, "totalEquity" FROM snapshot_data`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rows.Close()
+	held := map[string]int{}
 	for rows.Next() {
 		var label string
-		var accounts, days int
-		if err := rows.Scan(&label, &accounts, &days); err != nil {
+		var equity float64
+		if err := rows.Scan(&label, &equity); err != nil {
 			t.Fatal(err)
 		}
-		if accounts != 1 {
-			t.Errorf("%q holds the days of %d accounts", label, accounts)
+		told := world.told(int(equity) - 1000)
+		if other, ok := held[label]; ok && other != told {
+			t.Errorf("%q holds the days of accounts %d and %d", label, other, told)
 		}
+		held[label] = told
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
 	}
 	var twice int
 	if err := h.pool.QueryRow(h.ctx, `SELECT count(*) - count(DISTINCT "brokerAccounts") FROM exchange_connections WHERE "brokerAccounts" IS NOT NULL`).Scan(&twice); err != nil {
 		t.Fatal(err)
 	}
-	if twice != 0 {
+	if twice != 0 && !holders {
 		t.Error("two connections are pinned to one account")
 	}
 	t.Logf("%d connections taken, %d days written", taken.Load(), written.Load())

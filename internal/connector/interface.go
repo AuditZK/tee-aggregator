@@ -130,6 +130,14 @@ type AccountPicker interface {
 	PicksAccount() bool
 }
 
+// HolderIdentifier is an AccountIdentifier whose venue names the holder and
+// not the account: every sub-account gives the same id. Another id is another
+// account; the same one proves nothing.
+type HolderIdentifier interface {
+	AccountIdentifier
+	NamesHolderOnly() bool
+}
+
 // CapabilityWarner is implemented by connectors that can discover, during a
 // balance fetch, that the stored API key cannot read part of the account —
 // e.g. a Binance key without the Futures scope answering -2015 on every fapi
