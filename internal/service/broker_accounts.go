@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/trackrecord/enclave/internal/connector"
-	"github.com/trackrecord/enclave/internal/repository"
 )
 
 // ErrBrokerAccountsChanged refuses a statement that measures other broker
@@ -182,25 +181,15 @@ func (s *ConnectionService) brokerAccountsAtConnect(ctx context.Context, conn co
 	return pinned, nil
 }
 
-// UnpinBrokerAccounts clears a connection's pin: its next statement pins the
-// accounts it then measures. For an operator adding a segment to a holder's
-// query, before rebuilding the whole history from the new statements.
+// UnpinBrokerAccounts clears a label's pin: its next read pins the accounts it
+// then measures. For an operator adding a segment to a holder's query, before
+// rebuilding the whole history from the new statements, or freeing a label
+// that refuses its own holder, whose connection may already be deleted.
 func (s *ConnectionService) UnpinBrokerAccounts(ctx context.Context, userUID, exchange, label string) error {
 	if s.repo == nil {
 		return fmt.Errorf("connection service not configured")
 	}
-	conn, err := s.repo.GetByUserExchangeLabel(ctx, userUID, exchange, label)
-	if errors.Is(err, repository.ErrNotFound) {
-		// Deleted, and its label now refuses the key meant to replace it.
-		return s.repo.ForgetLabelAccounts(ctx, userUID, exchange, label)
-	}
-	if err != nil {
-		return fmt.Errorf("look up connection: %w", err)
-	}
-	if err := s.repo.SetBrokerAccounts(ctx, conn.ID, ""); err != nil {
-		return err
-	}
-	return s.repo.ForgetLabelAccounts(ctx, userUID, exchange, label)
+	return s.repo.UnpinLabel(ctx, userUID, normalizeExchange(exchange), label)
 }
 
 // awaitsRepin reports whether the connection's pin is cleared, as

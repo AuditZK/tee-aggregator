@@ -121,6 +121,15 @@ type AccountIdentifier interface {
 	AccountID(ctx context.Context) (string, error)
 }
 
+// AccountPicker is an AccountIdentifier that settles on one of the accounts
+// its credentials reach each time it is built. The same credentials can then
+// come to read another account, so its pin is compared at every sync.
+type AccountPicker interface {
+	AccountIdentifier
+	// PicksAccount is false when the credentials name the account themselves.
+	PicksAccount() bool
+}
+
 // CapabilityWarner is implemented by connectors that can discover, during a
 // balance fetch, that the stored API key cannot read part of the account —
 // e.g. a Binance key without the Futures scope answering -2015 on every fapi
@@ -476,6 +485,9 @@ type Credentials struct {
 	// Demo is the connection's stored paper flag, for venues where one key
 	// reaches both the live and the demo account (BingX).
 	Demo bool
+	// DemoStored says Demo was read from a connection. A key being tested has
+	// none yet, and false then decides nothing.
+	DemoStored bool
 }
 
 // BalanceCrossCheck compares part of the equity a GetBalance measured with

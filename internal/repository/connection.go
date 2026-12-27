@@ -66,6 +66,10 @@ type ExchangeConnection struct {
 	// ownership proof (migration 023). Only ListOwnershipByUser reads them.
 	OwnershipProvedAt *time.Time `json:"ownership_proved_at,omitempty"`
 	OwnershipMethod   string     `json:"ownership_method,omitempty"`
+	// BrokerAccounts is the pin a new connection is created with. Only
+	// CreateInPlace reads it, to store both at once; BrokerAccounts(id) reads
+	// a stored one.
+	BrokerAccounts string `json:"-"`
 }
 
 // ConnectionRepo handles exchange connection persistence.
@@ -1447,9 +1451,13 @@ func (r *ConnectionRepo) LabelAccounts(ctx context.Context, userUID, exchange, l
 	if !r.HasLabelAccountsTable(ctx) {
 		return "", nil
 	}
+	return labelAccounts(ctx, r.pool, userUID, exchange, label)
+}
+
+func labelAccounts(ctx context.Context, q rowQuerier, userUID, exchange, label string) (string, error) {
 	exchange, label = labelAccountsKey(exchange, label)
 	var accounts string
-	err := r.pool.QueryRow(ctx,
+	err := q.QueryRow(ctx,
 		`SELECT accounts FROM label_broker_accounts WHERE user_uid = $1 AND exchange = $2 AND label = $3`,
 		userUID, exchange, label).Scan(&accounts)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1475,9 +1483,13 @@ func (r *ConnectionRepo) RememberLabelAccounts(ctx context.Context, userUID, exc
 	if accounts == "" || !r.HasLabelAccountsTable(ctx) {
 		return nil
 	}
+	return rememberLabelAccounts(ctx, r.pool, r.hasLabelWatch(ctx), userUID, exchange, label, accounts, connectedAt)
+}
+
+func rememberLabelAccounts(ctx context.Context, db execer, watched bool, userUID, exchange, label, accounts string, connectedAt time.Time) error {
 	exchange, label = labelAccountsKey(exchange, label)
-	if r.hasLabelWatch(ctx) {
-		_, err := r.pool.Exec(ctx,
+	if watched {
+		_, err := db.Exec(ctx,
 			`INSERT INTO label_broker_accounts AS l (user_uid, exchange, label, accounts, watched_since, last_read_at)
 			 VALUES ($1, $2, $3, $4, $5, now())
 			 ON CONFLICT (user_uid, exchange, label) DO UPDATE SET
@@ -1495,7 +1507,7 @@ func (r *ConnectionRepo) RememberLabelAccounts(ctx context.Context, userUID, exc
 		}
 		return nil
 	}
-	_, err := r.pool.Exec(ctx,
+	_, err := db.Exec(ctx,
 		`INSERT INTO label_broker_accounts (user_uid, exchange, label, accounts) VALUES ($1, $2, $3, $4)
 		 ON CONFLICT (user_uid, exchange, label) DO UPDATE SET accounts = EXCLUDED.accounts, updated_at = now()
 		 WHERE label_broker_accounts.accounts IS DISTINCT FROM EXCLUDED.accounts`,
@@ -1506,17 +1518,33 @@ func (r *ConnectionRepo) RememberLabelAccounts(ctx context.Context, userUID, exc
 	return nil
 }
 
-// ForgetLabelAccounts drops a label's record, so the next statement decides
-// the accounts again.
-func (r *ConnectionRepo) ForgetLabelAccounts(ctx context.Context, userUID, exchange, label string) error {
-	if !r.HasLabelAccountsTable(ctx) {
+// UnpinLabel clears what holds a label to its accounts, so the next read
+// decides them again: the pin of its connection, paused or not, and the record
+// a deleted one left. ErrNotFound when the label has neither a connection nor
+// a record.
+func (r *ConnectionRepo) UnpinLabel(ctx context.Context, userUID, exchange, label string) error {
+	if !r.HasBrokerAccountsCol(ctx) {
 		return nil
 	}
-	exchange, label = labelAccountsKey(exchange, label)
-	if _, err := r.pool.Exec(ctx,
-		`DELETE FROM label_broker_accounts WHERE user_uid = $1 AND exchange = $2 AND label = $3`,
-		userUID, exchange, label); err != nil {
-		return fmt.Errorf("forget label accounts: %w", err)
+	tag, err := r.pool.Exec(ctx, `UPDATE exchange_connections SET `+r.qcol("broker_accounts")+` = NULL
+		WHERE `+r.qcol("user_uid")+` = $1 AND exchange = $2 AND TRIM(COALESCE(label, '')) = $3`,
+		userUID, exchange, strings.TrimSpace(label))
+	if err != nil {
+		return fmt.Errorf("unpin label: %w", err)
+	}
+	found := tag.RowsAffected()
+	if r.HasLabelAccountsTable(ctx) {
+		exchange, label = labelAccountsKey(exchange, label)
+		tag, err := r.pool.Exec(ctx,
+			`DELETE FROM label_broker_accounts WHERE user_uid = $1 AND exchange = $2 AND label = $3`,
+			userUID, exchange, label)
+		if err != nil {
+			return fmt.Errorf("forget label accounts: %w", err)
+		}
+		found += tag.RowsAffected()
+	}
+	if found == 0 {
+		return ErrNotFound
 	}
 	return nil
 }

@@ -64,6 +64,7 @@ func identityCases() []identityCase {
 		{venue: "mexc", path: "/api/v3/uid", answer: `{"uid":"%ID%"}`, id: "209302839",
 			build: func(c *http.Client) AccountIdentifier { v := NewMEXC(creds()); v.base.Client = c; return v }},
 		{venue: "bingx", path: "/openApi/account/v1/uid", answer: `{"code":0,"data":{"uid":%ID%}}`, id: "16789012",
+			also:  map[string]string{"/openApi/account/v1/allAccountBalance": `{"code":0,"data":[{"usdtBalance":"700"}]}`},
 			build: func(c *http.Client) AccountIdentifier { v := NewBingX(creds()); v.base.Client = c; return v }},
 		{venue: "deribit", path: "/private/get_account_summary", answer: `{"result":{"id":%ID%,"type":"subaccount"}}`, id: "12354",
 			also:  map[string]string{"/public/auth": `{"result":{"access_token":"synthetic","expires_in":900}}`},
@@ -162,15 +163,32 @@ func TestAccountID_KeepsEveryDigit(t *testing.T) {
 }
 
 func TestAccountID_BingXDemoIsAnotherAccount(t *testing.T) {
-	answer := map[string]string{"/openApi/account/v1/uid": `{"code":0,"data":{"uid":42}}`}
-	live := NewBingX(&Credentials{APIKey: "k", APISecret: "s"})
-	demo := NewBingX(&Credentials{APIKey: "k", APISecret: "s"})
-	live.base.Client, demo.base.Client = venueStub(t, answer), venueStub(t, answer)
-	live.base.BaseURL, demo.base.BaseURL = bingxAPI, bingxVSTAPI
-	a, errA := live.AccountID(context.Background())
-	b, errB := demo.AccountID(context.Background())
-	if errA != nil || errB != nil || a == b {
-		t.Fatalf("live %q, demo %q (%v, %v)", a, b, errA, errB)
+	const funded, empty = `{"code":0,"data":[{"usdtBalance":"700"}]}`, `{"code":0,"data":[]}`
+	of := func(creds *Credentials, live string) string {
+		creds.APIKey, creds.APISecret = "k", "s"
+		b := NewBingX(creds)
+		b.base.Client = venueStub(t, map[string]string{
+			"/openApi/account/v1/uid":               `{"code":0,"data":{"uid":42}}`,
+			"/openApi/account/v1/allAccountBalance": live,
+			"/openApi/fund/v1/account/balance":      `{"code":0,"data":{"assets":[]}}`,
+			"/openApi/swap/v2/user/income":          `{"code":0,"data":[{"incomeType":"REALIZED_PNL"}]}`,
+		})
+		id, err := b.AccountID(context.Background())
+		if err != nil || id == "" {
+			t.Fatalf("AccountID = %q, %v", id, err)
+		}
+		return id
+	}
+	testedLive, testedDemo := of(&Credentials{}, funded), of(&Credentials{}, empty)
+	if testedLive == testedDemo {
+		t.Error("a key tested on its demo account is given the live one's id")
+	}
+	// A stored connection reads what it was made for, whatever is funded now.
+	if got := of(&Credentials{DemoStored: true}, empty); got != testedLive {
+		t.Errorf("stored live connection: %q, want %q", got, testedLive)
+	}
+	if got := of(&Credentials{Demo: true, DemoStored: true}, funded); got != testedDemo {
+		t.Errorf("stored demo connection: %q, want %q", got, testedDemo)
 	}
 }
 
@@ -236,12 +254,28 @@ func TestAccountID_MetaTrader(t *testing.T) {
 		}
 	}
 	for name, id := range map[string]string{
-		"no login":                   of("", "Example-MT5Real8", ""),
-		"no server":                  of("1000001", "", ""),
-		"an address never named yet": of("1000001", "mt5.example.test", ""),
+		"no login":  of("", "Example-MT5Real8", ""),
+		"no server": of("1000001", "", ""),
 	} {
 		if id != "" {
 			t.Errorf("%s gave %q", name, id)
+		}
+	}
+}
+
+func TestAccountPicker_OnlyWhereTheVenueChooses(t *testing.T) {
+	for name, tc := range map[string]struct {
+		conn  AccountPicker
+		picks bool
+	}{
+		"tastytrade, account given":     {NewTastytrade(&Credentials{Passphrase: "5AA00001"}), false},
+		"tastytrade, only open account": {NewTastytrade(&Credentials{}), true},
+		"tradestation":                  {NewTradeStation(&Credentials{}), true},
+		"lighter token":                 {NewLighter(&Credentials{APIKey: "ro:7:single:1:synthetic"}), false},
+		"lighter address":               {NewLighter(&Credentials{APIKey: "0xAbCdEf0000000000000000000000000000000001"}), true},
+	} {
+		if got := tc.conn.PicksAccount(); got != tc.picks {
+			t.Errorf("%s: PicksAccount = %v, want %v", name, got, tc.picks)
 		}
 	}
 }

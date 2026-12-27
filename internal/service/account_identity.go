@@ -75,60 +75,106 @@ func (s *ConnectionService) keyAccountAtConnect(ctx context.Context, identifier 
 	return pinned, nil
 }
 
-// PinKeyAccount records the account a key-based connection just read. The
-// venue is asked once: a row keeps its key for life, so its pin cannot go
-// stale. A connection already syncing is never stopped by it, since it may
-// share its account with another one from before accounts were recorded.
+// PinKeyAccount holds a key-based connection to the account it just read, and
+// returns an error when a day of that account must not be written under its
+// label. The venue is asked once, for a key opens one account for life; an
+// AccountPicker is asked again, for its choice can change.
+//
+// A key that opens one account never stops a connection already syncing: it
+// may share the account with a connection from before accounts were recorded,
+// and a silent venue or a failed write proves nothing. A picker does, as soon
+// as it reads another account than the label's or cannot say which one it read.
 func (s *ConnectionService) PinKeyAccount(ctx context.Context, conn connector.Connector, meta *repository.ExchangeConnection) error {
 	identifier, ok := s.identifiesAccount(ctx, conn)
 	if !ok {
+		return nil
+	}
+	picker, picks := identifier.(connector.AccountPicker)
+	picks = picks && picker.PicksAccount()
+	err := s.pinKeyAccount(ctx, identifier, meta, picks)
+	switch {
+	case err == nil,
+		picks && (errors.Is(err, ErrBrokerAccountsChanged) || errors.Is(err, ErrLabelHoldsOtherAccount) || errors.Is(err, ErrAccountUnread)):
+		return err
+	case errors.Is(err, repository.ErrNotFound):
+		// Deleted while it was read: saving its row says so.
+		return nil
+	}
+	syncing, serr := s.repo.HasSnapshotSince(ctx, meta, calendarDay(meta.CreatedAt.UTC()))
+	if serr != nil || !syncing {
+		return err
+	}
+	if s.logger != nil {
+		s.logger.Warn("account of a syncing connection not settled",
+			zap.String("user_uid", meta.UserUID),
+			zap.String("exchange", meta.Exchange),
+			zap.String("label", meta.Label),
+			zap.Error(err),
+		)
+	}
+	return nil
+}
+
+func (s *ConnectionService) pinKeyAccount(ctx context.Context, identifier connector.AccountIdentifier, meta *repository.ExchangeConnection, picks bool) error {
+	// The pin holds the connection by itself. The label's record is for the
+	// next one, and is written again tomorrow: no day is worth losing for it.
+	remember := func(pin string) error {
+		err := s.repo.RememberLabelAccounts(ctx, meta.UserUID, meta.Exchange, meta.Label, pin, meta.CreatedAt)
+		if err != nil && s.logger != nil {
+			s.logger.Warn("account of a label not recorded",
+				zap.String("user_uid", meta.UserUID),
+				zap.String("exchange", meta.Exchange),
+				zap.String("label", meta.Label),
+				zap.Error(err),
+			)
+		}
 		return nil
 	}
 	stored, err := s.repo.BrokerAccounts(ctx, meta.ID)
 	if err != nil {
 		return fmt.Errorf("read pinned accounts: %w", err)
 	}
+	if stored != "" && !picks {
+		return remember(stored)
+	}
+	read := s.statedAccountPin(ctx, identifier, meta.UserUID, meta.Exchange, meta.Label)
 	if stored != "" {
-		return s.repo.RememberLabelAccounts(ctx, meta.UserUID, meta.Exchange, meta.Label, stored, meta.CreatedAt)
+		switch read {
+		case stored:
+			return remember(stored)
+		case "":
+			return ErrAccountUnread
+		}
+		return ErrBrokerAccountsChanged
 	}
-	syncing, err := s.repo.HasSnapshotSince(ctx, meta, calendarDay(meta.CreatedAt.UTC()))
-	if err != nil {
-		return err
-	}
-	pinned := s.statedAccountPin(ctx, identifier, meta.UserUID, meta.Exchange, meta.Label)
-	if pinned == "" {
+	if read == "" {
 		known, err := s.repo.LabelAccounts(ctx, meta.UserUID, meta.Exchange, meta.Label)
-		if err != nil || known == "" || syncing {
-			return err
-		}
-		return ErrAccountUnread
-	}
-	if err := s.checkLabelAccounts(ctx, meta.UserUID, meta.Exchange, meta.Label, pinned); err != nil {
-		if errors.Is(err, ErrLabelHoldsOtherAccount) && syncing {
-			s.logLeftUnpinned(meta, "the label is recorded on another account")
-			return nil
+		if err == nil && known != "" {
+			return ErrAccountUnread
 		}
 		return err
 	}
-	if err := s.checkBrokerAccountsFree(ctx, meta.UserUID, meta.Exchange, meta.Label, pinned); err != nil {
-		if !errors.Is(err, ErrBrokerAccountMeasured) || !syncing {
-			return err
+	if err := s.checkLabelAccounts(ctx, meta.UserUID, meta.Exchange, meta.Label, read); err != nil {
+		return err
+	}
+	if err := s.checkAccountsFree(ctx, meta.UserUID, meta.Exchange, meta.Label, read, true); err != nil {
+		if errors.Is(err, ErrBrokerAccountMeasured) {
+			return errors.Join(err, s.rememberIfSyncing(ctx, meta, read))
 		}
-		s.logLeftUnpinned(meta, "another connection measures the same account")
-	} else if err := s.repo.SetBrokerAccounts(ctx, meta.ID, pinned); err != nil {
+		return err
+	}
+	if err := s.repo.SetBrokerAccounts(ctx, meta.ID, read); err != nil {
 		return fmt.Errorf("pin accounts: %w", err)
 	}
-	return s.repo.RememberLabelAccounts(ctx, meta.UserUID, meta.Exchange, meta.Label, pinned, meta.CreatedAt)
+	return remember(read)
 }
 
-func (s *ConnectionService) logLeftUnpinned(meta *repository.ExchangeConnection, reason string) {
-	if s.logger == nil {
-		return
+// rememberIfSyncing records the account of a duplicate that goes on unpinned:
+// its label must refuse another account all the same once it is deleted.
+func (s *ConnectionService) rememberIfSyncing(ctx context.Context, meta *repository.ExchangeConnection, pin string) error {
+	syncing, err := s.repo.HasSnapshotSince(ctx, meta, calendarDay(meta.CreatedAt.UTC()))
+	if err != nil || !syncing {
+		return err
 	}
-	s.logger.Warn("connection left unpinned",
-		zap.String("user_uid", meta.UserUID),
-		zap.String("exchange", meta.Exchange),
-		zap.String("label", meta.Label),
-		zap.String("reason", reason),
-	)
+	return s.repo.RememberLabelAccounts(ctx, meta.UserUID, meta.Exchange, meta.Label, pin, meta.CreatedAt)
 }

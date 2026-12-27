@@ -177,9 +177,17 @@ func (m *MEXC) AccountID(ctx context.Context) (string, error) {
 	return statedAccountID(resp.UID), nil
 }
 
-// AccountID tells the demo wallet from the real one: one key opens both under
-// the same uid, and the connector reads a single one of them.
+// AccountID tells the demo account from the live one: one key opens both under
+// the same uid, and a connection reads a single one of them. A key being
+// tested has not chosen yet: it will read the one DetectIsPaper settles on.
 func (b *BingX) AccountID(ctx context.Context) (string, error) {
+	demo := b.demo
+	if !b.demoDecided {
+		var err error
+		if demo, err = b.DetectIsPaper(ctx); err != nil {
+			return "", err
+		}
+	}
 	body, err := b.signedGET(ctx, "/openApi/account/v1/uid", "")
 	if err != nil {
 		return "", err
@@ -197,7 +205,7 @@ func (b *BingX) AccountID(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("read bingx account id: bingx code %d", resp.Code)
 	}
 	id := statedAccountID(resp.Data.UID)
-	if id != "" && b.base.BaseURL == bingxVSTAPI {
+	if id != "" && demo {
 		id += "/demo"
 	}
 	return id, nil
@@ -291,6 +299,13 @@ func (t *Tastytrade) AccountID(ctx context.Context) (string, error) {
 	return statedAccountID(venueID(account)), nil
 }
 
+// PicksAccount: without an account number, the login's only open account is
+// the one read, and closing it hands the connection to the next.
+func (t *Tastytrade) PicksAccount() bool { return t.wantAccount == "" }
+
+// PicksAccount: nothing but the venue's order says which account comes first.
+func (t *TradeStation) PicksAccount() bool { return true }
+
 // AccountID is the first account of the login, the one GetBalance reads.
 func (t *TradeStation) AccountID(ctx context.Context) (string, error) {
 	body, err := t.doRequest(ctx, tradestationPathAccounts)
@@ -315,13 +330,21 @@ func (t *TradeStation) AccountID(ctx context.Context) (string, error) {
 // it: a broker moves a login from one of its servers to another. Whether the
 // server is a demo one stays in, since demo servers reuse the logins of live
 // ones.
-func (m *MetaTrader) AccountID(context.Context) (string, error) {
+func (m *MetaTrader) AccountID(ctx context.Context) (string, error) {
 	server := strings.ToLower(strings.TrimSpace(m.server))
 	if strings.Contains(server, ".") {
 		// An address was typed: only the broker's answer carries the name.
 		m.mu.Lock()
-		server = strings.ToLower(m.reportedServer)
+		server = m.reportedServer
 		m.mu.Unlock()
+		if server == "" {
+			info, err := m.fetchAccountInfo(ctx)
+			if err != nil {
+				return "", err
+			}
+			server = strings.TrimSpace(info.Server)
+		}
+		server = strings.ToLower(server)
 	}
 	broker, _, _ := strings.Cut(server, "-")
 	if broker = strings.TrimSpace(broker); m.login <= 0 || broker == "" {
@@ -349,6 +372,9 @@ func (p *PredictFun) AccountID(context.Context) (string, error) {
 func walletAccountID(address string) string {
 	return statedAccountID(venueID(strings.ToLower(strings.TrimSpace(address))))
 }
+
+// PicksAccount: an address leads to the first of the accounts it owns.
+func (l *Lighter) PicksAccount() bool { return l.authToken == "" }
 
 // AccountID is the account index: an address and a read token of the same
 // account both lead to it, and one address can own several.

@@ -327,21 +327,6 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 		}
 		return err
 	}
-	if pinnedAccounts != "" {
-		err := s.repo.SetBrokerAccounts(ctx, conn.ID, pinnedAccounts)
-		if err == nil {
-			err = s.repo.RememberLabelAccounts(ctx, req.UserUID, normalizedExchange, normalizedLabel, pinnedAccounts, conn.CreatedAt)
-		}
-		if err != nil && s.logger != nil {
-			// The first statement pins it instead.
-			s.logger.Warn("pin broker accounts at connect failed",
-				zap.String("user_uid", req.UserUID),
-				zap.String("exchange", normalizedExchange),
-				zap.String("label", normalizedLabel),
-				zap.Error(err),
-			)
-		}
-	}
 
 	// TS parity: capture exchange metadata (KYC level + paper/live status)
 	// after successful connection creation; failures are non-blocking.

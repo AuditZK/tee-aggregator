@@ -19,6 +19,9 @@ const bingxAPI = "https://open-api.bingx.com"
 type BingX struct {
 	base CryptoBase
 	demo bool
+	// demoDecided: demo is the connection's own, not the default of a key
+	// being tested.
+	demoDecided bool
 
 	// balanceNotes carries the wallets the last GetBalance could not read.
 	balanceNotes noteList
@@ -36,8 +39,9 @@ func NewBingX(creds *Credentials) *BingX {
 		host = bingxVSTAPI
 	}
 	return &BingX{
-		base: NewCryptoBase(creds.APIKey, creds.APISecret, host),
-		demo: creds.Demo,
+		base:        NewCryptoBase(creds.APIKey, creds.APISecret, host),
+		demo:        creds.Demo,
+		demoDecided: creds.Demo || creds.DemoStored,
 	}
 }
 
