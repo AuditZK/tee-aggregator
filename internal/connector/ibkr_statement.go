@@ -137,15 +137,16 @@ func narrowFlexStatement(report []byte, choose func(carried []string) (string, e
 	if err != nil {
 		return narrowedStatement{carried: len(order)}, err
 	}
+	largest := groups[0]
+	for _, g := range groups[1:] {
+		if groupEquity(g) > groupEquity(largest) {
+			largest = g
+		}
+	}
 	// Emptied beside a funded one, it reads as a holder moved to a new account:
 	// left to the largest, which the account guard refuses.
-	if keep == nil || groupEquity(keep) <= 0 {
-		keep = groups[0]
-		for _, g := range groups[1:] {
-			if groupEquity(g) > groupEquity(keep) {
-				keep = g
-			}
-		}
+	if keep == nil || (groupEquity(keep) <= 0 && groupEquity(largest) > 0) {
+		keep = largest
 	}
 
 	stmts := make([][]byte, 0, len(keep))

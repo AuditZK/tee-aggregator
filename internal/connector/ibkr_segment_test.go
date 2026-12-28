@@ -208,6 +208,7 @@ func TestNarrow_KeepsTheAccountTheConnectionIsHeldTo(t *testing.T) {
 		{"over several days", dailyReport(small, large, dailyBlock("U0000001", "20260602", "20260601", "800", "810", cashReport("0"))), "U0000001", []string{"U0000001"}},
 		{"not in the statement", dailyReport(large, day("U0000003", "10")), "U0000001", []string{"U0000002"}},
 		{"emptied beside a funded one", dailyReport(day("U0000001", "0"), large), "U0000001", []string{"U0000002"}},
+		{"empty beside another empty one", dailyReport(day("U0000003", "0"), day("U0000001", "0")), "U0000001", []string{"U0000001"}},
 		{"held to none yet", dailyReport(small, large), "", []string{"U0000002"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
