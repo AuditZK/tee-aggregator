@@ -2,8 +2,9 @@ package connector
 
 import "strconv"
 
-// AccountChooser is implemented by connectors whose token can grant several
-// accounts, so that a connection already held to one keeps reading it.
+// AccountChooser is implemented by connectors whose credentials can reach
+// several accounts at once, so that a connection already held to one keeps
+// reading it.
 type AccountChooser interface {
 	// SetAccountChooser installs a choice among the granted accounts, asked
 	// before the connector's own. "" leaves the choice to the connector.

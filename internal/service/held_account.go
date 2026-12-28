@@ -39,10 +39,10 @@ func (s *ConnectionService) refuseUnreadAccount(ctx context.Context, conn connec
 	return ErrAccountUnread
 }
 
-// holdToAccount makes a connector whose token grants several accounts read the
-// one the connection is pinned to, or the one its label's history was measured
-// on. When none matches it keeps its own choice, which the account checks then
-// refuse.
+// holdToAccount makes a connector whose credentials reach several accounts read
+// the one the connection is pinned to, or the one its label's history was
+// measured on. When none matches it keeps its own choice, which the account
+// checks then refuse.
 func (s *ConnectionService) holdToAccount(conn connector.Connector, userUID, exchange, label string) {
 	chooser, ok := conn.(connector.AccountChooser)
 	if !ok {
@@ -57,7 +57,8 @@ func (s *ConnectionService) holdToAccount(conn connector.Connector, userUID, exc
 			return "", fmt.Errorf("%w: read held account: %w", connector.ErrTransient, err)
 		}
 		for _, account := range granted {
-			if pinBrokerAccounts(userUID, []string{account}) == held {
+			// An IBKR account is pinned with its segment: either names the pair.
+			if pinCovers(held, pinBrokerAccounts(userUID, []string{account})) {
 				return account, nil
 			}
 		}

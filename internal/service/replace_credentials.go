@@ -45,6 +45,8 @@ func (s *ConnectionService) replaceAccountScopedCredentials(
 		return noop
 	}
 
+	s.holdToAccount(testConn, existing.UserUID, normalizedExchange, existing.Label)
+
 	newHash := hashCredentials(req.APIKey, req.APISecret, req.Passphrase)
 	if err := s.refuseCredentialsHeldElsewhere(ctx, existing, newHash); err != nil {
 		return err

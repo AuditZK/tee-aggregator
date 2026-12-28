@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -69,7 +70,7 @@ type narrowedStatement struct {
 // singleFlexStatement narrows a Flex report to one account and returns how
 // many accounts it carried.
 func singleFlexStatement(report []byte) ([]byte, int, error) {
-	n, err := narrowFlexStatement(report)
+	n, err := narrowFlexStatement(report, nil)
 	return n.report, n.carried, err
 }
 
@@ -82,9 +83,9 @@ func singleFlexStatement(report []byte) ([]byte, int, error) {
 // encoding/xml folds the blocks together, appending each account's rows. The
 // master, which holds no equity, saw its days skipped while its copy of every
 // funding transfer was summed with the sub-account's, so each deposit landed
-// twice. One connection measures one account, so the account holding the
-// equity is kept: the largest balance on its latest report date, the first
-// one on a tie.
+// twice. One connection measures one account: the one choose names among those
+// carried, and without one the account holding the equity, the largest balance
+// on its latest report date, the first one on a tie.
 //
 // An account and its IB-UKL segment (U1234567 and U1234567F) are one account
 // to the holder and to PortfolioAnalyst: money sweeps between them daily. Kept
@@ -97,7 +98,7 @@ func singleFlexStatement(report []byte) ([]byte, int, error) {
 // an account's daily statements are merged back into one (mergeDailyStatements).
 // A report that cannot be read is returned as it came, for the parser to
 // reject with its own error.
-func narrowFlexStatement(report []byte) (narrowedStatement, error) {
+func narrowFlexStatement(report []byte, choose func(carried []string) (string, error)) (narrowedStatement, error) {
 	var flex struct {
 		XMLName        xml.Name `xml:"FlexQueryResponse"`
 		FlexStatements struct {
@@ -132,11 +133,20 @@ func narrowFlexStatement(report []byte) (narrowedStatement, error) {
 		}
 		return total
 	}
-	keep := groups[0]
+	keep, err := heldGroup(groups, choose)
+	if err != nil {
+		return narrowedStatement{carried: len(order)}, err
+	}
+	largest := groups[0]
 	for _, g := range groups[1:] {
-		if groupEquity(g) > groupEquity(keep) {
-			keep = g
+		if groupEquity(g) > groupEquity(largest) {
+			largest = g
 		}
+	}
+	// Emptied beside a funded one, it reads as a holder moved to a new account:
+	// left to the largest, which the account guard refuses.
+	if keep == nil || (groupEquity(keep) <= 0 && groupEquity(largest) > 0) {
+		keep = largest
 	}
 
 	stmts := make([][]byte, 0, len(keep))
@@ -155,6 +165,24 @@ func narrowFlexStatement(report []byte) (narrowedStatement, error) {
 		}
 	}
 	return narrowedStatement{report: wrapFlexStatement(stmt), accounts: namedAccounts(keep), carried: len(order)}, nil
+}
+
+// heldGroup is the group of the account choose names, nil when it names none
+// or there is nothing to choose between.
+func heldGroup(groups [][]string, choose func(carried []string) (string, error)) ([]string, error) {
+	if choose == nil || len(groups) < 2 {
+		return nil, nil
+	}
+	account, err := choose(namedAccounts(slices.Concat(groups...)))
+	if err != nil || account == "" {
+		return nil, err
+	}
+	for _, g := range groups {
+		if slices.Contains(g, account) {
+			return g, nil
+		}
+	}
+	return nil, nil
 }
 
 // namedAccounts drops statements that name no account: nothing can be pinned
@@ -727,16 +755,21 @@ func (i *IBKR) statementReport(ctx context.Context, from time.Time) ([]byte, err
 // hands them to the account guard, which refuses a report that measures
 // other accounts than the stored history.
 func (i *IBKR) narrow(report []byte, past bool) (narrowedStatement, error) {
-	n, err := narrowFlexStatement(report)
+	n, err := narrowFlexStatement(report, i.accountChooser)
 	if err != nil {
 		return narrowedStatement{}, err
 	}
 	if i.accountGuard != nil && len(n.accounts) > 0 {
 		if err := i.accountGuard(n.accounts, past); err != nil {
-			return narrowedStatement{}, err
+			return narrowedStatement{}, fmt.Errorf("%w (statement of %d accounts)", err, n.carried)
 		}
 	}
 	return n, nil
+}
+
+// SetAccountChooser implements AccountChooser.
+func (i *IBKR) SetAccountChooser(choose func(granted []string) (string, error)) {
+	i.accountChooser = choose
 }
 
 // SetAccountGuard implements AccountScoped.
