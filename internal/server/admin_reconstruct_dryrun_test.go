@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/trackrecord/enclave/internal/repository"
+	"github.com/trackrecord/enclave/internal/service"
 )
 
 func TestDryRunRows_CarriesPerMarketFreeMargin(t *testing.T) {
@@ -39,5 +40,30 @@ func TestDryRunRows_CarriesPerMarketFreeMargin(t *testing.T) {
 	}
 	if sw := got[0].Breakdown.Swap; sw.Equity != 900 || sw.AvailableMargin != 600 {
 		t.Fatalf("swap bucket: got %+v, want equity 900 available 600", sw)
+	}
+}
+
+func TestLiveDayCutJSON_StatesBothFreeMargins(t *testing.T) {
+	rebuilt, live := 600.0, 610.0
+	raw, err := json.Marshal(liveDayCutJSON(&service.LiveDayCut{Overlap: []service.LiveDayOverlap{
+		{RebuiltFreeMargin: &rebuilt, LiveFreeMargin: &live},
+		{},
+	}}))
+	if err != nil {
+		t.Fatalf("marshal cut: %v", err)
+	}
+	var got struct {
+		Overlap []map[string]any `json:"overlap"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal cut: %v", err)
+	}
+	if o := got.Overlap[0]; o["rebuilt_free_margin"] != 600.0 || o["live_free_margin"] != 610.0 {
+		t.Errorf("first pair: %v, want 600 rebuilt and 610 live", o)
+	}
+	for _, key := range []string{"rebuilt_free_margin", "live_free_margin"} {
+		if v, stated := got.Overlap[1][key]; !stated || v != nil {
+			t.Errorf("unknown %s = %v (present %v), want null", key, v, stated)
+		}
 	}
 }
