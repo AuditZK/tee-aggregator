@@ -59,7 +59,8 @@ type ExchangeConnection struct {
 	// the external rebuilder, MUST skip this connection (SEC-08). Set by
 	// MarkRebuildRequested; other scan paths leave it nil.
 	RebuildRequestedAt *time.Time `json:"rebuild_requested_at,omitempty"`
-	// RebuildFrom is the first day of the month a rebuild starts from. Only
+	// RebuildFrom is the first day of the month a rebuild starts from, or the
+	// first day a statement broker may write when none was asked for. Only
 	// GetByUserExchangeLabel and ListUnfinalizedExternalRebuilds read it.
 	RebuildFrom *time.Time `json:"rebuild_from,omitempty"`
 	// OwnershipProvedAt and OwnershipMethod record the last accepted wallet

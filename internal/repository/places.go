@@ -102,6 +102,7 @@ func (r *ConnectionRepo) CreateInPlace(ctx context.Context, conn *ExchangeConnec
 	hasFloors := r.HasLabelFloors(ctx)
 	pins := conn.BrokerAccounts != "" && r.HasBrokerAccountsCol(ctx)
 	hasAccounts, watched := r.HasLabelAccountsTable(ctx), r.hasLabelWatch(ctx)
+	keepsStart := conn.RebuildFrom != nil && r.HasRebuildFromCol(ctx)
 
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -142,6 +143,11 @@ func (r *ConnectionRepo) CreateInPlace(ctx context.Context, conn *ExchangeConnec
 			if err := rememberLabelAccounts(ctx, tx, watched, conn.UserUID, conn.Exchange, conn.Label, conn.BrokerAccounts, conn.CreatedAt); err != nil {
 				return err
 			}
+		}
+	}
+	if keepsStart {
+		if _, err := tx.Exec(ctx, `UPDATE exchange_connections SET `+r.qcol("rebuild_from")+` = $1 WHERE id = $2`, conn.RebuildFrom.UTC(), conn.ID); err != nil {
+			return fmt.Errorf("store history start: %w", err)
 		}
 	}
 	if hasFloors {
@@ -221,6 +227,23 @@ func (r *ConnectionRepo) HasSnapshotSince(ctx context.Context, conn *ExchangeCon
 		return false, fmt.Errorf("look up snapshots: %w", err)
 	}
 	return found, nil
+}
+
+// LatestSnapshotAt is the newest snapshot stored under a connection's label,
+// zero when there is none.
+func (r *ConnectionRepo) LatestSnapshotAt(ctx context.Context, conn *ExchangeConnection) (time.Time, error) {
+	r.getCapabilityFlags(ctx)
+	var newest *time.Time
+	if err := r.pool.QueryRow(ctx, `
+		SELECT MAX(timestamp) FROM snapshot_data
+		WHERE `+r.qcol("user_uid")+` = $1 AND exchange = $2 AND label = $3`,
+		conn.UserUID, conn.Exchange, conn.Label).Scan(&newest); err != nil {
+		return time.Time{}, fmt.Errorf("read newest snapshot: %w", err)
+	}
+	if newest == nil {
+		return time.Time{}, nil
+	}
+	return newest.UTC(), nil
 }
 
 // HasOtherLabel reports whether the user has, or had, another label than label
