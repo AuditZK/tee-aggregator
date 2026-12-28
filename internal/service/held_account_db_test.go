@@ -217,3 +217,15 @@ func TestDBCTrader_TokensTriedOnTheNextLabel(t *testing.T) {
 		t.Fatalf("stored %+v, error %v, want the tokens as first submitted", creds != nil, err)
 	}
 }
+
+func TestDBHeldAccount_PairPinnedWithItsSegment(t *testing.T) {
+	h := pinnedIBKRConnection(t, "U0000001", "U0000001F")
+	c := &grantingConnector{}
+	h.connSvc.holdToAccount(c, dbUser, "ibkr", "main")
+	if got, err := c.choose([]string{"U0000002", "U0000001", "U0000001F"}); err != nil || got != "U0000001" {
+		t.Fatalf("account %q, error %v, want the pinned pair's", got, err)
+	}
+	if got, err := c.choose([]string{"U0000002"}); err != nil || got != "" {
+		t.Fatalf("account %q, error %v, want none of the pair", got, err)
+	}
+}

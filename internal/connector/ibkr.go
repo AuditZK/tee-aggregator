@@ -315,6 +315,9 @@ type IBKR struct {
 	// daily statement's.
 	accountGuard     func(accounts []string, past bool) error
 	measuredAccounts []string
+	// accountChooser names, among the accounts a statement carries, the one
+	// the connection is held to.
+	accountChooser func(granted []string) (string, error)
 
 	// Cached from last GetBalance call (avoids extra Flex requests)
 	cachedBreakdown []*MarketBalance
