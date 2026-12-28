@@ -88,23 +88,24 @@ func statementBackfillRange(now time.Time) (from, to time.Time) {
 }
 
 // statementBackfillWindow is the range a connection's backfill reads: from the
-// month its holder chose at connect, else the year of statements. Only the
-// connection's own read carries the month, so it is looked up again here.
-func (s *SyncService) statementBackfillWindow(connMeta *repository.ExchangeConnection, now time.Time) (from, to time.Time) {
-	from, to = statementBackfillRange(now)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+// start stored at connect, else the year of statements.
+func (s *SyncService) statementBackfillWindow(ctx context.Context, connMeta *repository.ExchangeConnection, now time.Time) (from, to time.Time, err error) {
+	year, to := statementBackfillRange(now)
+	from, err = s.chosenHistoryStart(ctx, connMeta, year)
+	return from, to, err
+}
+
+// chosenHistoryStart is the first day a connection's statements may write: the
+// month chosen at connect, or where a declined history starts
+// (declinedHistoryStart), else fallback. Only the connection's own read carries
+// it, and a failed one is an error: importing without the limit writes days the
+// holder refused.
+func (s *SyncService) chosenHistoryStart(ctx context.Context, connMeta *repository.ExchangeConnection, fallback time.Time) (time.Time, error) {
 	stored, err := s.connSvc.GetActiveConnectionByLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label)
 	if err != nil {
-		s.logger.Warn("statement backfill: chosen start not read; reading the year",
-			zap.String("user_uid", connMeta.UserUID),
-			zap.String("exchange", connMeta.Exchange),
-			zap.String("label", connMeta.Label),
-			zap.Error(err),
-		)
-		return from, to
+		return time.Time{}, fmt.Errorf("read chosen history start: %w", err)
 	}
-	return chosenBackfillStart(stored.RebuildFrom, from), to
+	return chosenBackfillStart(stored.RebuildFrom, fallback), nil
 }
 
 // chosenBackfillStart is the first day of the month chosen at connect, or
@@ -224,7 +225,19 @@ func (s *SyncService) startStatementBackfill(connMeta *repository.ExchangeConnec
 			s.freeBackfill(connMeta)
 			s.notifyHistoryRebuilt(context.Background(), connMeta.UserUID)
 		}()
-		from, to := s.statementBackfillWindow(connMeta, time.Now())
+		readCtx, done := context.WithTimeout(context.Background(), 30*time.Second)
+		from, to, err := s.statementBackfillWindow(readCtx, connMeta, time.Now())
+		done()
+		if err != nil {
+			s.logger.Error("statement backfill not started",
+				zap.String("user_uid", connMeta.UserUID),
+				zap.String("exchange", connMeta.Exchange),
+				zap.String("label", connMeta.Label),
+				zap.Error(err),
+				zap.String("hint", "retried by the connection's next sync"),
+			)
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), DeepHistoryTimeout(from, to))
 		defer cancel()
 		creds, err := s.connSvc.GetDecryptedCredentialsByLabel(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label)

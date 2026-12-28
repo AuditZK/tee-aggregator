@@ -321,6 +321,14 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 		}
 	}
 
+	if _, unasked := testConn.(connector.PeriodHistoryProvider); unasked && !req.RebuildHistory {
+		start, err := s.declinedHistoryStart(ctx, conn)
+		if err != nil {
+			return err
+		}
+		conn.RebuildFrom = &start
+	}
+
 	if err := s.createInPlace(ctx, conn, req, testConn, testErr == nil, pinnedAccounts); err != nil {
 		if errors.Is(err, repository.ErrAlreadyExists) {
 			return fmt.Errorf("%w: %s", ErrConnectionAlreadyExists, ExistingConnectionNoopMessage)
@@ -374,6 +382,21 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 	s.dispatchPostCreateHooks(conn.UserUID, conn.Exchange, conn.Label, rebuild)
 
 	return nil
+}
+
+// declinedHistoryStart is the first day a statement broker's syncs may write
+// when the history was not asked for: they read past statements on their own.
+// A label that already holds days resumes at its newest one, so connecting
+// again leaves no hole.
+func (s *ConnectionService) declinedHistoryStart(ctx context.Context, conn *repository.ExchangeConnection) (time.Time, error) {
+	newest, err := s.repo.LatestSnapshotAt(ctx, conn)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if newest.IsZero() {
+		newest = time.Now().UTC()
+	}
+	return calendarDay(newest), nil
 }
 
 // logConnectionCreated records whether the caller asked for the history

@@ -299,6 +299,9 @@ type reconstructOpts struct {
 	// since is the first day asked of the external rebuilder, zero for its
 	// default window.
 	since time.Time
+	// notBefore drops the days dated before the connection's chosen start,
+	// zero when it has none.
+	notBefore time.Time
 	// written receives the days a real run upserted, without the connect-time
 	// row it superseded.
 	written func([]*repository.Snapshot)
@@ -1542,11 +1545,20 @@ func (s *SyncService) reconstructIfEverySync(ctx context.Context, connMeta *repo
 	if !ok || !reconstructsEverySync(connMeta.Exchange) {
 		return nil, false, nil
 	}
-	if _, periodic := conn.(connector.PeriodHistoryProvider); periodic && !s.historyBackfilled(ctx, connMeta) {
-		return nil, true, nil
-	}
 	written := rebuiltDays{}
-	err := s.syncFromHistoricalProvider(ctx, connMeta, hsp, s.everySyncReconstructSince(ctx, connMeta), reconstructOpts{written: written.add})
+	opts := reconstructOpts{written: written.add}
+	if _, periodic := conn.(connector.PeriodHistoryProvider); periodic {
+		if !s.historyBackfilled(ctx, connMeta) {
+			return nil, true, nil
+		}
+		start, err := s.chosenHistoryStart(ctx, connMeta, time.Time{})
+		if err != nil {
+			noteReconstructionFailure(result, err)
+			return nil, false, err
+		}
+		opts.notBefore = start
+	}
+	err := s.syncFromHistoricalProvider(ctx, connMeta, hsp, s.everySyncReconstructSince(ctx, connMeta), opts)
 	if !errors.Is(err, connector.ErrStatementNotPublished) {
 		noteReconstructionFailure(result, err)
 	}
@@ -3163,6 +3175,7 @@ func (s *SyncService) persistHistoricalSnapshots(
 	if err != nil {
 		return err
 	}
+	historicalSnapshots = daysFrom(historicalSnapshots, opts.notBefore)
 
 	// Gap repair: drop everything outside the requested days BEFORE anything
 	// else, so the expansion log, the inception rule and the upsert all see
