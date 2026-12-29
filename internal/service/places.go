@@ -22,11 +22,14 @@ var (
 	ErrLabelCaseVariant = errors.New(errsanitize.CodeLabelCaseVariant)
 	// ErrConnectionPaused refuses a label whose connection is paused.
 	ErrConnectionPaused = errors.New(errsanitize.CodeConnectionPaused)
+	// ErrStartMonthSettled refuses a history start month for a connection that
+	// already exists: only its creation reads one.
+	ErrStartMonthSettled = errors.New(errsanitize.CodeStartMonthSettled)
 )
 
 // PlaceRefusalCode returns the code of a refusal above, "" for any other error.
 func PlaceRefusalCode(err error) string {
-	for _, refusal := range []error{ErrPlanPlacesExceeded, ErrLabelCaseVariant, ErrConnectionPaused} {
+	for _, refusal := range []error{ErrPlanPlacesExceeded, ErrLabelCaseVariant, ErrConnectionPaused, ErrStartMonthSettled} {
 		if errors.Is(err, refusal) {
 			return refusal.Error()
 		}

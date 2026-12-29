@@ -44,6 +44,9 @@ func (s *ConnectionService) replaceAccountScopedCredentials(
 	if !ok {
 		return noop
 	}
+	if !req.RebuildFrom.IsZero() {
+		return ErrStartMonthSettled
+	}
 
 	s.holdToAccount(testConn, existing.UserUID, normalizedExchange, existing.Label)
 

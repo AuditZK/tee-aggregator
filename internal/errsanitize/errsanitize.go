@@ -66,6 +66,7 @@ const (
 	CodePlanPlacesExceeded = "plan_places_exceeded"
 	CodeLabelCaseVariant   = "label_case_variant"
 	CodeConnectionPaused   = "connection_paused"
+	CodeStartMonthSettled  = "start_month_settled"
 )
 
 type category struct {
@@ -95,6 +96,7 @@ var categories = []category{
 	{CodePlanPlacesExceeded, CodePlanPlacesExceeded},
 	{CodeLabelCaseVariant, CodeLabelCaseVariant},
 	{CodeConnectionPaused, CodeConnectionPaused},
+	{CodeStartMonthSettled, CodeStartMonthSettled},
 	{"accounts_unverified", MsgAccountsUnverified},
 	// Rate limiting first: "cTrader token refresh rate-limited (429)" is a
 	// throttle, not a dead authorization, and the reauth patterns below would
