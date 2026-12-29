@@ -8,7 +8,7 @@ import (
 )
 
 // brokerAccountRefusal is the message of a connection refused for the broker
-// accounts it reads, "" for any other error.
+// accounts it reads or the history its label holds, "" for any other error.
 func brokerAccountRefusal(err error) string {
 	switch {
 	case errors.Is(err, service.ErrBrokerAccountsChanged):
@@ -17,6 +17,8 @@ func brokerAccountRefusal(err error) string {
 		return errsanitize.MsgBrokerAccountMeasured
 	case errors.Is(err, service.ErrLabelHoldsOtherAccount):
 		return errsanitize.MsgLabelHoldsOtherAccount
+	case errors.Is(err, service.ErrLabelHoldsReportDays):
+		return errsanitize.MsgLabelHoldsReportDays
 	}
 	return ""
 }

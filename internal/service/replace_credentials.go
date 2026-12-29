@@ -122,7 +122,7 @@ func (s *ConnectionService) refuseCredentialsHeldElsewhere(ctx context.Context, 
 func (s *ConnectionService) pinReplacedConnection(ctx context.Context, conn *repository.ExchangeConnection, exchange, pinned string) {
 	err := s.repo.SetBrokerAccounts(ctx, conn.ID, pinned)
 	if err == nil {
-		err = s.repo.RememberLabelAccounts(ctx, conn.UserUID, exchange, conn.Label, pinned, conn.CreatedAt)
+		err = s.repo.RememberLabelAccounts(ctx, conn, pinned)
 	}
 	if err != nil && s.logger != nil {
 		s.logger.Warn("pin broker accounts after credential replacement failed",

@@ -54,7 +54,33 @@ func TestCheckPlace(t *testing.T) {
 		{"existing label beside its variant", []repository.PlaceRow{{Exchange: "binance", Label: "MAIN"}, orphan}, allow(1), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := checkPlace(tc.rows, key, tc.allowed); !errors.Is(err, tc.want) {
+			if err := checkPlace(tc.rows, key, tc.allowed, false); !errors.Is(err, tc.want) {
+				t.Fatalf("error %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckPlace_Excluded(t *testing.T) {
+	key := placeKey{"mt5", "Main"}
+	days := repository.PlaceRow{Exchange: "mt5", Label: "Main", HasSnapshots: true}
+	for _, tc := range []struct {
+		name string
+		rows []repository.PlaceRow
+		want error
+	}{
+		{"nothing yet", nil, nil},
+		{"days of a deleted connection", []repository.PlaceRow{days}, ErrLabelHoldsReportDays},
+		{"stored under an alias, padded", []repository.PlaceRow{{Exchange: "Exness", Label: " Main ", HasSnapshots: true}}, ErrLabelHoldsReportDays},
+		{"case variant", []repository.PlaceRow{{Exchange: "mt5", Label: "MAIN", HasSnapshots: true}}, ErrLabelCaseVariant},
+		{"dotted capital, beside an active one", []repository.PlaceRow{{Exchange: "mt5", Label: "Ma\u0130n", Active: true}}, ErrLabelCaseVariant},
+		{"days of another label", []repository.PlaceRow{{Exchange: "mt5", Label: "Other", HasSnapshots: true}}, nil},
+		{"days of another exchange", []repository.PlaceRow{{Exchange: "okx", Label: "Main", HasSnapshots: true}}, nil},
+		{"paused", []repository.PlaceRow{{Exchange: "mt5", Label: "Main", Paused: true}, days}, ErrConnectionPaused},
+		{"active, left to the unique index", []repository.PlaceRow{{Exchange: "mt5", Label: "Main", Active: true}, days}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := checkPlace(tc.rows, key, nil, true); !errors.Is(err, tc.want) {
 				t.Fatalf("error %v, want %v", err, tc.want)
 			}
 		})

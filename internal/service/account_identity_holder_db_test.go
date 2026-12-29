@@ -147,7 +147,7 @@ func TestDBHolderVenue_FirstReadOfAnotherHolder(t *testing.T) {
 	h := bitstampHarness(t)
 	h.seedConnection(t, "bitstamp", "main", "sub-1", "s")
 	theirs := repository.HolderPin(pinBrokerAccounts(dbUser, []string{holderB}))
-	if err := h.conns.RememberLabelAccounts(h.ctx, dbUser, "bitstamp", "main", theirs, time.Now()); err != nil {
+	if err := h.conns.RememberLabelAccounts(h.ctx, &repository.ExchangeConnection{UserUID: dbUser, Exchange: "bitstamp", Label: "main", CreatedAt: time.Now()}, theirs); err != nil {
 		t.Fatal(err)
 	}
 	if res := h.sync.SyncConnectionScheduledByLabel(h.ctx, dbUser, "bitstamp", "main"); res.Success {

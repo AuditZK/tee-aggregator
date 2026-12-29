@@ -7,13 +7,15 @@ import (
 	"github.com/trackrecord/enclave/internal/errsanitize"
 )
 
-func TestLabelHoldsOtherAccountReachesTheClientAsItsOwnMessage(t *testing.T) {
-	for _, err := range []error{
-		ErrLabelHoldsOtherAccount,
-		fmt.Errorf("create connection: %w", ErrLabelHoldsOtherAccount),
+func TestLabelRefusalsReachTheClientAsTheirOwnMessage(t *testing.T) {
+	for refusal, want := range map[error]string{
+		ErrLabelHoldsOtherAccount: errsanitize.MsgLabelHoldsOtherAccount,
+		ErrLabelHoldsReportDays:   errsanitize.MsgLabelHoldsReportDays,
 	} {
-		if got := errsanitize.Category(err.Error()); got != errsanitize.MsgLabelHoldsOtherAccount {
-			t.Fatalf("category of %q = %q, want MsgLabelHoldsOtherAccount", err, got)
+		for _, err := range []error{refusal, fmt.Errorf("create connection: %w", refusal)} {
+			if got := errsanitize.Category(err.Error()); got != want {
+				t.Errorf("category of %q = %q, want %q", err, got, want)
+			}
 		}
 	}
 }

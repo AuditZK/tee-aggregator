@@ -875,7 +875,7 @@ func (r *ConnectionRepo) getByUserExchangeLabelTS(ctx context.Context, userUID, 
 	query := `
 		SELECT id, "userUid", exchange, label,
 			"encryptedApiKey", "encryptedApiSecret", "encryptedPassphrase",
-			"isActive", "createdAt", "updatedAt", ` + paperCol + `, ` + r.rebuildFromSelect(ctx) + `
+			"isActive", "createdAt", "updatedAt", ` + paperCol + `, ` + r.rebuildFromSelect(ctx) + `, ` + r.excludeFromReportSelect(ctx) + `
 		FROM exchange_connections
 		WHERE "userUid" = $1 AND exchange = $2 AND TRIM(label) = TRIM($3) AND "isActive" = true`
 
@@ -884,7 +884,7 @@ func (r *ConnectionRepo) getByUserExchangeLabelTS(ctx context.Context, userUID, 
 	err := r.pool.QueryRow(ctx, query, userUID, exchange, label).Scan(
 		&conn.ID, &conn.UserUID, &conn.Exchange, &conn.Label,
 		&conn.EncryptedAPIKey, &conn.EncryptedAPISecret, &encPassphrase,
-		&conn.IsActive, &conn.CreatedAt, &conn.UpdatedAt, &conn.IsPaper, &conn.RebuildFrom,
+		&conn.IsActive, &conn.CreatedAt, &conn.UpdatedAt, &conn.IsPaper, &conn.RebuildFrom, &conn.ExcludeFromReport,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -908,7 +908,7 @@ func (r *ConnectionRepo) GetByUserExchangeLabel(ctx context.Context, userUID, ex
 			encrypted_api_key, api_key_iv, api_key_auth_tag,
 			encrypted_api_secret, api_secret_iv, api_secret_auth_tag,
 			encrypted_passphrase, passphrase_iv, passphrase_auth_tag,
-			is_active, created_at, updated_at, ` + r.rebuildFromSelect(ctx) + `
+			is_active, created_at, updated_at, ` + r.rebuildFromSelect(ctx) + `, ` + r.excludeFromReportSelect(ctx) + `
 		FROM exchange_connections
 		WHERE user_uid = $1 AND exchange = $2 AND TRIM(label) = TRIM($3) AND is_active = true`
 
@@ -918,7 +918,7 @@ func (r *ConnectionRepo) GetByUserExchangeLabel(ctx context.Context, userUID, ex
 		&conn.EncryptedAPIKey, &conn.APIKeyIV, &conn.APIKeyAuthTag,
 		&conn.EncryptedAPISecret, &conn.APISecretIV, &conn.APISecretAuthTag,
 		&conn.EncryptedPassphrase, &conn.PassphraseIV, &conn.PassphraseAuthTag,
-		&conn.IsActive, &conn.CreatedAt, &conn.UpdatedAt, &conn.RebuildFrom,
+		&conn.IsActive, &conn.CreatedAt, &conn.UpdatedAt, &conn.RebuildFrom, &conn.ExcludeFromReport,
 	)
 
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1113,6 +1113,15 @@ func (r *ConnectionRepo) rebuildFromSelect(ctx context.Context) string {
 		return "NULL::date"
 	}
 	return r.qcol("rebuild_from")
+}
+
+// excludeFromReportSelect is the exclusion flag's select expression, false
+// when the column is absent.
+func (r *ConnectionRepo) excludeFromReportSelect(ctx context.Context) string {
+	if _, _, hasExclude, _, _ := r.getCapabilityFlags(ctx); !hasExclude {
+		return "false"
+	}
+	return "COALESCE(" + r.qcol("exclude_from_report") + ", false)"
 }
 
 // colName returns the raw column name (without quotes) for columnExists checks.
@@ -1484,26 +1493,32 @@ func IsHolderPin(pin string) bool { return strings.HasPrefix(pin, holderPinPrefi
 // can be replaced without starting the watched period again.
 const ReconnectGrace = 14 * 24 * time.Hour
 
-// RememberLabelAccounts records the accounts a label was just read on, by the
-// connection created at connectedAt, replacing an earlier record. The label
-// keeps the day it was first watched when that connection reads the same
-// accounts and came within ReconnectGrace of the last read, unless they are
-// known by their holder only. The gap is taken from the reads, not from the
-// snapshots: a statement fills those back in.
+// RememberLabelAccounts records the accounts conn was just read on under its
+// label, replacing an earlier record. The label keeps the day it was first
+// watched when conn reads the same accounts and came within ReconnectGrace of
+// the last read, unless they are known by their holder only. The gap is taken
+// from the reads, not from the snapshots: a statement fills those back in.
+// A connection excluded from the report leaves the label undated, so the
+// account included later is watched from that day only.
 // No-op when the table is absent.
-func (r *ConnectionRepo) RememberLabelAccounts(ctx context.Context, userUID, exchange, label, accounts string, connectedAt time.Time) error {
+func (r *ConnectionRepo) RememberLabelAccounts(ctx context.Context, conn *ExchangeConnection, accounts string) error {
 	if accounts == "" || !r.HasLabelAccountsTable(ctx) {
 		return nil
 	}
-	return rememberLabelAccounts(ctx, r.pool, r.hasLabelWatch(ctx), userUID, exchange, label, accounts, connectedAt)
+	return rememberLabelAccounts(ctx, r.pool, r.hasLabelWatch(ctx), conn, accounts)
 }
 
-func rememberLabelAccounts(ctx context.Context, db execer, watched bool, userUID, exchange, label, accounts string, connectedAt time.Time) error {
-	exchange, label = labelAccountsKey(exchange, label)
+func rememberLabelAccounts(ctx context.Context, db execer, watched bool, conn *ExchangeConnection, accounts string) error {
+	exchange, label := labelAccountsKey(conn.Exchange, conn.Label)
 	if watched {
+		var since *time.Time
+		if !conn.ExcludeFromReport {
+			connectedAt := conn.CreatedAt.UTC()
+			since = &connectedAt
+		}
 		_, err := db.Exec(ctx,
 			`INSERT INTO label_broker_accounts AS l (user_uid, exchange, label, accounts, watched_since, last_read_at)
-			 VALUES ($1, $2, $3, $4, $5, now())
+			 VALUES ($1, $2, $3, $4, $5::timestamptz, CASE WHEN $5::timestamptz IS NOT NULL THEN now() END)
 			 ON CONFLICT (user_uid, exchange, label) DO UPDATE SET
 			   watched_since = CASE
 			     WHEN l.accounts = EXCLUDED.accounts AND NOT $7
@@ -1512,8 +1527,8 @@ func rememberLabelAccounts(ctx context.Context, db execer, watched bool, userUID
 			     ELSE EXCLUDED.watched_since END,
 			   updated_at = CASE WHEN l.accounts = EXCLUDED.accounts THEN l.updated_at ELSE now() END,
 			   accounts = EXCLUDED.accounts,
-			   last_read_at = now()`,
-			userUID, exchange, label, accounts, connectedAt.UTC(), ReconnectGrace.Seconds(), IsHolderPin(accounts))
+			   last_read_at = EXCLUDED.last_read_at`,
+			conn.UserUID, exchange, label, accounts, since, ReconnectGrace.Seconds(), IsHolderPin(accounts))
 		if err != nil {
 			return fmt.Errorf("remember label accounts: %w", err)
 		}
@@ -1523,7 +1538,7 @@ func rememberLabelAccounts(ctx context.Context, db execer, watched bool, userUID
 		`INSERT INTO label_broker_accounts (user_uid, exchange, label, accounts) VALUES ($1, $2, $3, $4)
 		 ON CONFLICT (user_uid, exchange, label) DO UPDATE SET accounts = EXCLUDED.accounts, updated_at = now()
 		 WHERE label_broker_accounts.accounts IS DISTINCT FROM EXCLUDED.accounts`,
-		userUID, exchange, label, accounts)
+		conn.UserUID, exchange, label, accounts)
 	if err != nil {
 		return fmt.Errorf("remember label accounts: %w", err)
 	}

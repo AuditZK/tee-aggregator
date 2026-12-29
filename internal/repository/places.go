@@ -140,7 +140,7 @@ func (r *ConnectionRepo) CreateInPlace(ctx context.Context, conn *ExchangeConnec
 			return fmt.Errorf("pin new connection: %w", err)
 		}
 		if hasAccounts {
-			if err := rememberLabelAccounts(ctx, tx, watched, conn.UserUID, conn.Exchange, conn.Label, conn.BrokerAccounts, conn.CreatedAt); err != nil {
+			if err := rememberLabelAccounts(ctx, tx, watched, conn, conn.BrokerAccounts); err != nil {
 				return err
 			}
 		}

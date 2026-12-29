@@ -166,6 +166,7 @@ func TestCreateUserConnection_AccountRefusals(t *testing.T) {
 		{service.ErrBrokerAccountsChanged, "broker_accounts_changed: ", errsanitize.MsgBrokerAccountsChanged},
 		{service.ErrBrokerAccountMeasured, "broker_account_already_connected: ", errsanitize.MsgBrokerAccountMeasured},
 		{service.ErrLabelHoldsOtherAccount, "label_holds_other_account: ", errsanitize.MsgLabelHoldsOtherAccount},
+		{service.ErrLabelHoldsReportDays, "label_holds_report_days: ", errsanitize.MsgLabelHoldsReportDays},
 		{service.ErrAccountUnread, "account_unread: ", errsanitize.MsgAccountUnread},
 	} {
 		for _, env := range []string{"production", "development"} {
