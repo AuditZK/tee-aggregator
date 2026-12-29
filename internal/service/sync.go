@@ -2220,15 +2220,12 @@ func (s *SyncService) flowsFromRestatedBalance(ctx context.Context, r connector.
 		)
 		return reportedDeposits, reportedWithdrawals
 	}
-	reported := reportedDeposits - reportedWithdrawals
-	deposits, withdrawals = InferCapitalFlow(
-		ReconInputs{SettledBalance: prev.RealizedBalance},
-		ReconInputs{SettledBalance: restated, ReportedFlow: reported},
-		math.Max(reconThreshold(equity), publishedPnLNoise*math.Abs(equity)),
-	)
-	if deposits-withdrawals == reported {
+	missing := restated - prev.RealizedBalance - (reportedDeposits - reportedWithdrawals)
+	if math.Abs(missing) < math.Max(reconThreshold(equity), publishedPnLNoise*math.Abs(equity)) {
 		return reportedDeposits, reportedWithdrawals
 	}
+	deposits = reportedDeposits + math.Max(missing, 0)
+	withdrawals = reportedWithdrawals + math.Max(-missing, 0)
 	s.logger.Info("capital flow the venue did not list, read from the balance",
 		zap.String("exchange", connMeta.Exchange),
 		zap.String("label", connMeta.Label),

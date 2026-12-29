@@ -611,12 +611,15 @@ func (s *ConnectionService) CaptureExchangeMetadata(ctx context.Context, connect
 		if err != nil {
 			s.logMetadataIssue(zapcore.WarnLevel, "paper/live status not read from broker", connectionID, exchangeConn, err)
 			failures = append(failures, fmt.Errorf("detect paper account: %w", err))
-		} else if err := s.repo.UpdateIsPaper(ctx, connectionID, isPaper); err != nil {
-			s.logMetadataIssue(zapcore.ErrorLevel, "paper/live status detected but not stored", connectionID, exchangeConn, err)
-			failures = append(failures, fmt.Errorf("store paper account: %w", err))
 		} else {
+			// Known even when the write below fails: the caller decides on it.
 			out.IsPaper = isPaper
-			out.PaperProbed = true
+			if err := s.repo.UpdateIsPaper(ctx, connectionID, isPaper); err != nil {
+				s.logMetadataIssue(zapcore.ErrorLevel, "paper/live status detected but not stored", connectionID, exchangeConn, err)
+				failures = append(failures, fmt.Errorf("store paper account: %w", err))
+			} else {
+				out.PaperProbed = true
+			}
 		}
 	}
 

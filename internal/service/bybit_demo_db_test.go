@@ -97,6 +97,29 @@ func TestDBBybitDemo_ConnectsSyncsAndNeverRebuilds(t *testing.T) {
 	}
 }
 
+// The paper flag is detected but its write fails: the key stays a demo key.
+func TestDBBybitDemo_UnstoredFlagStillStopsTheRebuild(t *testing.T) {
+	onNet(t, bybitNet)
+	h := placesHarness(t)
+	h.connSvc.SetPostCreateRebuildHook(func(context.Context, string, string, string) {})
+	if _, err := h.pool.Exec(h.ctx, `
+		CREATE FUNCTION refuse_paper() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+		CREATE TRIGGER refuse_paper BEFORE UPDATE OF "isPaper" ON exchange_connections
+			FOR EACH ROW WHEN (NEW."isPaper") EXECUTE FUNCTION refuse_paper();`); err != nil {
+		t.Fatal(err)
+	}
+	req := keyRequest("bybit", "main", "demo-key", "s", "")
+	if err := h.connSvc.Create(h.ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := h.conns.GetByUserExchangeLabel(h.ctx, dbUser, "bybit", "main"); err != nil || conn.IsPaper {
+		t.Fatalf("the flag was stored, the case is not covered (error: %v)", err)
+	}
+	if req.RebuildHistory || h.rebuildConsented(t) {
+		t.Fatal("a rebuild was announced for a demo account")
+	}
+}
+
 func TestDBBybitLive_StaysLiveAndRebuilds(t *testing.T) {
 	onNet(t, bybitNet)
 	h := placesHarness(t)
