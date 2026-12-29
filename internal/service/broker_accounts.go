@@ -26,6 +26,11 @@ var ErrBrokerAccountMeasured = errors.New("broker_account_already_connected: an 
 // the history of other broker accounts: the two series would read as one.
 var ErrLabelHoldsOtherAccount = errors.New("label_holds_other_account: this label already holds the history of another broker account")
 
+// ErrLabelHoldsReportDays refuses an excluded connection under a label that
+// already carries days: the exclusion goes by label and would take them out of
+// the report.
+var ErrLabelHoldsReportDays = errors.New("label_holds_report_days: this label already holds days counted in the report, an excluded account needs another one")
+
 // brokerAccountGuardTimeout bounds the database reads behind one guard check.
 const brokerAccountGuardTimeout = 10 * time.Second
 
@@ -99,7 +104,7 @@ func (s *ConnectionService) GuardBrokerAccounts(ctx context.Context, userUID, ex
 		if past {
 			return nil
 		}
-		return s.repo.RememberLabelAccounts(ctx, userUID, exchange, label, current, conn.CreatedAt)
+		return s.repo.RememberLabelAccounts(ctx, conn, current)
 	case past && stored == "":
 		return s.checkPastAccounts(ctx, userUID, exchange, label, current)
 	case past && pinCovers(stored, current):
@@ -110,14 +115,14 @@ func (s *ConnectionService) GuardBrokerAccounts(ctx context.Context, userUID, ex
 		}
 		if err := s.checkBrokerAccountsFree(ctx, userUID, exchange, label, current); err != nil {
 			if errors.Is(err, ErrBrokerAccountMeasured) && s.keepsSyncingUnpinned(ctx, conn) {
-				return s.repo.RememberLabelAccounts(ctx, userUID, exchange, label, current, conn.CreatedAt)
+				return s.repo.RememberLabelAccounts(ctx, conn, current)
 			}
 			return err
 		}
 		if err := s.repo.SetBrokerAccounts(ctx, conn.ID, current); err != nil {
 			return fmt.Errorf("pin accounts: %w", err)
 		}
-		return s.repo.RememberLabelAccounts(ctx, userUID, exchange, label, current, conn.CreatedAt)
+		return s.repo.RememberLabelAccounts(ctx, conn, current)
 	}
 	return ErrBrokerAccountsChanged
 }

@@ -190,6 +190,7 @@ func TestRESTBrokerAccountRefusals(t *testing.T) {
 				{service.ErrBrokerAccountsChanged, errsanitize.MsgBrokerAccountsChanged, http.StatusConflict},
 				{service.ErrBrokerAccountMeasured, errsanitize.MsgBrokerAccountMeasured, http.StatusConflict},
 				{service.ErrLabelHoldsOtherAccount, errsanitize.MsgLabelHoldsOtherAccount, http.StatusConflict},
+				{service.ErrLabelHoldsReportDays, errsanitize.MsgLabelHoldsReportDays, http.StatusConflict},
 				{service.ErrAccountUnread, errsanitize.MsgAccountUnread, http.StatusServiceUnavailable},
 			} {
 				t.Run(env+"/"+route.name+"/"+tc.message, func(t *testing.T) {

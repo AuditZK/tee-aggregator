@@ -49,9 +49,17 @@ func placeKeyOf(row repository.PlaceRow) placeKey {
 	return placeKey{normalizeExchange(row.Exchange), strings.TrimSpace(row.Label)}
 }
 
+// sameLabelButCase also compares the key the exclusion goes by: lowering "İ"
+// gives "i", which EqualFold keeps apart.
+func sameLabelButCase(a, b placeKey) bool {
+	return strings.EqualFold(a.label, b.label) ||
+		snapshotConnectionKey(a.exchange, a.label) == snapshotConnectionKey(b.exchange, b.label)
+}
+
 // checkPlace refuses a connection under key given the user's places. A nil
-// allowance is not counted against.
-func checkPlace(rows []repository.PlaceRow, key placeKey, allowed *int) error {
+// allowance is not counted against. An excluded connection takes no label that
+// holds the days of a deleted one.
+func checkPlace(rows []repository.PlaceRow, key placeKey, allowed *int, excluded bool) error {
 	taken := map[placeKey]bool{}
 	var active, paused, variant bool
 	for _, row := range rows {
@@ -61,13 +69,15 @@ func checkPlace(rows []repository.PlaceRow, key placeKey, allowed *int) error {
 		case k == key:
 			active = active || row.Active
 			paused = paused || row.Paused
-		case k.exchange == key.exchange && strings.EqualFold(k.label, key.label):
+		case k.exchange == key.exchange && sameLabelButCase(k, key):
 			variant = true
 		}
 	}
 	switch {
 	case paused && !active:
 		return ErrConnectionPaused
+	case excluded && !active && hasSnapshotsUnder(rows, key):
+		return ErrLabelHoldsReportDays
 	case taken[key]:
 		return nil
 	case variant:
@@ -91,7 +101,7 @@ func (s *ConnectionService) precheckPlace(ctx context.Context, req *CreateConnec
 	if err != nil {
 		return err
 	}
-	return checkPlace(rows, placeKey{exchange, label}, req.Places)
+	return checkPlace(rows, placeKey{exchange, label}, req.Places, req.ExcludeFromReport)
 }
 
 // createInPlace stores the connection if its place is still free. A label
@@ -111,7 +121,7 @@ func (s *ConnectionService) createInPlace(ctx context.Context, conn *repository.
 
 	var floor time.Time
 	err = s.repo.CreateInPlace(ctx, conn, func(rows []repository.PlaceRow, memory repository.LabelMemory) (repository.LabelMemory, error) {
-		if err := checkPlace(rows, key, req.Places); err != nil {
+		if err := checkPlace(rows, key, req.Places, conn.ExcludeFromReport); err != nil {
 			return repository.LabelMemory{}, err
 		}
 		if accountTaken(rows, key, pinned, pausedCounts) {

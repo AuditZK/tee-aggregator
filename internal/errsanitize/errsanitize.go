@@ -50,6 +50,9 @@ const (
 	// MsgLabelHoldsOtherAccount is a name whose stored history was measured
 	// on another account: connected under it, the two would read as one.
 	MsgLabelHoldsOtherAccount = "this connection name already holds the history of another account, choose another name"
+	// MsgLabelHoldsReportDays is an excluded account connected under a name
+	// whose days are in the report: excluded by name, they would leave it.
+	MsgLabelHoldsReportDays = "this connection name already holds days counted in your report, choose another name for an excluded account"
 	// MsgAccountUnread is a connection not stored because the broker did not
 	// say which account it opens: nothing to change, only to try again.
 	MsgAccountUnread = "the broker could not be reached to check the account, please try again in a few minutes"
@@ -86,6 +89,7 @@ var categories = []category{
 	{"broker_accounts_changed", MsgBrokerAccountsChanged},
 	{"broker_account_already_connected", MsgBrokerAccountMeasured},
 	{"label_holds_other_account", MsgLabelHoldsOtherAccount},
+	{"label_holds_report_days", MsgLabelHoldsReportDays},
 	{"account_unread", MsgAccountUnread},
 	// Matched by equality downstream, so the message is the bare code.
 	{CodePlanPlacesExceeded, CodePlanPlacesExceeded},

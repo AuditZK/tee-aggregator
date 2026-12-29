@@ -123,7 +123,7 @@ func (s *ConnectionService) pinKeyAccount(ctx context.Context, identifier connec
 	// The pin holds the connection by itself. The label's record is for the
 	// next one, and is written again tomorrow: no day is worth losing for it.
 	remember := func(pin string) error {
-		err := s.repo.RememberLabelAccounts(ctx, meta.UserUID, meta.Exchange, meta.Label, pin, meta.CreatedAt)
+		err := s.repo.RememberLabelAccounts(ctx, meta, pin)
 		if err != nil && s.logger != nil {
 			s.logger.Warn("account of a label not recorded",
 				zap.String("user_uid", meta.UserUID),
@@ -180,5 +180,5 @@ func (s *ConnectionService) rememberIfSyncing(ctx context.Context, meta *reposit
 	if err != nil || !syncing {
 		return err
 	}
-	return s.repo.RememberLabelAccounts(ctx, meta.UserUID, meta.Exchange, meta.Label, pin, meta.CreatedAt)
+	return s.repo.RememberLabelAccounts(ctx, meta, pin)
 }

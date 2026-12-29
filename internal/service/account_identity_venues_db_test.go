@@ -359,7 +359,8 @@ func TestDBKeyAccount_LabelTakenWhileWaiting(t *testing.T) {
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
-			if err := h.conns.RememberLabelAccounts(h.ctx, dbUser, "bybit", "main", pinBrokerAccounts(dbUser, []string{accountA}), time.Now()); err != nil {
+			earlier := &repository.ExchangeConnection{UserUID: dbUser, Exchange: "bybit", Label: "main", CreatedAt: time.Now()}
+			if err := h.conns.RememberLabelAccounts(h.ctx, earlier, pinBrokerAccounts(dbUser, []string{accountA})); err != nil {
 				t.Fatal(err)
 			}
 			if err := tx.Commit(h.ctx); err != nil {
