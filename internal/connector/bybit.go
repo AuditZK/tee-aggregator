@@ -10,10 +10,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const bybitAPI = "https://api.bybit.com"
+const (
+	bybitAPI     = "https://api.bybit.com"
+	bybitDemoAPI = "https://api-demo.bybit.com"
+)
+
+// errBybitKeyRefused marks an answer that refuses the key itself. A live key
+// is unknown to the demo host and a demo key to the live one.
+var errBybitKeyRefused = errors.New("bybit refused the key")
+
+const bybitCodeInvalidKey = 10003
 
 // Bybit implements Connector for Bybit exchange
 type Bybit struct {
@@ -21,6 +31,12 @@ type Bybit struct {
 	apiSecret string
 	client    *http.Client
 	baseURL   string
+	demoURL   string
+
+	demo atomic.Bool
+	// demoStored: demo is the connection's own, not the default of a key
+	// being tested.
+	demoStored bool
 
 	mu               sync.Mutex
 	cashflowWarnings []string
@@ -28,12 +44,7 @@ type Bybit struct {
 
 // NewBybit creates a new Bybit connector
 func NewBybit(creds *Credentials) *Bybit {
-	return &Bybit{
-		apiKey:    creds.APIKey,
-		apiSecret: creds.APISecret,
-		client:    &http.Client{Timeout: 30 * time.Second},
-		baseURL:   bybitAPI,
-	}
+	return NewBybitWithClient(creds, &http.Client{Timeout: 30 * time.Second})
 }
 
 // NewBybitWithClient creates a Bybit connector using the provided HTTP client.
@@ -42,12 +53,16 @@ func NewBybit(creds *Credentials) *Bybit {
 // 2026-08-08) — reached directly, every call fails before authentication and
 // used to be misreported as bad credentials.
 func NewBybitWithClient(creds *Credentials, client *http.Client) *Bybit {
-	return &Bybit{
-		apiKey:    creds.APIKey,
-		apiSecret: creds.APISecret,
-		client:    client,
-		baseURL:   bybitAPI,
+	b := &Bybit{
+		apiKey:     creds.APIKey,
+		apiSecret:  creds.APISecret,
+		client:     client,
+		baseURL:    bybitAPI,
+		demoURL:    bybitDemoAPI,
+		demoStored: creds.DemoStored,
 	}
+	b.demo.Store(creds.Demo)
+	return b
 }
 
 func (b *Bybit) Exchange() string {
@@ -59,11 +74,19 @@ func (b *Bybit) sign(timestamp, params string) string {
 }
 
 func (b *Bybit) doRequest(ctx context.Context, method, path, params string) ([]byte, error) {
-	body, err := retryHTTP(b.client, func() (*http.Request, error) {
+	host := b.baseURL
+	if b.demo.Load() {
+		host = b.demoURL
+	}
+	return b.requestAt(ctx, host, method, path, params)
+}
+
+func (b *Bybit) requestAt(ctx context.Context, host, method, path, params string) ([]byte, error) {
+	res, err := retryHTTPResult(b.client, func() (*http.Request, error) {
 		timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
 		signature := b.sign(timestamp, params)
 
-		url := b.baseURL + path
+		url := host + path
 		if params != "" {
 			url += "?" + params
 		}
@@ -80,6 +103,10 @@ func (b *Bybit) doRequest(ctx context.Context, method, path, params string) ([]b
 		return req, nil
 	})
 	if err != nil {
+		// The account endpoints refuse a key with a bare 401, no retCode.
+		if res.Status == http.StatusUnauthorized {
+			return nil, fmt.Errorf("%w: %w", errBybitKeyRefused, err)
+		}
 		return nil, err
 	}
 
@@ -87,17 +114,55 @@ func (b *Bybit) doRequest(ctx context.Context, method, path, params string) ([]b
 		RetCode int    `json:"retCode"`
 		RetMsg  string `json:"retMsg"`
 	}
-	json.Unmarshal(body, &result)
+	json.Unmarshal(res.Body, &result)
 	if result.RetCode != 0 {
-		return nil, fmt.Errorf("bybit API error: %s", vendorErrorDetail(result.RetMsg))
+		err := fmt.Errorf("bybit API error: %s", vendorErrorDetail(result.RetMsg))
+		if result.RetCode == bybitCodeInvalidKey {
+			return nil, fmt.Errorf("%w: %w", errBybitKeyRefused, err)
+		}
+		return nil, err
 	}
 
-	return body, nil
+	return res.Body, nil
 }
 
+// TestConnection also settles which host a key being tested belongs to: the
+// connector reads the demo account from then on when the key opens that one.
 func (b *Bybit) TestConnection(ctx context.Context) error {
-	_, err := b.doRequest(ctx, "GET", "/v5/account/wallet-balance", "accountType=UNIFIED")
-	return err
+	if b.demo.Load() || b.demoStored {
+		_, err := b.doRequest(ctx, "GET", "/v5/account/wallet-balance", "accountType=UNIFIED")
+		return err
+	}
+	demo, err := b.keyOpensDemo(ctx)
+	if err != nil {
+		return err
+	}
+	b.demo.Store(demo)
+	return nil
+}
+
+// DetectIsPaper reports a demo key. On a connection stored as live it answers
+// without switching host: a sync never moves a series to another account.
+func (b *Bybit) DetectIsPaper(ctx context.Context) (bool, error) {
+	if b.demo.Load() {
+		return true, nil
+	}
+	return b.keyOpensDemo(ctx)
+}
+
+// keyOpensDemo tries the demo host once the live one refused the key. The
+// live refusal stands unless the demo host accepts it, so an unreachable demo
+// host never turns a mistyped live key into an outage.
+func (b *Bybit) keyOpensDemo(ctx context.Context) (bool, error) {
+	const path, params = "/v5/account/wallet-balance", "accountType=UNIFIED"
+	_, liveErr := b.requestAt(ctx, b.baseURL, "GET", path, params)
+	if !errors.Is(liveErr, errBybitKeyRefused) {
+		return false, liveErr
+	}
+	if _, err := b.requestAt(ctx, b.demoURL, "GET", path, params); err != nil {
+		return false, liveErr
+	}
+	return true, nil
 }
 
 func (b *Bybit) GetBalance(ctx context.Context) (*Balance, error) {
@@ -250,15 +315,19 @@ const (
 const bybitExecFunding = "Funding"
 
 type bybitExecution struct {
-	ExecID    string `json:"execId"`
-	Symbol    string `json:"symbol"`
-	Side      string `json:"side"`
-	ExecType  string `json:"execType"`
-	ExecPrice string `json:"execPrice"`
-	ExecQty   string `json:"execQty"`
-	ExecFee   string `json:"execFee"`
-	ExecTime  string `json:"execTime"`
-	ClosedPnl string `json:"closedPnl"`
+	ExecID      string `json:"execId"`
+	OrderID     string `json:"orderId"`
+	Symbol      string `json:"symbol"`
+	Side        string `json:"side"`
+	ExecType    string `json:"execType"`
+	ExecPrice   string `json:"execPrice"`
+	ExecQty     string `json:"execQty"`
+	ExecValue   string `json:"execValue"`
+	ExecFee     string `json:"execFee"`
+	FeeCurrency string `json:"feeCurrency"`
+	ExecTime    string `json:"execTime"`
+	ClosedPnl   string `json:"closedPnl"`
+	ClosedSize  string `json:"closedSize"`
 }
 
 // key identifies a row across overlapping reads, which return it unchanged.
@@ -272,16 +341,18 @@ func (e bybitExecution) key() string {
 
 type bybitExecReader struct {
 	b        *Bybit
-	execType string
+	category string
+	filter   string
 	seen     map[string]bool
 	out      []bybitExecution
 	requests int
 }
 
-// executions reads the linear execution list over [start, end], one window of
-// at most seven days at a time. An empty execType reads every type.
-func (b *Bybit) executions(ctx context.Context, start, end time.Time, execType string) ([]bybitExecution, error) {
-	r := &bybitExecReader{b: b, execType: execType, seen: map[string]bool{}}
+// executions reads a category's execution list over [start, end], one window of
+// at most seven days at a time, narrowed by the endpoint's own query filters,
+// given as "&name=value" pairs.
+func (b *Bybit) executions(ctx context.Context, category string, start, end time.Time, filter string) ([]bybitExecution, error) {
+	r := &bybitExecReader{b: b, category: category, filter: filter, seen: map[string]bool{}}
 	for winStart := start; winStart.Before(end); winStart = winStart.Add(bybitExecWindow) {
 		winEnd := winStart.Add(bybitExecWindow)
 		if winEnd.After(end) {
@@ -351,11 +422,8 @@ func (r *bybitExecReader) page(ctx context.Context, start, end time.Time, cursor
 	}
 	r.requests++
 
-	params := fmt.Sprintf("category=linear&startTime=%d&endTime=%d&limit=%d",
-		start.UnixMilli(), end.UnixMilli(), bybitFillPageLimit)
-	if r.execType != "" {
-		params += "&execType=" + r.execType
-	}
+	params := fmt.Sprintf("category=%s&startTime=%d&endTime=%d&limit=%d",
+		r.category, start.UnixMilli(), end.UnixMilli(), bybitFillPageLimit) + r.filter
 	if cursor != "" {
 		params += "&cursor=" + cursor
 	}
@@ -392,7 +460,7 @@ func (r *bybitExecReader) add(rows []bybitExecution) int {
 }
 
 func (b *Bybit) GetTrades(ctx context.Context, start, end time.Time) ([]*Trade, error) {
-	execs, err := b.executions(ctx, start, end, "")
+	execs, err := b.executions(ctx, "linear", start, end, "")
 	if err != nil {
 		return nil, err
 	}
@@ -464,7 +532,7 @@ func (b *Bybit) optionTrades(ctx context.Context, start, end time.Time) ([]*Trad
 // GetFundingFees reads the account's funding settlements. symbols is ignored:
 // a position held through a day with no fill still pays funding on it.
 func (b *Bybit) GetFundingFees(ctx context.Context, _ []string, since time.Time) ([]*FundingFee, error) {
-	execs, err := b.executions(ctx, since, time.Now(), bybitExecFunding)
+	execs, err := b.executions(ctx, "linear", since, time.Now(), "&execType="+bybitExecFunding)
 	if err != nil {
 		return nil, err
 	}
