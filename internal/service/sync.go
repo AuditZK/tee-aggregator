@@ -1473,6 +1473,9 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 	if pp, ok := conn.(connector.CumulativePnLProvider); ok && !act.flowsStated {
 		deposits, withdrawals = s.flowsFromPublishedPnL(ctx, pp, connMeta, startOfDay, balance.Equity)
 	}
+	if r, ok := conn.(connector.SettledBalanceRestater); ok && r.HidesCapitalFlows() {
+		deposits, withdrawals = s.flowsFromRestatedBalance(ctx, r, connMeta, startOfDay, balance.Equity, deposits, withdrawals)
+	}
 	// UX-001: the first snapshot of a connection that reported no cashflow
 	// books the balance it already holds as a deposit, so its returns have a
 	// base and the equity curve an inception marker.
@@ -2145,18 +2148,7 @@ func (s *SyncService) flowsFromPublishedPnL(ctx context.Context, pp connector.Cu
 	if err != nil || prev == nil {
 		return 0, 0
 	}
-	measured := prev.Timestamp.UTC()
-	if read := s.lastLiveRead(ctx, connMeta); read != nil && !read.Before(measured) && read.Before(measured.Add(24*time.Hour)) && read.Before(startOfDay) {
-		measured = *read
-	} else if start := s.sameDayWindowStart(ctx, connMeta, startOfDay); start != nil && !start.Before(measured) && start.Before(measured.Add(24*time.Hour)) && !s.previousRowRebuilt(ctx, connMeta, prev) {
-		// A rewrite of today's row: the stamp is today's, but the pass that
-		// first wrote the row started where the previous row was read, and
-		// kept that instant. Measuring from the previous row's midnight
-		// instead puts the PnL made before its read on today's row as a flow.
-		// A row the rebuilder has since rewritten holds its midnight equity,
-		// not the equity of that read, so it keeps the midnight.
-		measured = *start
-	}
+	measured := s.readInstant(ctx, connMeta, prev, startOfDay)
 	before, err := pp.CumulativePnL(ctx, measured)
 	if err == nil {
 		var now float64
@@ -2186,6 +2178,63 @@ func (s *SyncService) flowsFromPublishedPnL(ctx context.Context, pp connector.Cu
 			zap.Float64("withdrawals", withdrawals),
 		)
 	}
+	return deposits, withdrawals
+}
+
+// readInstant is when the account was read for prev, the latest row before
+// today's: the instant its sync ran when that is known, its midnight otherwise.
+func (s *SyncService) readInstant(ctx context.Context, connMeta *repository.ExchangeConnection, prev *repository.Snapshot, startOfDay time.Time) time.Time {
+	measured := prev.Timestamp.UTC()
+	if read := s.lastLiveRead(ctx, connMeta); read != nil && !read.Before(measured) && read.Before(measured.Add(24*time.Hour)) && read.Before(startOfDay) {
+		return *read
+	}
+	if start := s.sameDayWindowStart(ctx, connMeta, startOfDay); start != nil && !start.Before(measured) && start.Before(measured.Add(24*time.Hour)) && !s.previousRowRebuilt(ctx, connMeta, prev) {
+		// A rewrite of today's row: the stamp is today's, but the pass that
+		// first wrote the row started where the previous row was read, and
+		// kept that instant. Measuring from the previous row's midnight
+		// instead puts the PnL made before its read on today's row as a flow.
+		// A row the rebuilder has since rewritten holds its midnight equity,
+		// not the equity of that read, so it keeps the midnight.
+		return *start
+	}
+	return measured
+}
+
+// flowsFromRestatedBalance completes the flows a venue reported with what its
+// ledger left out: the gap between the previous row's settled balance and what
+// the account would have held then had only its trading moved it since.
+//
+// A balance that cannot be restated keeps the reported flows and says so.
+func (s *SyncService) flowsFromRestatedBalance(ctx context.Context, r connector.SettledBalanceRestater, connMeta *repository.ExchangeConnection, startOfDay time.Time, equity, reportedDeposits, reportedWithdrawals float64) (deposits, withdrawals float64) {
+	prev, err := s.snapshotRepo.GetLatestByUserExchangeLabelBefore(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label, startOfDay)
+	if err != nil || prev == nil {
+		return reportedDeposits, reportedWithdrawals
+	}
+	restated, err := r.SettledBalanceAt(ctx, s.readInstant(ctx, connMeta, prev, startOfDay))
+	if err != nil {
+		s.logger.Warn("capital flow not cross-checked with the balance; an unlisted deposit would count as performance",
+			zap.String("user_uid", connMeta.UserUID),
+			zap.String("exchange", connMeta.Exchange),
+			zap.String("label", connMeta.Label),
+			zap.Error(err),
+		)
+		return reportedDeposits, reportedWithdrawals
+	}
+	reported := reportedDeposits - reportedWithdrawals
+	deposits, withdrawals = InferCapitalFlow(
+		ReconInputs{SettledBalance: prev.RealizedBalance},
+		ReconInputs{SettledBalance: restated, ReportedFlow: reported},
+		math.Max(reconThreshold(equity), publishedPnLNoise*math.Abs(equity)),
+	)
+	if deposits-withdrawals == reported {
+		return reportedDeposits, reportedWithdrawals
+	}
+	s.logger.Info("capital flow the venue did not list, read from the balance",
+		zap.String("exchange", connMeta.Exchange),
+		zap.String("label", connMeta.Label),
+		zap.Float64("deposits", deposits),
+		zap.Float64("withdrawals", withdrawals),
+	)
 	return deposits, withdrawals
 }
 
@@ -2456,6 +2505,13 @@ func (s *SyncService) reconstructHistory(ctx context.Context, connMeta *reposito
 		)
 		return
 	}
+	if !externalRebuilderReads(connMeta.Exchange, creds.Demo) {
+		s.logger.Info("history backfill: demo account not read by the rebuilder, skipping",
+			zap.String("user_uid", connMeta.UserUID),
+			zap.String("exchange", connMeta.Exchange),
+		)
+		return
+	}
 	// Anchor: the freshest live row when one exists (the connect hook runs the
 	// first live sync before this dispatch). The MTM-walk rebuilders calibrate
 	// their curve on it exactly as the midnight pass does; the absolute-
@@ -2633,6 +2689,13 @@ func externalRebuilderSupports(exchange string) bool {
 		}
 	}
 	return false
+}
+
+// externalRebuilderReads is false for the demo account of a venue the
+// rebuilder reads on its live host alone: that host refuses the key, and
+// sending it out could bring nothing back.
+func externalRebuilderReads(exchange string, demo bool) bool {
+	return !demo || normalizeExchange(exchange) != "bybit"
 }
 
 // maxRebuildRetryDays bounds how long the midnight recalibration keeps retrying
@@ -2830,6 +2893,9 @@ func (s *SyncService) recalibrateOne(ctx context.Context, conn *repository.Excha
 	creds, err := s.connSvc.GetDecryptedCredentialsByLabel(ctx, conn.UserUID, conn.Exchange, conn.Label)
 	if err != nil {
 		return fmt.Errorf("decrypt credentials: %w", err)
+	}
+	if !externalRebuilderReads(conn.Exchange, creds.Demo) {
+		return s.finalizeEmptyRebuild(ctx, conn)
 	}
 
 	// 3. Dispatch to rebuilder with EndEquityOverride. Skips fetchLiveEquity

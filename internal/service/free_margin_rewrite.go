@@ -284,6 +284,9 @@ func (s *SyncService) rebuildForFreeMargin(ctx context.Context, connMeta *reposi
 	if err != nil {
 		return nil, fmt.Errorf("decrypt credentials: %w", err)
 	}
+	if !externalRebuilderReads(connMeta.Exchange, creds.Demo) {
+		return nil, fmt.Errorf("free-margin rewrite: %s demo accounts are not rebuilt", connMeta.Exchange)
+	}
 	res, err := s.rebuilder.Rebuild(ctx, rebuilderclient.RebuildRequest{
 		UserUID:  connMeta.UserUID,
 		Exchange: connMeta.Exchange,

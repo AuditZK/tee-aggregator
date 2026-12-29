@@ -147,6 +147,9 @@ func (s *SyncService) reflowSource(ctx context.Context, userUID, exchange, label
 	if !ok {
 		return nil, nil, "", fmt.Errorf("reflow: %s reports no cashflows", connMeta.Exchange)
 	}
+	if r, ok := conn.(connector.SettledBalanceRestater); ok && r.HidesCapitalFlows() {
+		return nil, nil, "", fmt.Errorf("reflow: this %s account's flows are read from the balance, not the ledger", connMeta.Exchange)
+	}
 	balance, err := conn.GetBalance(ctx)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("read balance: %w", err)

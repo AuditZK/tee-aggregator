@@ -339,7 +339,10 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 	// TS parity: capture exchange metadata (KYC level + paper/live status)
 	// after successful connection creation; failures are non-blocking.
 	// Reuse testConn — it already has cached state from TestConnection (e.g. IBKR paper detection).
-	s.CaptureExchangeMetadata(ctx, conn.ID, testConn)
+	captured := s.CaptureExchangeMetadata(ctx, conn.ID, testConn)
+	if !externalRebuilderReads(conn.Exchange, captured.IsPaper) {
+		req.RebuildHistory = false
+	}
 
 	// DetectIsPaper runs inside the call above and can refresh too, AFTER the
 	// row was written. Catch that last rotation as well (E-H4).

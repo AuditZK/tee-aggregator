@@ -253,6 +253,17 @@ type CumulativePnLProvider interface {
 	CumulativePnL(ctx context.Context, at time.Time) (float64, error)
 }
 
+// SettledBalanceRestater is a venue where money can enter or leave an account
+// without its cashflow ledger saying so.
+type SettledBalanceRestater interface {
+	// HidesCapitalFlows reports whether this account is one of those.
+	HidesCapitalFlows() bool
+	// SettledBalanceAt returns, in USD, the settled balance the account would
+	// have had at a past instant had no money entered or left since: what it
+	// holds now, its trading since undone, at that instant's prices.
+	SettledBalanceAt(ctx context.Context, at time.Time) (float64, error)
+}
+
 // FundingFee represents a single funding fee payment on a perpetual/swap position.
 type FundingFee struct {
 	Amount    float64   `json:"amount"`
@@ -490,8 +501,8 @@ type Credentials struct {
 	ClientID     string
 	ClientSecret string
 
-	// Demo is the connection's stored paper flag, for venues where one key
-	// reaches both the live and the demo account (BingX).
+	// Demo is the connection's stored paper flag, for venues that serve the
+	// demo account from another host (BingX, Bybit).
 	Demo bool
 	// DemoStored says Demo was read from a connection. A key being tested has
 	// none yet, and false then decides nothing.
