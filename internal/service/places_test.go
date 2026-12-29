@@ -92,6 +92,7 @@ func TestPlaceRefusalCode(t *testing.T) {
 		"plan_places_exceeded": ErrPlanPlacesExceeded,
 		"label_case_variant":   ErrLabelCaseVariant,
 		"connection_paused":    ErrConnectionPaused,
+		"start_month_settled":  ErrStartMonthSettled,
 		"":                     ErrBrokerAccountsChanged,
 	} {
 		if got := PlaceRefusalCode(fmt.Errorf("create: %w", err)); got != want {

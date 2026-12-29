@@ -164,6 +164,7 @@ func TestRESTPlaceRefusalIsTheBareCode(t *testing.T) {
 				{service.ErrPlanPlacesExceeded, "plan_places_exceeded", http.StatusForbidden},
 				{service.ErrLabelCaseVariant, "label_case_variant", http.StatusConflict},
 				{service.ErrConnectionPaused, "connection_paused", http.StatusConflict},
+				{service.ErrStartMonthSettled, "start_month_settled", http.StatusConflict},
 			} {
 				t.Run(env+"/"+route.name+"/"+tc.code, func(t *testing.T) {
 					t.Setenv("ENV", env)

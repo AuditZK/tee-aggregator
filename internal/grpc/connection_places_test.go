@@ -139,6 +139,7 @@ func TestCreateUserConnection_RefusalIsTheBareCode(t *testing.T) {
 			"plan_places_exceeded": service.ErrPlanPlacesExceeded,
 			"label_case_variant":   service.ErrLabelCaseVariant,
 			"connection_paused":    service.ErrConnectionPaused,
+			"start_month_settled":  service.ErrStartMonthSettled,
 		} {
 			t.Run(env+"/"+want, func(t *testing.T) {
 				t.Setenv("NODE_ENV", env)

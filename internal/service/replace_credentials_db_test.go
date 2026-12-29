@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/trackrecord/enclave/internal/connector"
 )
@@ -115,6 +116,43 @@ func TestDBReplaceCredentials_RefusedWithoutTouchingTheStoredOnes(t *testing.T) 
 			}
 			if got := h.decryptedKey(t); got != dbKey {
 				t.Fatalf("stored key %q after a refusal, want the old one kept", got)
+			}
+		})
+	}
+}
+
+func TestDBReplaceCredentials_StartMonthIsRefusedNotDropped(t *testing.T) {
+	month := utcDay(2025, 3, 1)
+	for _, tc := range []struct {
+		name  string
+		stub  connector.Connector
+		month time.Time
+		want  error
+		key   string
+	}{
+		{"month asked", &replacementStub{accounts: []string{"U0000001"}}, month, ErrStartMonthSettled, dbKey},
+		{"history asked without a month", &replacementStub{accounts: []string{"U0000001"}}, time.Time{}, nil, replacedKey},
+		{"broker that replaces nothing", keyOnlyStub{}, month, ErrConnectionAlreadyExists, dbKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := pinnedIBKRConnection(t, "U0000001")
+			h.connSvc.connectorFor = func(*connector.Credentials) (connector.Connector, error) { return tc.stub, nil }
+			err := h.connSvc.Create(h.ctx, &CreateConnectionRequest{
+				UserUID: dbUser, Exchange: "ibkr", Label: "main", APIKey: replacedKey, APISecret: replacedSecret,
+				RebuildHistory: true, RebuildFrom: tc.month,
+			})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("error %v, want %v", err, tc.want)
+			}
+			if got := h.decryptedKey(t); got != tc.key {
+				t.Fatalf("stored key %q, want %q", got, tc.key)
+			}
+			conn, err := h.conns.GetByUserExchangeLabel(h.ctx, dbUser, "ibkr", "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if conn.RebuildFrom != nil {
+				t.Fatalf("start month %v stored on an existing connection", *conn.RebuildFrom)
 			}
 		})
 	}
