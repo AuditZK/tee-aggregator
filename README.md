@@ -372,9 +372,11 @@ must print the hash from the build above.
 
 - `attestation.measurement`: the SEV-SNP launch measurement, signed by the AMD
   PSP. `vcekVerified` reports that the VCEK certificate chain verified.
-- `binarySha256`: SHA-256 of the running executable, served over the TLS
-  certificate whose fingerprint is bound into the attestation report
-  (`tlsBinding`).
+- `binarySha256`: SHA-256 of the running executable, as the enclave reports it.
+  The PSP does not sign it.
+- `tlsBinding.fingerprint`: certificate of the enclave's own listener, bound
+  into `reportData`. Public TLS ends at a proxy in front of the enclave, so this
+  is not the certificate a browser sees.
 
 ## API Specification
 

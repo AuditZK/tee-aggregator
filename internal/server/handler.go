@@ -187,7 +187,7 @@ func (h *Handler) GetTLSFingerprint(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"fingerprint": h.tlsKeygen.Fingerprint(),
 		"algorithm":   "SHA-256",
-		"usage":       "Compare with attestation report to verify TLS cert authenticity",
+		"usage":       "Input of the attested report_data. Certificate of the enclave's own listener, not of the public proxy in front of it",
 	})
 }
 
@@ -320,7 +320,7 @@ func (h *Handler) GetAttestation(w http.ResponseWriter, r *http.Request) {
 			"fingerprint":  tlsFingerprint,
 			"algorithm":    "SHA-256",
 			"bound":        reportData != "",
-			"verification": "reportData should equal SHA-256(TLS certificate)",
+			"verification": "The first 32 bytes of reportData are SHA-256 over the length-prefixed TLS fingerprint, E2E public key, signing public key and nonce",
 		},
 		"e2eEncryption": map[string]any{
 			"publicKey":            e2ePublicKey,
@@ -335,11 +335,13 @@ func (h *Handler) GetAttestation(w http.ResponseWriter, r *http.Request) {
 			"usage":                "Verify track record reports are signed by this enclave",
 		},
 		"security": map[string]any{
-			"tlsMitmProtection": reportData != "",
+			// Public TLS ends at a proxy outside the enclave, whose certificate
+			// is not the attested one.
+			"tlsMitmProtection": false,
 			"e2eMitmProtection": e2ePublicKey != "",
 			"message": func() string {
 				if reportData != "" {
-					return "Double encryption: TLS for transport + E2E for application layer"
+					return "Public TLS ends at a proxy outside the enclave: use the attested E2E key to encrypt credentials for the enclave"
 				}
 				return "WARNING: TLS fingerprint not bound - MITM possible"
 			}(),
