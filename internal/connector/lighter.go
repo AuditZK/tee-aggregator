@@ -510,8 +510,14 @@ func (l *Lighter) downloadCSV(ctx context.Context, csvURL string) ([]lighterExpo
 		if err == io.EOF {
 			break
 		}
-		if err != nil {
+		// Only a malformed row is behind the reader once reported; any other
+		// error comes back on every call.
+		var malformed *csv.ParseError
+		if errors.As(err, &malformed) {
 			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: read lighter CSV: %w", ErrTransient, err)
 		}
 
 		row := lighterExportRow{
