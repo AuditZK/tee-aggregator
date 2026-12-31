@@ -177,7 +177,10 @@ func main() {
 	if pool != nil {
 		keyDerivation, derivErr := encryption.NewKeyDerivationService(logger)
 		if derivErr != nil {
-			logger.Fatal("key derivation init failed", zap.Error(derivErr))
+			logger.Fatal("key derivation init failed",
+				zap.Error(derivErr),
+				zap.String("hint", "production needs /dev/sev-guest and a working snpguest; it never falls back to the environment key"),
+			)
 		}
 		logger.Info("key derivation initialized",
 			zap.Bool("hardware_sev_snp", keyDerivation.IsHardwareKey()),

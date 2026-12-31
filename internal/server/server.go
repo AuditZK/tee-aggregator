@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/trackrecord/enclave/internal/auth"
 	"github.com/trackrecord/enclave/internal/config"
+	"github.com/trackrecord/enclave/internal/errtrack"
 	"github.com/trackrecord/enclave/internal/rebuilderclient"
 	"github.com/trackrecord/enclave/internal/repository"
 	"github.com/trackrecord/enclave/internal/service"
@@ -1098,9 +1099,27 @@ func attestationPOSTRateLimit(rl *IPRateLimiter, next http.HandlerFunc) http.Han
 	}
 }
 
+// recoverRequest turns a handler's panic into a logged 500. net/http would
+// only cut the connection, and its own report goes to a discarded logger.
+func (s *Server) recoverRequest(w http.ResponseWriter, r *http.Request) {
+	v := recover()
+	if v == nil {
+		return
+	}
+	if v == http.ErrAbortHandler {
+		panic(v)
+	}
+	s.logger.Error("REST handler panicked",
+		zap.String("path", r.URL.Path),
+		zap.String("panic", errtrack.SanitizeRecovered(v)),
+	)
+	writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "internal server error"})
+}
+
 func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		defer s.recoverRequest(w, r)
 		next.ServeHTTP(w, r)
 
 		// LOG-NOISE-001: per-request access logs are debug-level. They

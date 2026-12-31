@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/trackrecord/enclave/internal/config"
 	"github.com/trackrecord/enclave/internal/snpguest"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/hkdf"
@@ -95,12 +97,15 @@ func (s *KeyDerivationService) deriveMasterKey() error {
 	// (no HKDF, no hardware derivation). Only safe when the TS and Go
 	// enclaves agree on the same pre-seeded master key.
 	//
-	// SEC-009: this fallback is NOT gated on ENV — a production enclave whose
-	// snpguest call fails reaches it. That is contained downstream, not here:
-	// enforceProductionAttestation (cmd/enclave/main.go) fatals before the
-	// enclave serves traffic when the platform is not attested sev-snp, so
-	// production cannot stay up on an env-derived master key. Preserve that
-	// invariant if this fallback is ever moved or reordered.
+	// SEC-009: never in production. The attestation gate runs only after the
+	// DEK is opened, too late: by then a recovery or a legacy migration could
+	// have re-wrapped the DEK under this key, which the host knows.
+	if config.IsProductionEnv() {
+		if err == nil {
+			err = errors.New("empty measurement")
+		}
+		return fmt.Errorf("derive master key: sev-snp is required in production: %w", err)
+	}
 	envKey := strings.TrimSpace(os.Getenv("ENCRYPTION_KEY"))
 	if envKey == "" {
 		if err != nil {
@@ -123,7 +128,7 @@ func (s *KeyDerivationService) deriveMasterKey() error {
 		if err != nil {
 			reason = err.Error()
 		}
-		s.logger.Warn("falling back to ENCRYPTION_KEY env var as master key (dev/test mode)",
+		s.logger.Warn("sev-snp unavailable, master key taken from the environment (dev/test mode)",
 			zap.String("reason", reason),
 			zap.String("master_key_id", s.GetMasterKeyID()),
 		)

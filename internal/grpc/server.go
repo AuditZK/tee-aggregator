@@ -16,6 +16,7 @@ import (
 	"github.com/trackrecord/enclave/internal/auth"
 	"github.com/trackrecord/enclave/internal/config"
 	"github.com/trackrecord/enclave/internal/errsanitize"
+	"github.com/trackrecord/enclave/internal/errtrack"
 	"github.com/trackrecord/enclave/internal/repository"
 	"github.com/trackrecord/enclave/internal/service"
 	"github.com/trackrecord/enclave/internal/signing"
@@ -166,7 +167,7 @@ func (s *Server) Start(port int, tlsConfig *tls.Config) error {
 
 func (s *Server) serverOptions(tlsConfig *tls.Config) []grpc.ServerOption {
 	opts := []grpc.ServerOption{
-		grpc.ChainUnaryInterceptor(s.authInterceptor, s.loggingInterceptor),
+		grpc.ChainUnaryInterceptor(s.recoverInterceptor, s.authInterceptor, s.loggingInterceptor),
 		// GRPC-001: cap inbound message size at 256 KiB. The largest
 		// legitimate payload is the SignedReportRequest (a few date / flag
 		// fields) — REST applies a 64 KiB MaxBytesReader on the same
@@ -186,6 +187,24 @@ func (s *Server) Stop() {
 	if s.grpcServer != nil {
 		s.grpcServer.GracefulStop()
 	}
+}
+
+func (s *Server) recoverInterceptor(
+	ctx context.Context,
+	req interface{},
+	info *grpc.UnaryServerInfo,
+	handler grpc.UnaryHandler,
+) (resp interface{}, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			s.logger.Error("gRPC handler panicked",
+				zap.String("method", info.FullMethod),
+				zap.String("panic", errtrack.SanitizeRecovered(v)),
+			)
+			resp, err = nil, status.Error(codes.Internal, genericInternalError)
+		}
+	}()
+	return handler(ctx, req)
 }
 
 func (s *Server) loggingInterceptor(

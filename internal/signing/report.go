@@ -757,8 +757,25 @@ func (s *ReportSigner) signPayload(payload []byte) (hash, signature string, err 
 	return hash, base64.StdEncoding.EncodeToString(signatureDER), nil
 }
 
+// checkPayloadEntries refuses the null entry a hostile report file can hold: a
+// verifier rebuilds the payload before it checks any signature.
+func checkPayloadEntries(report *SignedReport) error {
+	if report.DrawdownData == nil {
+		return nil
+	}
+	for i, p := range report.DrawdownData.Periods {
+		if p == nil {
+			return fmt.Errorf("read drawdown period %d: entry is null", i)
+		}
+	}
+	return nil
+}
+
 // CanonicalPayload returns the bytes ReportHash is the SHA-256 of.
 func CanonicalPayload(report *SignedReport) ([]byte, error) {
+	if err := checkPayloadEntries(report); err != nil {
+		return nil, err
+	}
 	return marshalSortedJSON(buildFinancialPayload(report))
 }
 
@@ -768,6 +785,9 @@ func CanonicalPayload(report *SignedReport) ([]byte, error) {
 // from the canonical payload would break its hash, so this view is signed on
 // its own. amountsWithheld tells a verifier the omission is deliberate.
 func PercentPayload(report *SignedReport) ([]byte, error) {
+	if err := checkPayloadEntries(report); err != nil {
+		return nil, err
+	}
 	payload := buildFinancialPayload(report)
 	for _, day := range payload["dailyReturns"].([]map[string]any) {
 		delete(day, "nav")

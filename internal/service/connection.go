@@ -11,6 +11,7 @@ import (
 
 	"github.com/trackrecord/enclave/internal/connector"
 	"github.com/trackrecord/enclave/internal/encryption"
+	"github.com/trackrecord/enclave/internal/errtrack"
 	"github.com/trackrecord/enclave/internal/repository"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -435,6 +436,7 @@ func (s *ConnectionService) dispatchPostCreateHooks(userUID, exchange, label str
 		return
 	}
 	go func() {
+		defer errtrack.LogPanic(s.logger, "post-create hooks")
 		hookCtx := context.Background()
 		if s.postCreateSyncHook != nil {
 			s.postCreateSyncHook(hookCtx, userUID, exchange, label, runRebuild)
@@ -447,7 +449,10 @@ func (s *ConnectionService) dispatchPostCreateHooks(userUID, exchange, label str
 
 func (s *ConnectionService) dispatchReconnectHook(conn *repository.ExchangeConnection) {
 	if s.reconnectSyncHook != nil {
-		go s.reconnectSyncHook(context.Background(), conn.UserUID, conn.Exchange, conn.Label)
+		go func() {
+			defer errtrack.LogPanic(s.logger, "reconnect sync hook")
+			s.reconnectSyncHook(context.Background(), conn.UserUID, conn.Exchange, conn.Label)
+		}()
 	}
 }
 
@@ -644,6 +649,9 @@ func (s *ConnectionService) GetDecryptedCredentials(ctx context.Context, userUID
 	if err != nil {
 		return nil, err
 	}
+	if !isRequestedRow(conn, userUID, exchange) {
+		return nil, errOtherConnectionRow
+	}
 	return s.openConnection(ctx, conn)
 }
 
@@ -653,7 +661,18 @@ func (s *ConnectionService) GetDecryptedCredentialsByLabel(ctx context.Context, 
 	if err != nil {
 		return nil, err
 	}
+	if !isRequestedRow(conn, userUID, exchange) || strings.TrimSpace(conn.Label) != strings.TrimSpace(label) {
+		return nil, errOtherConnectionRow
+	}
 	return s.openConnection(ctx, conn)
+}
+
+var errOtherConnectionRow = errors.New("read connection: the database returned another row than the one asked for")
+
+// isRequestedRow checks the row against the request: credentials are bound to
+// the user and id written in their own row, so another user's row opens too.
+func isRequestedRow(conn *repository.ExchangeConnection, userUID, exchange string) bool {
+	return conn.UserUID == userUID && normalizeExchange(conn.Exchange) == normalizeExchange(exchange)
 }
 
 // openConnection decrypts a row and, when it still holds ciphertexts written
