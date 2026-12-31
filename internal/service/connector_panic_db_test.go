@@ -33,3 +33,47 @@ func TestDBConnectorPanicFailsThatConnectionOnly(t *testing.T) {
 		t.Errorf("broken connection status %q, want error", st.Status)
 	}
 }
+
+type panickingStatements struct{ *statementConnector }
+
+func (panickingStatements) GetBalance(context.Context) (*connector.Balance, error) {
+	panic("synthetic")
+}
+
+type panickingPeriodic struct{ *periodicStatementConnector }
+
+func (panickingPeriodic) GetBalance(context.Context) (*connector.Balance, error) {
+	panic("synthetic")
+}
+
+// The reconstruction runs before the live read. Days it wrote still have to
+// reach analytics, and a backfill it found due still has to start.
+func TestDBConnectorPanicKeepsWhatTheReconstructionDid(t *testing.T) {
+	asOf := lastExpectedStatementDate(startOfTodayUTC())
+	for _, tc := range []struct {
+		name     string
+		acct     connector.Connector
+		backfill bool
+	}{
+		{"days written", panickingStatements{newStatementAccount(asOf)}, false},
+		{"backfill due", panickingPeriodic{newPeriodicAccount(asOf.AddDate(0, 0, -60), asOf)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDBHarness(t)
+			h.seedConnection(t, "ibkr", "main", dbKey, dbSecret)
+			h.sync.SetFXSource(stubFX{})
+			h.plant(dbKey, dbSecret, tc.acct)
+
+			res := h.sync.buildConnectionSnapshot(h.ctx, h.connection(t, "ibkr", "main"))
+			if res.Error == "" || res.snapshot != nil {
+				t.Fatalf("got %+v, want a failed result without a snapshot", res)
+			}
+			if res.backfillDue != tc.backfill {
+				t.Errorf("backfillDue=%v, want %v", res.backfillDue, tc.backfill)
+			}
+			if wrote := h.hasDay("ibkr", "main", asOf); wrote == tc.backfill || res.historyWritten != wrote {
+				t.Errorf("historyWritten=%v with the statement day stored=%v", res.historyWritten, wrote)
+			}
+		})
+	}
+}

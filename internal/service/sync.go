@@ -1391,12 +1391,16 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 				zap.String("label", connMeta.Label),
 				zap.String("panic", errtrack.SanitizeRecovered(v)),
 			)
-			result = &SyncResult{
+			failed := &SyncResult{
 				UserUID:  connMeta.UserUID,
 				Exchange: connMeta.Exchange,
 				Label:    connMeta.Label,
 				Error:    genericSyncFailure,
 			}
+			if result != nil {
+				failed.backfillDue, failed.historyWritten = result.backfillDue, result.historyWritten
+			}
+			result = failed
 		}
 	}()
 	start := time.Now()
