@@ -164,7 +164,7 @@ func TestMEXC_Cashflows_UnpricedDepositIsNamed(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.Contains(r.URL.Path, "/capital/deposit/hisrec"):
-			_, _ = fmt.Fprintf(w, `[{"coin":"BTC","amount":"0.5","insertTime":%d,"status":1},{"coin":"USDT","amount":"100","insertTime":%d,"status":1}]`, stamp, stamp)
+			_, _ = fmt.Fprintf(w, `[{"coin":"BTC","amount":"0.5","insertTime":%d,"status":5},{"coin":"USDT","amount":"100","insertTime":%d,"status":5}]`, stamp, stamp)
 		case strings.Contains(r.URL.Path, "/ticker/price"):
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"code":700003,"msg":"banned"}`))

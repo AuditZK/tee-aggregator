@@ -168,6 +168,7 @@ var instantLedgerExchanges = map[string]bool{
 	"hyperliquid": true,
 	"ig":          true,
 	"ig_demo":     true,
+	"mexc":        true,
 	"mt5":         true,
 	"okx":         true,
 	"polymarket":  true,

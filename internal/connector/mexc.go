@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -563,11 +564,73 @@ func (m *MEXC) fetchTradesForSymbol(ctx context.Context, symbol string, start, e
 	return trades, nil
 }
 
-// GetCashflows returns deposits/withdrawals.
-// MEXC API supports this but requires specific permissions.
+const (
+	mexcPathDeposits    = "/api/v3/capital/deposit/hisrec"
+	mexcPathWithdrawals = "/api/v3/capital/withdraw/history"
+
+	// mexcTransferWindow is the widest window the wallet histories serve,
+	// mexcTransferHistory how far back they go.
+	mexcTransferWindow  = 7 * 24 * time.Hour
+	mexcTransferHistory = 90 * 24 * time.Hour
+	mexcTransferLimit   = 1000
+
+	// mexcSettlementLag is how long before a window a transfer settled inside it
+	// may have been filed.
+	mexcSettlementLag = 24 * time.Hour
+
+	mexcDepositSuccess    = 5
+	mexcDepositCompleted  = 12
+	mexcWithdrawalSuccess = 7
+
+	mexcMarkerCashflowPermission = "cashflow_permission_missing"
+)
+
+// mexcTransfer is one row of either wallet history. MEXC quotes its numbers in
+// some answers and not in others.
+type mexcTransfer struct {
+	Coin       string          `json:"coin"`
+	Amount     json.RawMessage `json:"amount"`
+	Status     json.RawMessage `json:"status"`
+	InsertTime json.RawMessage `json:"insertTime"` // deposits
+	ApplyTime  json.RawMessage `json:"applyTime"`  // withdrawals
+	UpdateTime json.RawMessage `json:"updateTime"`
+}
+
+// asset drops the network MEXC appends to the coin ("USDT-TRX").
+func (t mexcTransfer) asset() string {
+	coin, _, _ := strings.Cut(strings.ToUpper(strings.TrimSpace(t.Coin)), "-")
+	return coin
+}
+
+// settledAt is when the balance moved: the last update of a finished transfer,
+// or the time it was filed when MEXC leaves the update out.
+func (t mexcTransfer) settledAt() time.Time {
+	for _, raw := range []json.RawMessage{t.UpdateTime, t.InsertTime, t.ApplyTime} {
+		if ms := ParseLooseNumber(raw); ms > 0 {
+			return time.UnixMilli(int64(ms)).UTC()
+		}
+	}
+	return time.Time{}
+}
+
+// GetCashflows returns the deposits and withdrawals settled since a time. A
+// history that cannot be read is an error: read as "no flows", it turns a
+// withdrawal into a loss.
 func (m *MEXC) GetCashflows(ctx context.Context, since time.Time) ([]*Cashflow, error) {
-	// Deposits
-	var cashflows []*Cashflow
+	m.cashflowNotes.set(nil)
+	now := time.Now().UTC()
+	from := since.UTC().Add(-mexcSettlementLag)
+	if oldest := now.Add(-mexcTransferHistory).Add(time.Hour); from.Before(oldest) {
+		from = oldest
+	}
+	deposits, err := m.fetchTransfers(ctx, mexcPathDeposits, from, now)
+	if err != nil {
+		return nil, fmt.Errorf("read mexc deposits: %w", err)
+	}
+	withdrawals, err := m.fetchTransfers(ctx, mexcPathWithdrawals, from, now)
+	if err != nil {
+		return nil, fmt.Errorf("read mexc withdrawals: %w", err)
+	}
 
 	// CONN-13: the consumer sums Amount and ignores Currency, so a coin
 	// quantity booked as-is turned a 0.5 BTC deposit into $0.50 — a phantom
@@ -586,7 +649,7 @@ func (m *MEXC) GetCashflows(ctx context.Context, since time.Time) ([]*Cashflow, 
 			}
 			priceMap = pm
 		}
-		if p := priceMap[strings.ToUpper(coin)+"USDT"]; p > 0 {
+		if p := priceMap[coin+"USDT"]; p > 0 {
 			return qty * p
 		}
 		if qty != 0 {
@@ -594,65 +657,56 @@ func (m *MEXC) GetCashflows(ctx context.Context, since time.Time) ([]*Cashflow, 
 		}
 		return 0
 	}
-	defer func() { m.cashflowNotes.set(unpriced.markers("mexc")) }()
 
-	depBody, err := m.signedGET(ctx, "/sapi/v1/capital/deposit/hisrec",
-		fmt.Sprintf("startTime=%d&limit=100", since.UnixMilli()))
-	if err == nil {
-		var deposits []struct {
-			Amount     string `json:"amount"`
-			Coin       string `json:"coin"`
-			InsertTime int64  `json:"insertTime"`
-			Status     int    `json:"status"`
-		}
-		if json.Unmarshal(depBody, &deposits) == nil {
-			for _, d := range deposits {
-				if d.Status != 1 { // 1 = success
-					continue
-				}
-				amount, _ := strconv.ParseFloat(d.Amount, 64)
-				usd := usdValue(d.Coin, amount)
-				if usd == 0 {
-					continue
-				}
-				cashflows = append(cashflows, &Cashflow{
-					Amount:    usd,
-					Currency:  "USDT",
-					Timestamp: time.UnixMilli(d.InsertTime),
-				})
+	var cashflows []*Cashflow
+	book := func(rows []mexcTransfer, sign float64, done ...int) {
+		for _, t := range rows {
+			at := t.settledAt()
+			if !slices.Contains(done, int(ParseLooseNumber(t.Status))) || at.Before(since) {
+				continue
+			}
+			if usd := usdValue(t.asset(), ParseLooseNumber(t.Amount)); usd != 0 {
+				cashflows = append(cashflows, &Cashflow{Amount: sign * usd, Currency: "USDT", Timestamp: at})
 			}
 		}
 	}
-
-	// Withdrawals
-	wdBody, err := m.signedGET(ctx, "/sapi/v1/capital/withdraw/history",
-		fmt.Sprintf("startTime=%d&limit=100", since.UnixMilli()))
-	if err == nil {
-		var withdrawals []struct {
-			Amount    string `json:"amount"`
-			Coin      string `json:"coin"`
-			ApplyTime string `json:"applyTime"`
-			Status    int    `json:"status"`
-		}
-		if json.Unmarshal(wdBody, &withdrawals) == nil {
-			for _, w := range withdrawals {
-				if w.Status != 6 { // 6 = completed
-					continue
-				}
-				amount, _ := strconv.ParseFloat(w.Amount, 64)
-				usd := usdValue(w.Coin, amount)
-				if usd == 0 {
-					continue
-				}
-				ts, _ := time.Parse("2006-01-02 15:04:05", w.ApplyTime)
-				cashflows = append(cashflows, &Cashflow{
-					Amount:    -usd,
-					Currency:  "USDT",
-					Timestamp: ts,
-				})
-			}
-		}
-	}
-
+	book(deposits, 1, mexcDepositSuccess, mexcDepositCompleted)
+	// The amount of a withdrawal already includes its network fee.
+	book(withdrawals, -1, mexcWithdrawalSuccess)
+	m.cashflowNotes.set(unpriced.markers("mexc"))
 	return cashflows, nil
+}
+
+// fetchTransfers reads one wallet history over [from, now], a week at a time.
+func (m *MEXC) fetchTransfers(ctx context.Context, path string, from, now time.Time) ([]mexcTransfer, error) {
+	var out []mexcTransfer
+	for start := from; start.Before(now); start = start.Add(mexcTransferWindow) {
+		end := start.Add(mexcTransferWindow - time.Millisecond)
+		if end.After(now) {
+			end = now
+		}
+		body, err := m.signedGET(ctx, path, fmt.Sprintf("startTime=%d&endTime=%d&limit=%d",
+			start.UnixMilli(), end.UnixMilli(), mexcTransferLimit))
+		if err != nil {
+			if mexcPermissionRefused(err) {
+				m.cashflowNotes.add(mexcMarkerCashflowPermission)
+			}
+			return nil, err
+		}
+		var rows []mexcTransfer
+		if err := json.Unmarshal(body, &rows); err != nil {
+			return nil, fmt.Errorf("parse transfers: %w", err)
+		}
+		if len(rows) >= mexcTransferLimit {
+			return nil, fmt.Errorf("more than %d transfers in a week", mexcTransferLimit)
+		}
+		out = append(out, rows...)
+	}
+	return out, nil
+}
+
+// mexcPermissionRefused reports a key that lacks the right an endpoint needs
+// (spot API code 700007).
+func mexcPermissionRefused(err error) bool {
+	return strings.Contains(err.Error(), `"code":700007`)
 }
