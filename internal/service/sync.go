@@ -16,6 +16,7 @@ import (
 	"github.com/trackrecord/enclave/internal/cache"
 	"github.com/trackrecord/enclave/internal/connector"
 	"github.com/trackrecord/enclave/internal/errsanitize"
+	"github.com/trackrecord/enclave/internal/errtrack"
 	"github.com/trackrecord/enclave/internal/rebuilderclient"
 	"github.com/trackrecord/enclave/internal/repository"
 	"github.com/trackrecord/enclave/internal/shape"
@@ -1381,14 +1382,30 @@ func (s *SyncService) retryConnectionDeferred(conn *repository.ExchangeConnectio
 }
 
 // buildConnectionSnapshot builds a snapshot without saving (for atomic batch).
-func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *repository.ExchangeConnection) *SyncResult {
+func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *repository.ExchangeConnection) (result *SyncResult) {
+	defer func() {
+		if v := recover(); v != nil {
+			s.logger.Error("snapshot build panicked",
+				zap.String("user_uid", connMeta.UserUID),
+				zap.String("exchange", connMeta.Exchange),
+				zap.String("label", connMeta.Label),
+				zap.String("panic", errtrack.SanitizeRecovered(v)),
+			)
+			result = &SyncResult{
+				UserUID:  connMeta.UserUID,
+				Exchange: connMeta.Exchange,
+				Label:    connMeta.Label,
+				Error:    genericSyncFailure,
+			}
+		}
+	}()
 	start := time.Now()
 	s.logger.Info("building snapshot",
 		zap.String("user_uid", connMeta.UserUID),
 		zap.String("exchange", connMeta.Exchange),
 		zap.String("label", connMeta.Label),
 	)
-	result := &SyncResult{
+	result = &SyncResult{
 		UserUID:  connMeta.UserUID,
 		Exchange: connMeta.Exchange,
 		Label:    connMeta.Label,

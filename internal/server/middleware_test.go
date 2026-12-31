@@ -334,6 +334,18 @@ func TestLoggingMiddleware_DowngradesHealthCheckToDebug(t *testing.T) {
 	}
 }
 
+func TestLoggingMiddleware_PanicAnswers500(t *testing.T) {
+	s := newTestServer(t, nil)
+	wrapped := s.loggingMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("synthetic")
+	}))
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/metrics", nil))
+	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "synthetic") {
+		t.Fatalf("got %d %q, want a 500 without the panic text", rec.Code, rec.Body.String())
+	}
+}
+
 // Smoke test for resolveUserUID: with an injected ctx, it wins over
 // the body-supplied UID; otherwise it falls back to the body value.
 // (resolveUserUID is at 100% in baseline but exercising via context here

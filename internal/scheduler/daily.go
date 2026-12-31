@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/trackrecord/enclave/internal/errtrack"
 	"github.com/trackrecord/enclave/internal/rebuilderclient"
 	"github.com/trackrecord/enclave/internal/repository"
 	"github.com/trackrecord/enclave/internal/service"
@@ -83,6 +84,7 @@ func timeUntilMidnightUTC() time.Duration {
 }
 
 func (s *SyncScheduler) executeDailySync() {
+	defer errtrack.LogPanic(s.logger, "daily sync")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
@@ -117,6 +119,7 @@ func (s *SyncScheduler) executeDailySync() {
 		wg.Add(1)
 		go func(u *repository.User) {
 			defer wg.Done()
+			defer errtrack.LogPanic(s.logger, "user sync")
 
 			sem <- struct{}{}
 			defer func() { <-sem }()

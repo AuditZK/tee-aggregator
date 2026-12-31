@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/trackrecord/enclave/internal/connector"
+	"github.com/trackrecord/enclave/internal/errtrack"
 	"github.com/trackrecord/enclave/internal/repository"
 )
 
@@ -219,6 +220,7 @@ func (s *SyncService) startStatementBackfill(connMeta *repository.ExchangeConnec
 		return
 	}
 	go func() {
+		defer errtrack.LogPanic(s.logger, "statement backfill")
 		defer func() {
 			// This one pings whatever a sync left owed: freeBackfill, not
 			// releaseBackfill, so the ping goes out once.

@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/trackrecord/enclave/internal/logredact"
+	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
 
@@ -136,6 +137,14 @@ func SanitizeRecovered(v interface{}) string {
 		s = fmt.Sprintf("%v", v)
 	}
 	return SanitizeMessage(s)
+}
+
+// LogPanic, deferred directly, keeps a panic in one background task from
+// ending the enclave for every user.
+func LogPanic(logger *zap.Logger, task string) {
+	if v := recover(); v != nil && logger != nil {
+		logger.Error("background task panicked", zap.String("task", task), zap.String("panic", SanitizeRecovered(v)))
+	}
 }
 
 // SanitizeStack parses a zap-style stacktrace string (the format zap emits
