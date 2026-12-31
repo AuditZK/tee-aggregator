@@ -83,17 +83,17 @@ func TestMEXCGetBalance_ValuesHoldingsFromPriceMap(t *testing.T) {
 // CONN-13 constat B: the consumer sums Amount and ignores Currency, so a coin
 // quantity booked raw made a 0.5 BTC deposit worth $0.50.
 func TestMEXCGetCashflows_ConvertsToUSD(t *testing.T) {
-	insert := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+	insert := time.Now().UTC().Add(-2 * time.Hour)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/sapi/v1/capital/deposit/hisrec":
+		case "/api/v3/capital/deposit/hisrec":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"amount": "0.5", "coin": "BTC", "insertTime": insert.UnixMilli(), "status": 1},
+				{"amount": "0.5", "coin": "BTC", "insertTime": insert.UnixMilli(), "status": 5},
 			})
-		case "/sapi/v1/capital/withdraw/history":
+		case "/api/v3/capital/withdraw/history":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"amount": "250", "coin": "USDT", "applyTime": "2026-08-02 09:00:00", "status": 6},
+				{"amount": "250", "coin": "USDT", "applyTime": insert.UnixMilli(), "status": 7},
 			})
 		case "/api/v3/ticker/price":
 			_ = json.NewEncoder(w).Encode([]map[string]string{{"symbol": "BTCUSDT", "price": "60000"}})
