@@ -24,6 +24,7 @@ var bitgetSpotRewardTypes = map[string]bool{
 	"rebate_rewards": true, "channel_invite_reward": true,
 	"usdt_contract_rewards": true, "mix_contract_rewards": true,
 	"red_packet_income": true, "red_packet_expense": true,
+	"cash_coupon_activity_user_in": true,
 }
 
 // kucoinRewardBizTypes are ledger kinds, normalised by kucoinBizKey.

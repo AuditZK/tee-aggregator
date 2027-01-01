@@ -312,6 +312,12 @@ var bitgetFutExternalTransfers = map[string]bool{
 	"risk_capital_user_transfer": true, "risk_captital_user_transfer": true,
 }
 
+// bitgetSpotOutsideWallets are spot-bill businessTypes, booked without a group,
+// that move money to or from Bitget's MT5 wallet, which the balance leaves out.
+var bitgetSpotOutsideWallets = map[string]bool{
+	"mt5_user_deposit_out": true, "mt5_user_withdraw_in": true,
+}
+
 const (
 	// bitgetTransferMatchWindow is how far apart the two legs of one
 	// spot↔futures transfer may be booked and still pair up.
@@ -583,7 +589,7 @@ func classifyBitgetCashflows(spotBills []bitgetSpotBill, mixBills []bitgetMixBil
 				add(sb.t, usdValue(sb.coin, sb.size))
 			}
 		default:
-			if bitgetSpotRewardTypes[sb.business] {
+			if bitgetSpotRewardTypes[sb.business] || bitgetSpotOutsideWallets[sb.business] {
 				add(sb.t, usdValue(sb.coin, sb.size))
 			}
 		}

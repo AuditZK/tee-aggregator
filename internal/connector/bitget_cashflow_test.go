@@ -100,6 +100,21 @@ func TestBitgetCashflows_SpotRewards(t *testing.T) {
 	}
 }
 
+func TestBitgetCashflows_CouponsAndMT5Wallet(t *testing.T) {
+	at := bgAt("2026-07-08T10:00:00Z")
+	spot := []bitgetSpotBill{
+		{t: at, coin: "USDT", size: 6, groupType: "other", business: "cash_coupon_activity_user_in"},
+		{t: at, coin: "USDT", size: -40, groupType: "", business: "mt5_user_deposit_out"},
+		{t: at, coin: "USDT", size: 25, groupType: "", business: "mt5_user_withdraw_in"},
+		{t: at, coin: "USDT", size: 1, groupType: "other", business: "small_exchange_user_in"},
+		{t: at, coin: "ABC", size: -3, groupType: "other", business: "small_exchange_user_out"},
+	}
+	dep, wd := bgSum(classifyBitgetCashflows(spot, nil, map[string]float64{"ABCUSDT": 0.33}, nil))
+	if !bgApprox(dep, 6+25) || !bgApprox(wd, 40) {
+		t.Fatalf("got dep=%v wd=%v, want dep=31 wd=40", dep, wd)
+	}
+}
+
 // The Bitget connector must satisfy CashflowFetcher — the live daily sync
 // only records deposits through this interface.
 var _ CashflowFetcher = (*Bitget)(nil)
