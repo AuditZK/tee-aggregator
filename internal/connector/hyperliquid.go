@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -23,8 +24,8 @@ type Hyperliquid struct {
 	cashflowNotes noteList
 }
 
-// CapabilityWarnings implements CapabilityWarner with the token movements the
-// last GetCashflows could not value.
+// CapabilityWarnings implements CapabilityWarner with the movements the last
+// GetCashflows could not value or did not recognise.
 func (h *Hyperliquid) CapabilityWarnings() []string { return h.cashflowNotes.get() }
 
 // NewHyperliquid creates a new Hyperliquid connector.
@@ -472,8 +473,13 @@ func (h *Hyperliquid) GetCashflows(ctx context.Context, since time.Time) ([]*Cas
 		}
 	}
 	unpriced := unpricedAssets{}
+	unclassified := map[string]bool{}
 	var cashflows []*Cashflow
 	for _, c := range crossings {
+		if c.unclassified != "" {
+			unclassified[c.unclassified] = true
+			continue
+		}
 		usd := c.usd
 		if c.token != "" {
 			switch px := prices[c.token]; {
@@ -490,23 +496,30 @@ func (h *Hyperliquid) GetCashflows(ctx context.Context, since time.Time) ([]*Cas
 			cashflows = append(cashflows, &Cashflow{Amount: usd, Currency: "USDC", Timestamp: c.t})
 		}
 	}
-	h.cashflowNotes.set(unpriced.markers("hyperliquid"))
+	notes := unpriced.markers("hyperliquid")
+	for slug := range unclassified {
+		notes = append(notes, "hyperliquid_ledger_unclassified:"+slug)
+	}
+	sort.Strings(notes)
+	h.cashflowNotes.set(notes)
 	return cashflows, nil
 }
 
-// hlCrossing is one movement across the perimeter: a USD amount, or a signed
-// quantity of a spot token still to be valued.
+// hlCrossing is one movement across the perimeter: a USD amount, a signed
+// quantity of a spot token still to be valued, or the name of a movement that
+// cannot be placed, which books nothing and is reported.
 type hlCrossing struct {
-	t     time.Time
-	usd   float64
-	token string
-	size  float64
+	t            time.Time
+	usd          float64
+	token        string
+	size         float64
+	unclassified string
 }
 
 // hlCrossingsFromDelta turns one userNonFundingLedgerUpdates delta into the
 // perimeter crossings it makes: none for a move inside the account, one for a
-// plain transfer, two for a token sent with a fee paid in USDC. Unknown types
-// cross nothing. It follows the history rebuilder's ledgerEntriesFromDelta:
+// plain transfer, two for a token sent with a fee paid in USDC. It follows the
+// history rebuilder's ledgerEntriesFromDelta:
 //
 //   - deposit in, withdraw out with its fee;
 //   - internalTransfer, subAccountTransfer, spotTransfer and send are flows
@@ -516,7 +529,11 @@ type hlCrossing struct {
 //   - spotGenesis brings a token in;
 //   - staking, matched by shape (isDeposit and "stak" in the type), moves HYPE
 //     out of or back into the spot balance;
-//   - accountClassTransfer (perp <-> spot) and everything else: nothing.
+//   - accountClassTransfer (perp <-> spot) stays inside; liquidations, rewards,
+//     commissions and paid gas are performance: nothing;
+//   - any other type, or a movement whose direction cannot be told, comes back
+//     unclassified. That includes documented types whose side of the perimeter
+//     the venue does not state (vaultDistribution, borrowLend, hip3Liquidator*).
 func hlCrossingsFromDelta(ts time.Time, raw json.RawMessage, wallet string) []hlCrossing {
 	var d struct {
 		Type            string `json:"type"`
@@ -531,8 +548,9 @@ func hlCrossingsFromDelta(ts time.Time, raw json.RawMessage, wallet string) []hl
 		FeeToken        string `json:"feeToken"`
 		IsDeposit       *bool  `json:"isDeposit"`
 	}
+	unclassified := func() []hlCrossing { return []hlCrossing{{t: ts, unclassified: markerSlug(d.Type)}} }
 	if json.Unmarshal(raw, &d) != nil {
-		return nil
+		return unclassified()
 	}
 	num := func(v string) float64 { x, _ := strconv.ParseFloat(v, 64); return x }
 	cash := func(amount float64) []hlCrossing {
@@ -556,41 +574,50 @@ func hlCrossingsFromDelta(ts time.Time, raw json.RawMessage, wallet string) []hl
 		return math.Abs(num(d.Fee))
 	}
 	// direction is +1 when the movement arrives from another address, -1 when
-	// it leaves for one, 0 when both ends are this wallet or it cannot be told.
-	direction := func() float64 {
+	// it leaves for one, 0 when both ends are this wallet; known is false when
+	// the ends do not tell.
+	direction := func() (dir float64, known bool) {
 		fromMe, toMe := strings.EqualFold(d.User, wallet), strings.EqualFold(d.Destination, wallet)
 		switch {
-		case fromMe && !toMe && d.Destination != "":
-			return -1
-		case toMe && !fromMe && d.User != "":
-			return 1
+		case fromMe && toMe:
+			return 0, true
+		case fromMe && d.Destination != "":
+			return -1, true
+		case toMe && d.User != "":
+			return 1, true
 		}
-		return 0
+		return 0, false
 	}
 	sent := func(amount float64) []hlCrossing { return cash(-(amount + usdcFee())) }
 
 	switch d.Type {
 	case "deposit":
-		if v := math.Abs(num(d.Usdc)); v > 0 {
-			return cash(v)
-		}
+		return cash(math.Abs(num(d.Usdc)))
 	case "withdraw":
 		v := math.Abs(num(d.NetWithdrawnUsd))
 		if v == 0 {
 			v = math.Abs(num(d.Usdc))
 		}
-		if v > 0 {
-			return sent(v)
+		if v == 0 {
+			return nil
 		}
+		return sent(v)
 	case "internalTransfer", "subAccountTransfer":
-		switch direction() {
-		case -1:
+		dir, known := direction()
+		switch {
+		case !known:
+			return unclassified()
+		case dir < 0:
 			return sent(num(d.Usdc))
-		case 1:
+		case dir > 0:
 			return cash(num(d.Usdc))
 		}
+		return nil
 	case "spotTransfer", "send":
-		dir := direction()
+		dir, known := direction()
+		if !known {
+			return unclassified()
+		}
 		if dir == 0 {
 			return nil // between this wallet's own dexes
 		}
@@ -621,6 +648,10 @@ func hlCrossingsFromDelta(ts time.Time, raw json.RawMessage, wallet string) []hl
 		return cash(v)
 	case "spotGenesis":
 		return token(hlTokenSymbol(d.Token), num(d.Amount))
+	case "accountClassTransfer",
+		"liquidation", "rewardsClaim", "vaultLeaderCommission",
+		"accountActivationGas", "deployGasAuction", "gossipPriorityGasAuction", "reserveRequestWeight":
+		return nil
 	}
 	// Staking moves HYPE between the spot balance and the staking balance;
 	// the second is outside the perimeter. Matched on shape rather than on a
@@ -632,7 +663,7 @@ func hlCrossingsFromDelta(ts time.Time, raw json.RawMessage, wallet string) []hl
 		}
 		return token(hlTokenSymbol(d.Token), size)
 	}
-	return nil
+	return unclassified()
 }
 
 // hlTokenSymbol strips the ":0x..." token id Hyperliquid appends to some token

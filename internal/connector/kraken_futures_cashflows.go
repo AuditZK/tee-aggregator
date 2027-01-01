@@ -295,7 +295,7 @@ func (k *KrakenFutures) GetCashflows(ctx context.Context, since time.Time) ([]*C
 				crossing[e.Asset] = true
 			}
 		case krakenFuturesLogUnclassified:
-			unclassified[krakenFuturesInfoSlug(e.Info)] = true
+			unclassified[markerSlug(e.Info)] = true
 		}
 	}
 
@@ -322,23 +322,6 @@ func (k *KrakenFutures) GetCashflows(ctx context.Context, since time.Time) ([]*C
 	sort.Strings(notes)
 	k.cashflowNotes.set(notes)
 	return flows, nil
-}
-
-// krakenFuturesInfoSlug keeps a log type to what a marker can carry.
-func krakenFuturesInfoSlug(info string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(info) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		case b.Len() > 0 && !strings.HasSuffix(b.String(), "_"):
-			b.WriteByte('_')
-		}
-	}
-	if b.Len() == 0 {
-		return "unknown"
-	}
-	return strings.TrimSuffix(b.String(), "_")
 }
 
 // GetFundingFees returns the funding the account realised since since: the

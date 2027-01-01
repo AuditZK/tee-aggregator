@@ -76,3 +76,20 @@ func markerAsset(asset string) string {
 	}
 	return s
 }
+
+// markerSlug keeps a venue's own movement type to what a marker can carry.
+func markerSlug(kind string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(kind) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case b.Len() > 0 && !strings.HasSuffix(b.String(), "_"):
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return strings.TrimSuffix(b.String(), "_")
+}

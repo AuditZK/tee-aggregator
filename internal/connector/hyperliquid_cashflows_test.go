@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"testing"
 	"time"
 )
@@ -44,7 +45,13 @@ func TestHyperliquidCrossingsFromDelta_BookWhatCrossesThePerimeter(t *testing.T)
 		{"unstake HYPE", `{"type":"cStakingTransfer","token":"HYPE","amount":"2.5","isDeposit":false}`, 0, "HYPE", 2.5, true},
 		{"token id suffix", `{"type":"spotTransfer","token":"HYPE:0x0d01dc56dcaaca66ad901c959b4011ec","amount":"1.0","user":"` + me + `","destination":"` + other + `"}`, 0, "HYPE", -1, true},
 		{"perp to spot", `{"type":"accountClassTransfer","usdc":"100.0","toPerp":false}`, 0, "", 0, false},
-		{"unknown type", `{"type":"liquidation","accountValue":"10"}`, 0, "", 0, false},
+		{"liquidation", `{"type":"liquidation","accountValue":"10"}`, 0, "", 0, false},
+		{"rewards claimed", `{"type":"rewardsClaim","token":"USDC","amount":"5.0"}`, 0, "", 0, false},
+		{"vault leader commission", `{"type":"vaultLeaderCommission","user":"` + me + `","usdc":"5.0"}`, 0, "", 0, false},
+		{"activation gas", `{"type":"accountActivationGas","token":"USDC","amount":"1.0"}`, 0, "", 0, false},
+		{"deploy gas", `{"type":"deployGasAuction","token":"HYPE","amount":"1.0"}`, 0, "", 0, false},
+		{"priority gas", `{"type":"gossipPriorityGasAuction","token":"HYPE","amount":"1.0"}`, 0, "", 0, false},
+		{"request weight", `{"type":"reserveRequestWeight","weight":10,"usdc":"1.0"}`, 0, "", 0, false},
 	}
 	for _, c := range cases {
 		got := hlCrossingsFromDelta(ts, json.RawMessage(c.delta), me)
@@ -187,5 +194,65 @@ func TestHyperliquidCashflowsWithoutPricesKeepTheUSDCFlows(t *testing.T) {
 	}
 	if w := h.CapabilityWarnings(); len(w) != 1 || w[0] != "hyperliquid_cashflow_unpriced:HYPE" {
 		t.Fatalf("warnings = %v, want hyperliquid_cashflow_unpriced:HYPE", w)
+	}
+}
+
+// A movement the connector cannot place books nothing, so it has to be named:
+// left silent, money leaving the account reads as a trading loss.
+func TestHyperliquidCrossingsFromDelta_NamesWhatItCannotPlace(t *testing.T) {
+	me, a, b := "0xAbC0000000000000000000000000000000000001", "0x0000000000000000000000000000000000000002", "0x0000000000000000000000000000000000000003"
+	ts := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	cases := []struct{ name, delta, want string }{
+		{"new type", `{"type":"brandNewMove","usdc":"100.0","user":"` + me + `","destination":"` + a + `"}`, "brandnewmove"},
+		{"no type", `{"usdc":"100.0"}`, "unknown"},
+		{"vault distribution", `{"type":"vaultDistribution","vault":"` + a + `","usdc":"10.0"}`, "vaultdistribution"},
+		{"lending", `{"type":"borrowLend","token":"USDC","operation":"supply","amount":"10.0","interestAmount":"0.0"}`, "borrowlend"},
+		{"liquidator deposit", `{"type":"hip3LiquidatorDeposit","dex":"x","amount":"10.0","token":"USDC"}`, "hip3liquidatordeposit"},
+		{"send between two other addresses", `{"type":"send","token":"USDC","amount":"10.0","user":"` + a + `","destination":"` + b + `"}`, "send"},
+		{"transfer without a destination", `{"type":"internalTransfer","usdc":"10.0","user":"` + me + `"}`, "internaltransfer"},
+		{"amount sent as a number", `{"type":"send","token":"USDC","amount":10,"user":"` + me + `","destination":"` + a + `"}`, "send"},
+	}
+	for _, c := range cases {
+		got := hlCrossingsFromDelta(ts, json.RawMessage(c.delta), me)
+		if len(got) != 1 || got[0].unclassified != c.want || got[0].usd != 0 || got[0].size != 0 {
+			t.Errorf("%s: got %+v, want it named %q and nothing booked", c.name, got, c.want)
+		}
+	}
+}
+
+// The marker reaches the sync status through CapabilityWarnings, once per type,
+// beside the flows of the same window, and goes away with the next clean read.
+func TestHyperliquidCashflowsReportUnrecognisedMovements(t *testing.T) {
+	me := "0xAbC0000000000000000000000000000000000001"
+	start := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	row := func(min int, hash, delta string) map[string]any {
+		return map[string]any{"time": start.Add(time.Duration(min) * time.Minute).UnixMilli(), "hash": hash, "delta": json.RawMessage(delta)}
+	}
+	deposit := row(1, "0x1", `{"type":"deposit","usdc":"50"}`)
+	h := hlLedgerServer(t, me, []map[string]any{
+		deposit,
+		row(2, "0x2", `{"type":"brandNewMove","usdc":"10"}`),
+		row(3, "0x3", `{"type":"brandNewMove","usdc":"20"}`),
+		row(4, "0x4", `{"type":"spotGenesis","token":"DUSTY","amount":"9"}`),
+	}, 0)
+
+	flows, err := h.GetCashflows(context.Background(), start)
+	if err != nil {
+		t.Fatalf("GetCashflows: %v", err)
+	}
+	if len(flows) != 1 || flows[0].Amount != 50 {
+		t.Fatalf("flows = %+v, want the deposit alone", flows)
+	}
+	want := []string{"hyperliquid_cashflow_unpriced:DUSTY", "hyperliquid_ledger_unclassified:brandnewmove"}
+	if w := h.CapabilityWarnings(); !slices.Equal(w, want) {
+		t.Fatalf("warnings = %v, want %v", w, want)
+	}
+
+	h.client = hlLedgerServer(t, me, []map[string]any{deposit}, 0).client
+	if _, err := h.GetCashflows(context.Background(), start); err != nil {
+		t.Fatalf("GetCashflows: %v", err)
+	}
+	if w := h.CapabilityWarnings(); len(w) != 0 {
+		t.Fatalf("warnings = %v after a clean read, want none", w)
 	}
 }
