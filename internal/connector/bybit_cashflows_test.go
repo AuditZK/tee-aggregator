@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -193,14 +194,15 @@ func TestBybitGetCashflows_WindowsCursorAndDedupe(t *testing.T) {
 		t.Fatalf("got dep=%v wd=%v, want dep=540 wd=120.5", dep, wd)
 	}
 
-	for _, typ := range bybitTransferTypes {
+	asked := slices.Concat(bybitTransferTypes, bybitRewardTypes)
+	for _, typ := range asked {
 		if n := len(s.recordedOfType(typ)); n != 4 {
 			t.Fatalf("%s: got %d requests, want 4 (3 windows, one of them paged)", typ, n)
 		}
 	}
 	queries := s.recorded()
-	if len(queries) != 8 {
-		t.Fatalf("got %d requests, want 8, none of them reading the whole log: %v", len(queries), queries)
+	if len(queries) != 4*len(asked) {
+		t.Fatalf("got %d requests, want %d, none of them reading the whole log: %v", len(queries), 4*len(asked), queries)
 	}
 	if queries[0].Get("cursor") != "" {
 		t.Fatalf("first page carried a cursor: %q", queries[0].Get("cursor"))
@@ -241,7 +243,7 @@ func TestBybitGetCashflows_SplitsIntoWindowsTheEndpointAccepts(t *testing.T) {
 		t.Fatalf("GetCashflows: %v", err)
 	}
 
-	for _, typ := range bybitTransferTypes {
+	for _, typ := range slices.Concat(bybitTransferTypes, bybitRewardTypes) {
 		queries := s.recordedOfType(typ)
 		if len(queries) == 0 {
 			t.Fatalf("no transaction-log request was issued for %s", typ)
@@ -279,8 +281,10 @@ func TestBybitGetCashflows_BusyLogDoesNotHideTransfers(t *testing.T) {
 			io.WriteString(w, bybitPageJSON("", bybitRowJSON("t1", at, "USDT", "TRANSFER_IN", "500")))
 		case "TRANSFER_OUT":
 			io.WriteString(w, bybitPageJSON("", bybitRowJSON("t2", at, "USDT", "TRANSFER_OUT", "-120")))
-		default:
+		case "":
 			io.WriteString(w, bybitPageJSON("c1", settlement))
+		default:
+			io.WriteString(w, bybitPageJSON(""))
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -432,8 +436,8 @@ func TestBybitGetCashflows_StalledCursorAbortsTheCall(t *testing.T) {
 	}
 }
 
-// The perimeter rule, without IO: only the two transfer types cross it.
-func TestBybitClassifyCashflows_OnlyTransfersCrossThePerimeter(t *testing.T) {
+// The perimeter rule, without IO: transfers and Bybit's own rewards cross it.
+func TestBybitClassifyCashflows_TransfersAndRewardsCrossThePerimeter(t *testing.T) {
 	at := time.Date(2026, 8, 25, 10, 0, 0, 0, time.UTC)
 	rows := []bybitLogRow{
 		{ID: "1", T: at, Coin: "USDT", Type: "TRANSFER_IN", CashFlow: 1000},
@@ -441,18 +445,26 @@ func TestBybitClassifyCashflows_OnlyTransfersCrossThePerimeter(t *testing.T) {
 		{ID: "3", T: at, Coin: "USDT", Type: "TRADE", CashFlow: 42},
 		{ID: "4", T: at, Coin: "USDT", Type: "SETTLEMENT", CashFlow: -7},
 		{ID: "5", T: at, Coin: "USDT", Type: "TRANSFER_IN", CashFlow: 0},
+		{ID: "6", T: at, Coin: "USDT", Type: "AIRDROP", CashFlow: 15},
+		{ID: "7", T: at, Coin: "USDT", Type: "BONUS", CashFlow: 20, Bonus: 20},
+		{ID: "8", T: at, Coin: "USDT", Type: "BONUS", Bonus: 5},
+		{ID: "9", T: at, Coin: "USDT", Type: "BONUS_RECOLLECT", CashFlow: -8},
+		{ID: "10", T: at, Coin: "USDT", Type: "BONUS_TRANSFER_IN", CashFlow: 3},
+		{ID: "11", T: at, Coin: "USDT", Type: "BONUS_TRANSFER_OUT", CashFlow: -2},
+		{ID: "12", T: at, Coin: "USDT", Type: "TRADE", CashFlow: 1, Bonus: -1},
+		{ID: "13", T: at, Coin: "USDT", Type: "FEE_REFUND", CashFlow: 9},
 	}
 
 	flows, warnings := bybitClassifyCashflows(rows, nil)
 	if len(warnings) != 0 {
 		t.Fatalf("warnings = %v, want none", warnings)
 	}
-	if len(flows) != 2 {
-		t.Fatalf("flows = %+v, want 2", flows)
+	if len(flows) != 8 {
+		t.Fatalf("flows = %+v, want 8", flows)
 	}
 	dep, wd := bySum(flows)
-	if !byApprox(dep, 1000) || !byApprox(wd, 250) {
-		t.Fatalf("got dep=%v wd=%v, want dep=1000 wd=250", dep, wd)
+	if !byApprox(dep, 1043) || !byApprox(wd, 260) {
+		t.Fatalf("got dep=%v wd=%v, want dep=1043 wd=260", dep, wd)
 	}
 }
 

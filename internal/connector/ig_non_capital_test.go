@@ -7,8 +7,8 @@ import (
 )
 
 // IG credits under its deposit code what is not capital: a volume rebate, the
-// correction of a closed trade, a cash reward. Read as deposits, these left
-// the return they belong to. The legs of a conversion between the account's
+// correction of a closed trade. Read as deposits, these left the return they
+// belong to. A cash reward is a gift, so it is a deposit. The legs of a conversion between the account's
 // currencies stay capital lines: with the foreign-currency withdrawal that
 // follows them they net to the withdrawal.
 func TestIGLedgerNonCapitalLines(t *testing.T) {
@@ -25,7 +25,7 @@ func TestIGLedgerNonCapitalLines(t *testing.T) {
 		{line("WITH", "Bank Withdrawal"), false, true},
 		{line("DEPO", "Volume Based Concession - 2031"), false, false},
 		{line("DEPO", "Correction closing trade Synthetic 225 Cash"), false, false},
-		{line("DEPO", "Mission cash reward"), false, false},
+		{line("DEPO", "Mission cash reward"), true, false},
 		{line("DEPO", "Transfer from SGD to USD at 0.74"), true, false},
 		{line("WITH", "Transfer from SGD to USD at 0.74"), false, true},
 		{line("WITH", "Transfer to another account"), false, true},

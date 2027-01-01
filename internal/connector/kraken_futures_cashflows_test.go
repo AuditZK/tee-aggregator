@@ -54,7 +54,7 @@ func TestKrakenFuturesLogKinds_EveryDocumentedTypeIsClassifiedOnPurpose(t *testi
 	}
 	// These three lists are the judgement call, spelled out where a change to
 	// one is seen in review.
-	wantCrossing := []string{"admin transfer", "cross-exchange transfer", "cross-exchange transfer failed", "deposit", "subaccount transfer", "withdrawal"}
+	wantCrossing := []string{"admin transfer", "cross-exchange transfer", "cross-exchange transfer failed", "deposit", "referral", "revenue share", "subaccount transfer", "withdrawal"}
 	wantInternal := []string{"conversion", "conversion credit", "tax conversion", "transfer"}
 	wantUnclassified := []string{"external custody delegation", "external custody unbind", "external custody undelegation", "legacy", "loan transfer", "position transfer"}
 	for name, pair := range map[string][2][]string{
@@ -67,7 +67,7 @@ func TestKrakenFuturesLogKinds_EveryDocumentedTypeIsClassifiedOnPurpose(t *testi
 		}
 	}
 
-	for _, info := range []string{"funding rate change", "futures trade", "referral", "fee credit", "interest payment"} {
+	for _, info := range []string{"funding rate change", "futures trade", "spot fee credit", "fee credit", "interest payment"} {
 		if krakenFuturesLogKindOf(info) != krakenFuturesLogPerformance {
 			t.Errorf("%q must be performance", info)
 		}
@@ -173,12 +173,14 @@ func TestKrakenFuturesGetCashflows_BooksOnlyWhatCrossesThePerimeter(t *testing.T
 		kfLogRow{info: "withdrawal", asset: "xbt", old: 0.5, new: 0}, // out: 0.5 XBT at 60000
 		kfLogRow{info: "cross-exchange transfer", asset: "eur", old: 0, new: 200},
 		kfLogRow{info: "subaccount transfer", asset: "usdt", old: 100, new: 50},
+		kfLogRow{info: "referral", asset: "usd", old: 92, new: 95},
+		kfLogRow{info: "revenue share", asset: "usd", old: 95, new: 99},
 		// Inside the perimeter, none of these is a flow:
 		kfLogRow{info: "transfer", asset: "usd", old: 0, new: 300},       // holding wallet to flex
 		kfLogRow{info: "conversion", asset: "usd", old: 300, new: 100},   // a currency swap
 		kfLogRow{info: "futures trade", asset: "usd", old: 100, new: 90}, // fees and PnL
 		kfLogRow{info: "funding rate change", asset: "usd", old: 90, new: 92, funding: kfPtr(2)},
-		kfLogRow{info: "referral", asset: "usd", old: 92, new: 93},
+		kfLogRow{info: "fee credit", asset: "usd", old: 92, new: 93},
 	)
 	f := newKFFake(t, map[string]http.HandlerFunc{
 		kfLogPath:     kfLogServer(t, rows, false),
@@ -190,8 +192,8 @@ func TestKrakenFuturesGetCashflows_BooksOnlyWhatCrossesThePerimeter(t *testing.T
 	if err != nil {
 		t.Fatalf("GetCashflows: %v", err)
 	}
-	if len(flows) != 4 {
-		t.Fatalf("got %d flows, want 4: %+v", len(flows), flows)
+	if len(flows) != 6 {
+		t.Fatalf("got %d flows, want 6: %+v", len(flows), flows)
 	}
 
 	want := []struct {
@@ -202,6 +204,8 @@ func TestKrakenFuturesGetCashflows_BooksOnlyWhatCrossesThePerimeter(t *testing.T
 		{-0.5 * 60000, "XBT"},
 		{200 * 1.1, "EUR"},
 		{-50, "USDT"},
+		{3, "USD"},
+		{4, "USD"},
 	}
 	for i, w := range want {
 		assertNear(t, "flow "+strconv.Itoa(i), flows[i].Amount, w.amount)

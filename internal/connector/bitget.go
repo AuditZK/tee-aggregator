@@ -326,6 +326,7 @@ type bitgetSpotBill struct {
 	coin      string
 	size      float64 // signed coin delta
 	groupType string
+	business  string // businessType, lower-cased
 }
 
 type bitgetMixBill struct {
@@ -389,6 +390,7 @@ func (b *Bitget) fetchSpotBills(ctx context.Context, since, now time.Time) ([]bi
 				CTime     string `json:"cTime"`
 				Coin      string `json:"coin"`
 				GroupType string `json:"groupType"`
+				Business  string `json:"businessType"`
 				Size      string `json:"size"`
 			} `json:"data"`
 		}
@@ -404,6 +406,7 @@ func (b *Bitget) fetchSpotBills(ctx context.Context, since, now time.Time) ([]bi
 				coin:      strings.ToUpper(r.Coin),
 				size:      size,
 				groupType: strings.ToLower(r.GroupType),
+				business:  strings.ToLower(r.Business),
 			})
 			lastID = r.BillID
 		}
@@ -577,6 +580,10 @@ func classifyBitgetCashflows(spotBills []bitgetSpotBill, mixBills []bitgetMixBil
 			add(sb.t, -usdValue(sb.coin, math.Abs(sb.size)))
 		case "transfer":
 			if !spotMatched[si] {
+				add(sb.t, usdValue(sb.coin, sb.size))
+			}
+		default:
+			if bitgetSpotRewardTypes[sb.business] {
 				add(sb.t, usdValue(sb.coin, sb.size))
 			}
 		}

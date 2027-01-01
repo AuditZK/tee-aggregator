@@ -29,6 +29,9 @@ var binanceUMCounterpartTypes = []string{
 	"MARGIN_UMFUTURE", "UMFUTURE_MARGIN", "UMFUTURE_OPTION", "OPTION_UMFUTURE",
 }
 
+// binanceRewardsUnread is raised when the futures rewards could not be read.
+const binanceRewardsUnread = "binance_rewards_unread"
+
 // binanceCounterpartWindow is how far apart the two legs of one transfer may
 // be stamped; Binance writes both within a second.
 const binanceCounterpartWindow = 10 * time.Minute
@@ -316,6 +319,49 @@ func (b *Binance) subUserMoves(ctx context.Context, since, now time.Time) []bina
 		out = append(out, binanceMove{t: time.UnixMilli(r.Time).UTC(), coin: strings.ToUpper(r.Asset), qty: qty})
 	}
 	return out
+}
+
+// fetchRewardFlows books the welcome bonuses, contest prizes and referral
+// commissions paid into the futures wallets the equity counts. A wallet the key
+// cannot read is outside the equity; any other failure answers false, since the
+// reward then reads as performance.
+func (b *Binance) fetchRewardFlows(ctx context.Context, since, now time.Time, measured map[string]bool, add func(time.Time, float64), usdValue func(string, float64) float64) bool {
+	type ledger struct {
+		base, path string
+		window     time.Duration
+	}
+	var ledgers []ledger
+	if b.portfolioMarginVerdict() == binancePMYes {
+		ledgers = []ledger{
+			{binancePortfolioMarginAPI, "/papi/v1/um/income", binancePMUMIncomeWindow},
+			{binancePortfolioMarginAPI, "/papi/v1/cm/income", binancePMCMIncomeWindow},
+		}
+	} else {
+		if measured[binanceWalletUM] {
+			ledgers = append(ledgers, ledger{binanceFuturesAPI, "/fapi/v1/income", binancePMUMIncomeWindow})
+		}
+		if measured[binanceWalletCoinM] {
+			ledgers = append(ledgers, ledger{binanceCoinMFuturesAPI, "/dapi/v1/income", binancePMCMIncomeWindow})
+		}
+	}
+	read := true
+	for _, l := range ledgers {
+		for _, typ := range binanceRewardIncomeTypes {
+			rows, err := b.incomeHistory(ctx, l.base, l.path, typ, since, now, l.window)
+			if isBinancePermissionRefusal(err) && b.portfolioMarginVerdict() == binancePMUnknown && b.probePortfolioMargin(ctx, err) {
+				return b.fetchRewardFlows(ctx, since, now, measured, add, usdValue)
+			}
+			if err != nil {
+				read = read && isBinanceRefusal(err)
+				break
+			}
+			for _, r := range rows {
+				qty, _ := strconv.ParseFloat(r.Income, 64)
+				add(time.UnixMilli(r.Time).UTC(), usdValue(strings.ToUpper(r.Asset), qty))
+			}
+		}
+	}
+	return read
 }
 
 // umTransferRows reads the USDⓈ-M income rows that move money in or out of

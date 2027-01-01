@@ -526,10 +526,11 @@ type hlCrossing struct {
 //     when the other end is another address, nothing between the wallet's own
 //     dexes; the sender pays the fee;
 //   - vaultDeposit and vaultCreate (with its fee) out, vaultWithdraw in;
-//   - spotGenesis brings a token in;
+//   - spotGenesis brings a token in, and so does rewardsClaim: the referral
+//     and builder fees it claims were paid by other traders;
 //   - staking, matched by shape (isDeposit and "stak" in the type), moves HYPE
 //     out of or back into the spot balance;
-//   - accountClassTransfer (perp <-> spot) stays inside; liquidations, rewards,
+//   - accountClassTransfer (perp <-> spot) stays inside; liquidations,
 //     commissions and paid gas are performance: nothing;
 //   - any other type, or a movement whose direction cannot be told, comes back
 //     unclassified. That includes documented types whose side of the perimeter
@@ -648,8 +649,13 @@ func hlCrossingsFromDelta(ts time.Time, raw json.RawMessage, wallet string) []hl
 		return cash(v)
 	case "spotGenesis":
 		return token(hlTokenSymbol(d.Token), num(d.Amount))
+	case "rewardsClaim":
+		if d.Token == "" || strings.EqualFold(d.Token, "USDC") {
+			return cash(num(d.Amount))
+		}
+		return token(hlTokenSymbol(d.Token), num(d.Amount))
 	case "accountClassTransfer",
-		"liquidation", "rewardsClaim", "vaultLeaderCommission",
+		"liquidation", "vaultLeaderCommission",
 		"accountActivationGas", "deployGasAuction", "gossipPriorityGasAuction", "reserveRequestWeight":
 		return nil
 	}
