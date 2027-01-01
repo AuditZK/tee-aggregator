@@ -1276,9 +1276,9 @@ func igSetPointValues(trades []*Trade, points map[string]float64) {
 }
 
 // igIncomeHints mark a line credited under a deposit code that is income, not
-// capital: a volume rebate, the correction of a closed trade, a cash reward.
-// Booked as a deposit, it would leave the return it belongs to.
-var igIncomeHints = []string{"concession", "correction", "reward", "rebate"}
+// capital: a volume rebate, the correction of a closed trade. Booked as a
+// deposit, it would leave the return it belongs to. A cash reward is capital.
+var igIncomeHints = []string{"concession", "correction", "rebate"}
 
 // isIGNonCapital reports whether a line booked under a deposit code is income
 // rather than capital. It is then read as a credit, like any other cost line.

@@ -23,7 +23,13 @@ const (
 // is unknown to the demo host and a demo key to the live one.
 var errBybitKeyRefused = errors.New("bybit refused the key")
 
-const bybitCodeInvalidKey = 10003
+// errBybitBadParameter marks a request the venue does not accept as written.
+var errBybitBadParameter = errors.New("bybit refused a parameter")
+
+const (
+	bybitCodeBadParameter = 10001
+	bybitCodeInvalidKey   = 10003
+)
 
 // Bybit implements Connector for Bybit exchange
 type Bybit struct {
@@ -117,8 +123,11 @@ func (b *Bybit) requestAt(ctx context.Context, host, method, path, params string
 	json.Unmarshal(res.Body, &result)
 	if result.RetCode != 0 {
 		err := fmt.Errorf("bybit API error: %s", vendorErrorDetail(result.RetMsg))
-		if result.RetCode == bybitCodeInvalidKey {
+		switch result.RetCode {
+		case bybitCodeInvalidKey:
 			return nil, fmt.Errorf("%w: %w", errBybitKeyRefused, err)
+		case bybitCodeBadParameter:
+			return nil, fmt.Errorf("%w: %w", errBybitBadParameter, err)
 		}
 		return nil, err
 	}

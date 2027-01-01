@@ -77,6 +77,8 @@ func TestMetaTraderReadsDealsByTheirType(t *testing.T) {
 	a.deal(at, mtDeal{Type: 4, Profit: -5})
 	a.deal(at, mtDeal{Type: 7, Commission: -2})
 	a.deal(at, mtDeal{Type: 12, Profit: 3})
+	a.deal(at, mtDeal{Type: mtDealAgentDaily, Commission: 6})
+	a.deal(at, mtDeal{Type: mtDealAgentMonthly, Commission: 8})
 	a.deal(at, mtDeal{Type: mtDealBuy, Symbol: "EURUSD", Price: 1.1, Volume: 0.1, Commission: -3.5})
 	a.deal(at, mtDeal{Type: mtDealSell, Entry: mtEntryOut, Symbol: "GBPUSD", Price: 1.3, Volume: 0.1, Profit: 25, Swap: -1.25})
 
@@ -88,8 +90,8 @@ func TestMetaTraderReadsDealsByTheirType(t *testing.T) {
 	for _, f := range got.funding {
 		funding = append(funding, f.Amount)
 	}
-	if want := []float64{996, -200, 400, -100}; !slices.Equal(flows, want) {
-		t.Errorf("flows = %v, want what each deposit, withdrawal and credit moved: %v", flows, want)
+	if want := []float64{996, -200, 400, -100, 6, 8}; !slices.Equal(flows, want) {
+		t.Errorf("flows = %v, want what each deposit, withdrawal, credit and agent commission moved: %v", flows, want)
 	}
 	if want := []float64{-5, -2, 3, -1.25}; !slices.Equal(funding, want) {
 		t.Errorf("funding = %v, want the charges, the interest and the swap: %v", funding, want)

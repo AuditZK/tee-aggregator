@@ -51,6 +51,8 @@ var krakenFuturesLogKinds = map[string]krakenFuturesLogKind{
 	// migration offset each other in the day's totals; skipping it would turn
 	// the credit into performance.
 	"admin transfer": krakenFuturesLogCrossing,
+	"referral":       krakenFuturesLogCrossing,
+	"revenue share":  krakenFuturesLogCrossing,
 
 	"transfer":          krakenFuturesLogInternal, // holding wallet <-> futures wallet
 	"conversion":        krakenFuturesLogInternal,
@@ -78,8 +80,6 @@ var krakenFuturesLogKinds = map[string]krakenFuturesLogKind{
 	"spot fee credit":                            krakenFuturesLogPerformance,
 	"transfers fee":                              krakenFuturesLogPerformance,
 	"kfee applied":                               krakenFuturesLogPerformance,
-	"referral":                                   krakenFuturesLogPerformance,
-	"revenue share":                              krakenFuturesLogPerformance,
 	"interest payment":                           krakenFuturesLogPerformance,
 	"interest payment credit":                    krakenFuturesLogPerformance,
 	"futures tax withheld":                       krakenFuturesLogPerformance,

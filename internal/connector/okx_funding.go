@@ -126,13 +126,15 @@ func okxMillisToISO(ms string) string {
 // performance, while the reverse only understates the record.
 var fundingInternalTypes = map[string]bool{"130": true, "131": true}
 
-// fundingIncomeTypes are interest the funding wallet earns: the account's own
-// yield, already in its balance, never capital it put in.
+// fundingIncomeTypes are the account's own yield and its own fees given back,
+// already in its balance, never capital it put in.
 //
+//	 68  Fee rebate (by rebate card)
+//	300  Fee discount rebate
 //	400  Auto lend interest
 //	408  Auto earn USDG interest
 //	523  Auto earn RLUSD interest
-var fundingIncomeTypes = map[string]bool{"400": true, "408": true, "523": true}
+var fundingIncomeTypes = map[string]bool{"68": true, "300": true, "400": true, "408": true, "523": true}
 
 // okxStrategyTransferType is the trading-ledger type for money moved into or
 // out of a trading bot. The bot's strategy account is not in the equity this

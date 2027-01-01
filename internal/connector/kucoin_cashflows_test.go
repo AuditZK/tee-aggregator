@@ -154,6 +154,19 @@ func TestKuCoinCashflowsBookWhatCrossesTheEquity(t *testing.T) {
 			{ID: "2", Currency: "BTC", Amount: "0.01", AccountType: "TRADE", BizType: "Trade_Exchange", Direction: "in", CreatedAt: at(3)},
 			{ID: "3", Currency: "KCS", Amount: "0.2", AccountType: "TRADE", BizType: "KCS Pay Fees", Direction: "out", CreatedAt: at(3)},
 		}, nil},
+		{"rewards from KuCoin enter the equity", []kucoinLedgerFixture{
+			{ID: "1", Currency: "USDT", Amount: "10", AccountType: "MAIN", BizType: "KuCoin Bonus", Direction: "in", CreatedAt: at(3)},
+			{ID: "2", Currency: "USDT", Amount: "11", AccountType: "MAIN", BizType: "Referral Bonus", Direction: "in", CreatedAt: at(3)},
+			{ID: "3", Currency: "USDT", Amount: "12", AccountType: "TRADE", BizType: "Rewards", Direction: "in", CreatedAt: at(3)},
+			{ID: "4", Currency: "USDT", Amount: "13", AccountType: "MAIN", BizType: "Airdrop/Fork", Direction: "in", CreatedAt: at(3)},
+			{ID: "5", Currency: "USDT", Amount: "14", AccountType: "MAIN", BizType: "Other rewards", Direction: "in", CreatedAt: at(3)},
+			{ID: "6", Currency: "USDT", Amount: "15", AccountType: "MAIN", BizType: "Open red envelope", Direction: "in", CreatedAt: at(3)},
+			{ID: "7", Currency: "USDT", Amount: "16", AccountType: "MAIN", BizType: "Send red envelope", Direction: "out", CreatedAt: at(3)},
+		}, []float64{-16, 10, 11, 12, 13, 14, 15}},
+		{"fee rebates and holders' distributions are not flows", []kucoinLedgerFixture{
+			{ID: "1", Currency: "USDT", Amount: "2", AccountType: "TRADE", BizType: "Fee Rebate", Direction: "in", CreatedAt: at(3)},
+			{ID: "2", Currency: "USDT", Amount: "3", AccountType: "MAIN", BizType: "Distribution", Direction: "in", CreatedAt: at(3)},
+		}, nil},
 		{"a deposit never pairs with a transfer out", []kucoinLedgerFixture{
 			{ID: "1", Currency: "USDT", Amount: "100", AccountType: "TRADE", BizType: "Transfer", Direction: "out", CreatedAt: at(3)},
 			{ID: "2", Currency: "USDT", Amount: "100", AccountType: "MAIN", BizType: "Deposit", Direction: "in", CreatedAt: at(3)},

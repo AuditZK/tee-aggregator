@@ -18,8 +18,9 @@ import (
 // transfer is the event where money enters the perimeter: every TRANSFER_IN /
 // TRANSFER_OUT row crosses it and its counterpart — funding account,
 // sub-account, another user — is never inside, so no leg-pairing pass exists.
-// Every other type (TRADE, SETTLEMENT, liquidation, airdrop, interest) happens
-// inside the perimeter and is performance, not capital.
+// A reward from Bybit (bybitRewardTypes) enters it too. Every other type
+// (TRADE, SETTLEMENT, liquidation, fee refund, interest) happens inside the
+// perimeter and is performance, not capital.
 //
 // This is the history-rebuilder's exact classification; the two instruments
 // must keep agreeing on shared days or the reconstruction gate reads their
@@ -50,6 +51,8 @@ type bybitLogRow struct {
 	Type     string
 	Symbol   string
 	CashFlow float64
+	// Bonus is the change of the coin's bonus, which its wallet balance holds.
+	Bonus float64
 	// Funding is signed as the log reports it, positive when received.
 	Funding float64
 
@@ -83,6 +86,21 @@ func (b *Bybit) GetCashflows(ctx context.Context, since time.Time) ([]*Cashflow,
 	return flows, nil
 }
 
+// crossing is what the row moves across the perimeter, signed, zero for a row
+// that stays inside. A reward row may state its amount as bonus alone.
+func (r bybitLogRow) crossing() float64 {
+	switch {
+	case slices.Contains(bybitTransferTypes, r.Type):
+		return r.CashFlow
+	case slices.Contains(bybitRewardTypes, r.Type):
+		if r.CashFlow != 0 {
+			return r.CashFlow
+		}
+		return r.Bonus
+	}
+	return 0
+}
+
 // bybitClassifyCashflows is pure so the perimeter rule stays testable without
 // IO. A transfer whose coin cannot be priced is skipped WITH a warning, never
 // valued at zero silently: a missed deposit books as fabricated performance,
@@ -92,15 +110,16 @@ func bybitClassifyCashflows(rows []bybitLogRow, prices map[string]float64) ([]*C
 	var flows []*Cashflow
 
 	for _, r := range rows {
-		if !slices.Contains(bybitTransferTypes, r.Type) || r.CashFlow == 0 {
+		amount := r.crossing()
+		if amount == 0 {
 			continue
 		}
-		usd, ok := bybitValueUSD(r.Coin, math.Abs(r.CashFlow), prices)
+		usd, ok := bybitValueUSD(r.Coin, math.Abs(amount), prices)
 		if !ok {
 			warnings["bybit_transfer_unpriced:"+r.Coin] = true
 			continue
 		}
-		if r.CashFlow < 0 {
+		if amount < 0 {
 			usd = -usd
 		}
 		flows = append(flows, &Cashflow{Amount: usd, Currency: r.Coin, Timestamp: r.T})
@@ -128,7 +147,7 @@ func bybitNonStableTransferCoins(rows []bybitLogRow) []string {
 	seen := map[string]bool{}
 	var coins []string
 	for _, r := range rows {
-		if !slices.Contains(bybitTransferTypes, r.Type) || r.CashFlow == 0 || IsStablecoinUSD(r.Coin) || seen[r.Coin] {
+		if r.crossing() == 0 || IsStablecoinUSD(r.Coin) || seen[r.Coin] {
 			continue
 		}
 		seen[r.Coin] = true
@@ -137,13 +156,18 @@ func bybitNonStableTransferCoins(rows []bybitLogRow) []string {
 	return coins
 }
 
-// fetchTransfers asks the venue for the transfer rows alone: read whole, the
-// log of a busy account can stall its cursor, and the window's deposits are
-// lost with it.
+// fetchTransfers asks the venue for the transfer and reward rows alone: read
+// whole, the log of a busy account can stall its cursor, and the window's
+// deposits are lost with it. A reward type the venue does not accept is noted
+// and skipped, so that it cannot cost the transfers.
 func (b *Bybit) fetchTransfers(ctx context.Context, since, now time.Time) ([]bybitLogRow, error) {
 	var out []bybitLogRow
-	for _, typ := range bybitTransferTypes {
+	for _, typ := range slices.Concat(bybitTransferTypes, bybitRewardTypes) {
 		rows, err := b.fetchTransactionLogFiltered(ctx, since, now, "&type="+typ)
+		if errors.Is(err, errBybitBadParameter) && slices.Contains(bybitRewardTypes, typ) {
+			b.noteCashflowWarning("bybit_reward_type_refused:" + typ)
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -226,6 +250,7 @@ func (b *Bybit) fetchLogWindow(ctx context.Context, winStart, winEnd time.Time, 
 					Currency        string `json:"currency"`
 					Type            string `json:"type"`
 					CashFlow        string `json:"cashFlow"`
+					BonusChange     string `json:"bonusChange"`
 					Funding         string `json:"funding"`
 					Symbol          string `json:"symbol"`
 					Category        string `json:"category"`
@@ -258,6 +283,7 @@ func (b *Bybit) fetchLogWindow(ctx context.Context, winStart, winEnd time.Time, 
 			seen[key] = true
 			added++
 			cashFlow, _ := strconv.ParseFloat(row.CashFlow, 64)
+			bonus, _ := strconv.ParseFloat(row.BonusChange, 64)
 			funding, _ := strconv.ParseFloat(row.Funding, 64)
 			qty, _ := strconv.ParseFloat(row.Qty, 64)
 			tradePrice, _ := strconv.ParseFloat(row.TradePrice, 64)
@@ -269,6 +295,7 @@ func (b *Bybit) fetchLogWindow(ctx context.Context, winStart, winEnd time.Time, 
 				Type:     strings.ToUpper(row.Type),
 				Symbol:   row.Symbol,
 				CashFlow: cashFlow,
+				Bonus:    bonus,
 				Funding:  funding,
 
 				Category:   strings.ToLower(row.Category),

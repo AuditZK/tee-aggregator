@@ -81,6 +81,25 @@ func TestBitgetCashflows_SpotGroupsAndValuation(t *testing.T) {
 	}
 }
 
+// A reward sits in a catch-all spot group under its own businessType. In a
+// group already booked whole it must not count twice.
+func TestBitgetCashflows_SpotRewards(t *testing.T) {
+	at := bgAt("2026-07-08T10:00:00Z")
+	spot := []bitgetSpotBill{
+		{t: at, coin: "USDT", size: 12, groupType: "other", business: "airdrop_rewards"},
+		{t: at, coin: "USDT", size: 3, groupType: "", business: "activity_grant"},
+		{t: at, coin: "USDT", size: 4, groupType: "transaction", business: "rebate_rewards"},
+		{t: at, coin: "USDT", size: -2, groupType: "other", business: "red_packet_expense"},
+		{t: at, coin: "USDT", size: 5, groupType: "financial", business: "airdrop_rewards"},
+		{t: at, coin: "USDT", size: 7, groupType: "other", business: "fee_return"},
+		{t: at, coin: "USDT", size: 8, groupType: "transaction", business: "buy"},
+	}
+	dep, wd := bgSum(classifyBitgetCashflows(spot, nil, nil, nil))
+	if !bgApprox(dep, 12+3+4+5) || !bgApprox(wd, 2) {
+		t.Fatalf("got dep=%v wd=%v, want dep=24 wd=2", dep, wd)
+	}
+}
+
 // The Bitget connector must satisfy CashflowFetcher — the live daily sync
 // only records deposits through this interface.
 var _ CashflowFetcher = (*Bitget)(nil)

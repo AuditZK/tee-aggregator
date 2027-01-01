@@ -25,7 +25,7 @@ func binanceFlowServer(t *testing.T, route func(w http.ResponseWriter, r *http.R
 		case strings.Contains(r.URL.Path, "/sub-account/"):
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"code":-12022,"msg":"not a master"}`))
-		case strings.Contains(r.URL.Path, "/fapi/v1/income"):
+		case strings.HasSuffix(r.URL.Path, "/v1/income"):
 			_, _ = w.Write([]byte(`[]`))
 		case strings.Contains(r.URL.Path, "/fiat/"):
 			_, _ = w.Write([]byte(`{"data":[]}`))

@@ -1221,7 +1221,14 @@ func (b *Binance) collectCashflows(ctx context.Context, since time.Time, sink fu
 		}
 		return 0
 	}
-	defer func() { b.cashflowNotes.set(unpriced.markers("binance")) }()
+	rewardsRead := true
+	defer func() {
+		marks := unpriced.markers("binance")
+		if !rewardsRead {
+			marks = append(marks, binanceRewardsUnread)
+		}
+		b.cashflowNotes.set(marks)
+	}()
 
 	measured := b.measuredWallets()
 	// On-chain flows are load-bearing: a broken deposit feed silently books
@@ -1236,6 +1243,7 @@ func (b *Binance) collectCashflows(ctx context.Context, since time.Time, sink fu
 	// wallet product errors for that type, which must not zero the flows above.
 	b.fetchExternalTransfers(ctx, since, now, measured, bind, usdValue)
 	b.fetchSubAccountAndStrayFlows(ctx, since, now, bind, usdValue)
+	rewardsRead = b.fetchRewardFlows(ctx, since, now, measured, bind("reward"), usdValue)
 	b.fetchFiatFlows(ctx, since, now, bind("fiat"), usdValue)
 	b.fetchPayFlows(ctx, since, now, measured, bind("pay"), usdValue)
 	return nil

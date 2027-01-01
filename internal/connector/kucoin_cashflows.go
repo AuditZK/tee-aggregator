@@ -13,8 +13,8 @@ import (
 //
 // The equity GetBalance reports is the main (funding) and trade (spot)
 // accounts, every coin valued. A cashflow is a ledger line that crosses that
-// boundary: an on-chain deposit or withdrawal, a sub-account transfer, or a
-// transfer between main/trade and an account GetBalance does not count
+// boundary: an on-chain deposit or withdrawal, a reward from KuCoin, a
+// sub-account transfer, or a transfer between main/trade and an account GetBalance does not count
 // (futures, cross or isolated margin, trade_hf). A main<->trade transfer moves
 // money inside the equity: its two legs are paired and cancel. Without this a
 // deposit lands as a gain on the day it arrives.
@@ -178,7 +178,7 @@ func (k *KuCoin) fetchLedger(ctx context.Context, since, now time.Time) ([]kucoi
 func kucoinPerimeterCrossings(lines []kucoinLedgerLine) []kucoinLedgerLine {
 	var kept []kucoinLedgerLine
 	for _, l := range lines {
-		if kucoinPerimeterAccounts[l.account] && kucoinFlowBizTypes[l.bizType] && l.amount > 0 {
+		if kucoinPerimeterAccounts[l.account] && (kucoinFlowBizTypes[l.bizType] || kucoinRewardBizTypes[l.bizType]) && l.amount > 0 {
 			kept = append(kept, l)
 		}
 	}

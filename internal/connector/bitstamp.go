@@ -275,8 +275,9 @@ func (b *Bitstamp) GetCashflows(ctx context.Context, since time.Time) ([]*Cashfl
 }
 
 // bitstampCapitalTypes are the ledger types that bring capital in or take it
-// out: deposit, withdrawal, sub-account transfer, inter-account transfer.
-var bitstampCapitalTypes = map[string]bool{"0": true, "1": true, "14": true, "35": true}
+// out: deposit, withdrawal, sub-account transfer, inter-account transfer,
+// referral reward.
+var bitstampCapitalTypes = map[string]bool{"0": true, "1": true, "14": true, "35": true, bitstampReferralReward: true}
 
 // bitstampTx is one ledger row. The venue keys each currency's signed amount
 // by its code and the rate by the pair, "btc_usd", so they are read off the

@@ -15,6 +15,9 @@ const (
 	mtDealCredit  = 3
 	mtDealBonus   = 6
 
+	mtDealAgentDaily   = 10
+	mtDealAgentMonthly = 11
+
 	mtEntryIn    = 0
 	mtEntryOut   = 1
 	mtEntryInOut = 2
@@ -48,12 +51,17 @@ type mtDeal struct {
 
 func (d *mtDeal) isTrade() bool { return d.Type == mtDealBuy || d.Type == mtDealSell }
 
-// isCapital reports a deposit, a withdrawal or a credit movement. Credit
-// counts: it is in the equity, so a grant left out of the flows would read as
-// a gain. A charge, a correction, interest or a dividend is neither capital
-// nor a trade and stays in the return.
+// isCapital reports a deposit, a withdrawal, a credit movement or an agent
+// commission, which other people's trading pays. Credit counts: it is in the
+// equity, so a grant left out of the flows would read as a gain. A charge, a
+// correction, interest or a dividend is neither capital nor a trade and stays
+// in the return.
 func (d *mtDeal) isCapital() bool {
-	return d.Type == mtDealBalance || d.Type == mtDealCredit || d.Type == mtDealBonus
+	switch d.Type {
+	case mtDealBalance, mtDealCredit, mtDealBonus, mtDealAgentDaily, mtDealAgentMonthly:
+		return true
+	}
+	return false
 }
 
 // cash is what the deal moved on the balance, or on the credit for a credit
@@ -427,7 +435,7 @@ func mtWalkDeals(deals []*mtDeal, balanceNow, creditNow float64, types mtCreditT
 			case types.has(d.Type):
 				credit += d.cash()
 				st.addFlow(d.cash())
-			case d.Type == mtDealBalance || d.Type == mtDealBonus:
+			case d.isCapital():
 				balance += d.cash()
 				st.addFlow(d.cash())
 			case d.isTrade():

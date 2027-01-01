@@ -168,7 +168,8 @@ const bitstampTestLedger = `[
 	{"id":4,"datetime":"2031-03-01 12:00:00.000000","type":"1","fee":"0","btc":"-0.01000000","usd":"0"},
 	{"id":5,"datetime":"2031-03-01 13:00:00.000000","type":"27","fee":"0","btc":"0.00010000"},
 	{"id":6,"datetime":"2031-03-01 14:00:00.000000","type":"14","fee":"0","eur":"-100.00"},
-	{"id":7,"datetime":"2031-03-01 15:00:00.000000","type":"58","fee":"0","usd":"42.00"}
+	{"id":7,"datetime":"2031-03-01 15:00:00.000000","type":"58","fee":"0","usd":"42.00"},
+	{"id":8,"datetime":"2031-03-01 16:00:00.000000","type":"32","fee":"0","usd":"20.00"}
 ]`
 
 func TestBitstampGetCashflows_CapitalOnly(t *testing.T) {
@@ -179,8 +180,8 @@ func TestBitstampGetCashflows_CapitalOnly(t *testing.T) {
 		t.Fatalf("GetCashflows: %v", err)
 	}
 	// The deposit, the BTC withdrawal at today's price, the transfer of EUR to
-	// a sub-account; the trades, the staking reward and the settlement are not.
-	want := []float64{2000, -500, -110}
+	// a sub-account, the referral reward; the trades, the staking reward and the settlement are not.
+	want := []float64{2000, -500, -110, 20}
 	if len(flows) != len(want) {
 		t.Fatalf("got %d flows, want %d", len(flows), len(want))
 	}
