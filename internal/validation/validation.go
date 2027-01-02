@@ -11,13 +11,18 @@ const (
 	maxUserUIDLen          = 100
 	maxExchangeLen         = 50
 	maxLabelLen            = 100
-	maxAPIKeyLen           = 2048 // a tastytrade refresh token is a signed JWT
-	maxAPISecretLen        = 500
 	maxPassphraseLen       = 500
 	maxTimestampRangeYears = 5
 	maxFutureTimestampSkew = 24 * time.Hour
 	minSyncIntervalMinutes = 5
 	maxSyncIntervalMinutes = 10080 // 7 days
+)
+
+// OAuth tokens are signed JWTs: tastytrade's refresh token, and Saxo's access
+// token, which runs past 1 KB.
+const (
+	maxAPIKeyLen    = 4096
+	maxAPISecretLen = 4096
 )
 
 var (

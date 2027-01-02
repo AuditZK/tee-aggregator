@@ -57,6 +57,7 @@ var connectFailureMarkers = []struct {
 	{"ctrader_client_id", ConnectFailureNotConfigured},
 	{"not configured on the enclave", ConnectFailureNotConfigured},
 	{"ctrader client credentials", ConnectFailureNotConfigured},
+	{"saxo_app_key", ConnectFailureNotConfigured},
 
 	// A valid login with nothing behind it.
 	{"no ctrader accounts found", ConnectFailureNoAccount},
