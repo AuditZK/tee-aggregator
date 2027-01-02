@@ -141,6 +141,14 @@ type CreateConnectionRequest struct {
 	// Places is how many places the user's plan allows, nil when the caller's
 	// token does not state it: they are then not counted.
 	Places *int
+	// AllAccounts asks for one connection per account the credentials read, as
+	// far as Places go, instead of one for the largest.
+	AllAccounts bool
+	// Created is set by Create when AllAccounts is.
+	Created []CreatedConnection
+	// sharedCredentials allows credentials another connection holds: this one
+	// is for an account known to be no other's.
+	sharedCredentials bool
 }
 
 // Create encrypts and stores a new exchange connection
@@ -148,7 +156,15 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 	if s.repo == nil || s.encryption == nil {
 		return fmt.Errorf("connection service not configured")
 	}
+	if req.AllAccounts {
+		return s.connectEveryAccount(ctx, req)
+	}
+	return s.createOne(ctx, req, nil)
+}
 
+// createOne creates one connection, on the connector already tested when
+// given: a second read at once would be refused by a broker that paces them.
+func (s *ConnectionService) createOne(ctx context.Context, req *CreateConnectionRequest, tested *triedConnector) error {
 	normalizedExchange := normalizeExchange(req.Exchange)
 	normalizedLabel := ConnectionLabel(req.Exchange, req.Label)
 
@@ -182,26 +198,22 @@ func (s *ConnectionService) Create(ctx context.Context, req *CreateConnectionReq
 	// for "same account" (IG multi-account logins differ in the pinned account
 	// id, which rides in the passphrase and therefore in the hash).
 	credentialsHash := hashCredentials(req.APIKey, req.APISecret, req.Passphrase)
-	if dup, derr := s.repo.ExistsActiveByCredentialsHash(ctx, req.UserUID, credentialsHash); derr != nil {
-		return fmt.Errorf("check duplicate credentials: %w", derr)
-	} else if dup {
-		return fmt.Errorf("%w: these exact credentials are already connected under another label", ErrConnectionAlreadyExists)
+	if err := s.refuseDuplicateCredentials(ctx, req, credentialsHash); err != nil {
+		return err
 	}
 
 	// Test credentials before saving — fail fast with a clear error
-	testConn, err := s.newConnector(&connector.Credentials{
-		Exchange:   normalizedExchange,
-		APIKey:     req.APIKey,
-		APISecret:  req.APISecret,
-		Passphrase: req.Passphrase,
-	})
-	if err != nil {
+	if tested == nil {
 		// G-H4: a factory refusal is an unsupported/unconfigured exchange —
 		// nothing the caller can fix by re-entering a secret.
-		return fmt.Errorf("create connector: %w", err)
+		conn, err := s.connectorOf(req, normalizedExchange)
+		if err != nil {
+			return err
+		}
+		s.holdToAccount(conn, req.UserUID, normalizedExchange, normalizedLabel)
+		tested = &triedConnector{conn: conn, err: conn.TestConnection(ctx)}
 	}
-	s.holdToAccount(testConn, req.UserUID, normalizedExchange, normalizedLabel)
-	testErr := testConn.TestConnection(ctx)
+	testConn, testErr := tested.conn, tested.err
 	if err := testErr; err != nil {
 		if unread := s.refuseUnreadAccount(ctx, testConn, req.UserUID, normalizedExchange, normalizedLabel, err); unread != nil {
 			return unread

@@ -4252,10 +4252,21 @@ func connectorCacheHash(creds *Credentials) []byte {
 	return cache.HashCredentials(creds.APIKey, creds.APISecret, passphrase)
 }
 
+// connectorKeyFor adds the label where connections may hold the same
+// credentials: a connector reads the account of the one it was built for.
+func connectorKeyFor(exchange, label string, creds *Credentials) []byte {
+	if !sharesCredentials(exchange) {
+		return connectorCacheHash(creds)
+	}
+	own := *creds
+	own.Passphrase += "\x00label:" + strings.TrimSpace(label)
+	return connectorCacheHash(&own)
+}
+
 // getOrCreateConnector returns a cached connector or creates a new one.
 // TS parity: UniversalConnectorCache with SHA-256 credentials hash.
 func (s *SyncService) getOrCreateConnector(exchange, userUID, label string, creds *Credentials) (connector.Connector, error) {
-	credsHash := connectorCacheHash(creds)
+	credsHash := connectorKeyFor(exchange, label, creds)
 
 	// Check cache first
 	if s.connCache != nil {

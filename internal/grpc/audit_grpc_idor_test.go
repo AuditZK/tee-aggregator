@@ -107,6 +107,7 @@ func TestAuditGRPCMethodsRequireJWTExpanded(t *testing.T) {
 		"/enclave.EnclaveService/GetPerformanceMetrics",
 		"/enclave.EnclaveService/GetSnapshotTimeSeries",
 		"/enclave.EnclaveService/GetAggregatedMetrics",
+		"/enclave.EnclaveService/ConnectRemainingAccounts",
 	} {
 		if !methodsRequireJWT[m] {
 			t.Errorf("methodsRequireJWT missing %q — every RPC accepting user_uid must be gated", m)

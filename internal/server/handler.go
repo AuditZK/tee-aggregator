@@ -381,6 +381,8 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		RebuildHistory bool `json:"rebuild_history"`
 		// YYYY-MM month the rebuild starts from; read only with rebuild_history.
 		RebuildFrom string `json:"rebuild_from"`
+		// One connection per account the credentials read; see the proto field.
+		AllAccounts bool `json:"all_accounts"`
 	}
 
 	if err := readJSON(w, r, &req); err != nil {
@@ -523,6 +525,7 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		RebuildHistory:    req.RebuildHistory,
 		RebuildFrom:       rebuildFrom,
 		Places:            auth.PlacesFromContext(r.Context()),
+		AllAccounts:       req.AllAccounts,
 	}
 	err = h.connSvc.Create(r.Context(), createReq)
 	if err != nil {
@@ -560,14 +563,22 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"success":  true,
 		"user_uid": userUID,
 		"exchange": req.Exchange,
 		"message":  "Credentials encrypted and stored in enclave",
 
 		"rebuildHistoryRequested": createReq.RebuildHistory,
-	})
+	}
+	if req.AllAccounts {
+		created := make([]map[string]any, 0, len(createReq.Created))
+		for _, c := range createReq.Created {
+			created = append(created, map[string]any{"label": c.Label, "rebuildHistoryRequested": c.RebuildRequested})
+		}
+		resp["connections"] = created
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // parseRebuildFrom reads rebuild_from only when the rebuild was asked for:

@@ -114,7 +114,7 @@ func (x HealthCheckResponse_Status) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use HealthCheckResponse_Status.Descriptor instead.
 func (HealthCheckResponse_Status) EnumDescriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{12, 0}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{15, 0}
 }
 
 // Request to process a synchronization job
@@ -891,7 +891,11 @@ type CreateUserConnectionRequest struct {
 	RebuildHistory bool `protobuf:"varint,8,opt,name=rebuild_history,json=rebuildHistory,proto3" json:"rebuild_history,omitempty"`
 	// YYYY-MM month the rebuild starts from, read only with rebuild_history.
 	// Empty keeps the rebuilder's default window.
-	RebuildFrom   string `protobuf:"bytes,9,opt,name=rebuild_from,json=rebuildFrom,proto3" json:"rebuild_from,omitempty"`
+	RebuildFrom string `protobuf:"bytes,9,opt,name=rebuild_from,json=rebuildFrom,proto3" json:"rebuild_from,omitempty"`
+	// One connection per account the credentials read, largest first, as far as
+	// the plan's places go. Only for brokers whose credentials serve several
+	// connections (IBKR); false connects one account.
+	AllAccounts   bool `protobuf:"varint,10,opt,name=all_accounts,json=allAccounts,proto3" json:"all_accounts,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -989,6 +993,66 @@ func (x *CreateUserConnectionRequest) GetRebuildFrom() string {
 	return ""
 }
 
+func (x *CreateUserConnectionRequest) GetAllAccounts() bool {
+	if x != nil {
+		return x.AllAccounts
+	}
+	return false
+}
+
+// A connection a request created
+type CreatedConnection struct {
+	state                   protoimpl.MessageState `protogen:"open.v1"`
+	Label                   string                 `protobuf:"bytes,1,opt,name=label,proto3" json:"label,omitempty"`
+	RebuildHistoryRequested bool                   `protobuf:"varint,2,opt,name=rebuild_history_requested,json=rebuildHistoryRequested,proto3" json:"rebuild_history_requested,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
+}
+
+func (x *CreatedConnection) Reset() {
+	*x = CreatedConnection{}
+	mi := &file_api_proto_enclave_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreatedConnection) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreatedConnection) ProtoMessage() {}
+
+func (x *CreatedConnection) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_enclave_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreatedConnection.ProtoReflect.Descriptor instead.
+func (*CreatedConnection) Descriptor() ([]byte, []int) {
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *CreatedConnection) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *CreatedConnection) GetRebuildHistoryRequested() bool {
+	if x != nil {
+		return x.RebuildHistoryRequested
+	}
+	return false
+}
+
 // Response from creating a user with exchange connection
 type CreateUserConnectionResponse struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
@@ -998,13 +1062,15 @@ type CreateUserConnectionResponse struct {
 	// Whether a history import follows. False when it was not asked for, or when
 	// the label already holds the history of an account not proven the same.
 	RebuildHistoryRequested *bool `protobuf:"varint,4,opt,name=rebuild_history_requested,json=rebuildHistoryRequested,proto3,oneof" json:"rebuild_history_requested,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// Set when all_accounts was: every connection created, under its final label.
+	Connections   []*CreatedConnection `protobuf:"bytes,5,rep,name=connections,proto3" json:"connections,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateUserConnectionResponse) Reset() {
 	*x = CreateUserConnectionResponse{}
-	mi := &file_api_proto_enclave_proto_msgTypes[10]
+	mi := &file_api_proto_enclave_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1016,7 +1082,7 @@ func (x *CreateUserConnectionResponse) String() string {
 func (*CreateUserConnectionResponse) ProtoMessage() {}
 
 func (x *CreateUserConnectionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[10]
+	mi := &file_api_proto_enclave_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1029,7 +1095,7 @@ func (x *CreateUserConnectionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateUserConnectionResponse.ProtoReflect.Descriptor instead.
 func (*CreateUserConnectionResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{10}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *CreateUserConnectionResponse) GetSuccess() bool {
@@ -1060,6 +1126,136 @@ func (x *CreateUserConnectionResponse) GetRebuildHistoryRequested() bool {
 	return false
 }
 
+func (x *CreateUserConnectionResponse) GetConnections() []*CreatedConnection {
+	if x != nil {
+		return x.Connections
+	}
+	return nil
+}
+
+// Connect the accounts an existing connection's credentials read and that no
+// connection measures yet
+type ConnectRemainingAccountsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	UserUid       string                 `protobuf:"bytes,1,opt,name=user_uid,json=userUid,proto3" json:"user_uid,omitempty"`
+	Exchange      string                 `protobuf:"bytes,2,opt,name=exchange,proto3" json:"exchange,omitempty"`
+	Label         string                 `protobuf:"bytes,3,opt,name=label,proto3" json:"label,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConnectRemainingAccountsRequest) Reset() {
+	*x = ConnectRemainingAccountsRequest{}
+	mi := &file_api_proto_enclave_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConnectRemainingAccountsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConnectRemainingAccountsRequest) ProtoMessage() {}
+
+func (x *ConnectRemainingAccountsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_enclave_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConnectRemainingAccountsRequest.ProtoReflect.Descriptor instead.
+func (*ConnectRemainingAccountsRequest) Descriptor() ([]byte, []int) {
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ConnectRemainingAccountsRequest) GetUserUid() string {
+	if x != nil {
+		return x.UserUid
+	}
+	return ""
+}
+
+func (x *ConnectRemainingAccountsRequest) GetExchange() string {
+	if x != nil {
+		return x.Exchange
+	}
+	return ""
+}
+
+func (x *ConnectRemainingAccountsRequest) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+type ConnectRemainingAccountsResponse struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Success bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Error   string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	// Empty on success when every funded account is already connected.
+	Connections   []*CreatedConnection `protobuf:"bytes,3,rep,name=connections,proto3" json:"connections,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConnectRemainingAccountsResponse) Reset() {
+	*x = ConnectRemainingAccountsResponse{}
+	mi := &file_api_proto_enclave_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConnectRemainingAccountsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConnectRemainingAccountsResponse) ProtoMessage() {}
+
+func (x *ConnectRemainingAccountsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_enclave_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConnectRemainingAccountsResponse.ProtoReflect.Descriptor instead.
+func (*ConnectRemainingAccountsResponse) Descriptor() ([]byte, []int) {
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *ConnectRemainingAccountsResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *ConnectRemainingAccountsResponse) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *ConnectRemainingAccountsResponse) GetConnections() []*CreatedConnection {
+	if x != nil {
+		return x.Connections
+	}
+	return nil
+}
+
 // Health check request
 type HealthCheckRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1069,7 +1265,7 @@ type HealthCheckRequest struct {
 
 func (x *HealthCheckRequest) Reset() {
 	*x = HealthCheckRequest{}
-	mi := &file_api_proto_enclave_proto_msgTypes[11]
+	mi := &file_api_proto_enclave_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1081,7 +1277,7 @@ func (x *HealthCheckRequest) String() string {
 func (*HealthCheckRequest) ProtoMessage() {}
 
 func (x *HealthCheckRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[11]
+	mi := &file_api_proto_enclave_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1094,7 +1290,7 @@ func (x *HealthCheckRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthCheckRequest.ProtoReflect.Descriptor instead.
 func (*HealthCheckRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{11}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{14}
 }
 
 // Health check response
@@ -1110,7 +1306,7 @@ type HealthCheckResponse struct {
 
 func (x *HealthCheckResponse) Reset() {
 	*x = HealthCheckResponse{}
-	mi := &file_api_proto_enclave_proto_msgTypes[12]
+	mi := &file_api_proto_enclave_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1122,7 +1318,7 @@ func (x *HealthCheckResponse) String() string {
 func (*HealthCheckResponse) ProtoMessage() {}
 
 func (x *HealthCheckResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[12]
+	mi := &file_api_proto_enclave_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1135,7 +1331,7 @@ func (x *HealthCheckResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthCheckResponse.ProtoReflect.Descriptor instead.
 func (*HealthCheckResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{12}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *HealthCheckResponse) GetStatus() HealthCheckResponse_Status {
@@ -1179,7 +1375,7 @@ type PerformanceMetricsRequest struct {
 
 func (x *PerformanceMetricsRequest) Reset() {
 	*x = PerformanceMetricsRequest{}
-	mi := &file_api_proto_enclave_proto_msgTypes[13]
+	mi := &file_api_proto_enclave_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1191,7 +1387,7 @@ func (x *PerformanceMetricsRequest) String() string {
 func (*PerformanceMetricsRequest) ProtoMessage() {}
 
 func (x *PerformanceMetricsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[13]
+	mi := &file_api_proto_enclave_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1204,7 +1400,7 @@ func (x *PerformanceMetricsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PerformanceMetricsRequest.ProtoReflect.Descriptor instead.
 func (*PerformanceMetricsRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{13}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *PerformanceMetricsRequest) GetUserUid() string {
@@ -1267,7 +1463,7 @@ type PerformanceMetricsResponse struct {
 
 func (x *PerformanceMetricsResponse) Reset() {
 	*x = PerformanceMetricsResponse{}
-	mi := &file_api_proto_enclave_proto_msgTypes[14]
+	mi := &file_api_proto_enclave_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1279,7 +1475,7 @@ func (x *PerformanceMetricsResponse) String() string {
 func (*PerformanceMetricsResponse) ProtoMessage() {}
 
 func (x *PerformanceMetricsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[14]
+	mi := &file_api_proto_enclave_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1292,7 +1488,7 @@ func (x *PerformanceMetricsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PerformanceMetricsResponse.ProtoReflect.Descriptor instead.
 func (*PerformanceMetricsResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{14}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *PerformanceMetricsResponse) GetSharpeRatio() float64 {
@@ -1433,7 +1629,7 @@ type ReportRequest struct {
 
 func (x *ReportRequest) Reset() {
 	*x = ReportRequest{}
-	mi := &file_api_proto_enclave_proto_msgTypes[15]
+	mi := &file_api_proto_enclave_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1445,7 +1641,7 @@ func (x *ReportRequest) String() string {
 func (*ReportRequest) ProtoMessage() {}
 
 func (x *ReportRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[15]
+	mi := &file_api_proto_enclave_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1458,7 +1654,7 @@ func (x *ReportRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportRequest.ProtoReflect.Descriptor instead.
 func (*ReportRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{15}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ReportRequest) GetUserUid() string {
@@ -1621,7 +1817,7 @@ type SignedReportResponse struct {
 
 func (x *SignedReportResponse) Reset() {
 	*x = SignedReportResponse{}
-	mi := &file_api_proto_enclave_proto_msgTypes[16]
+	mi := &file_api_proto_enclave_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1633,7 +1829,7 @@ func (x *SignedReportResponse) String() string {
 func (*SignedReportResponse) ProtoMessage() {}
 
 func (x *SignedReportResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[16]
+	mi := &file_api_proto_enclave_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1646,7 +1842,7 @@ func (x *SignedReportResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SignedReportResponse.ProtoReflect.Descriptor instead.
 func (*SignedReportResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{16}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *SignedReportResponse) GetSuccess() bool {
@@ -2012,7 +2208,7 @@ type ExchangeInfo struct {
 
 func (x *ExchangeInfo) Reset() {
 	*x = ExchangeInfo{}
-	mi := &file_api_proto_enclave_proto_msgTypes[17]
+	mi := &file_api_proto_enclave_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2024,7 +2220,7 @@ func (x *ExchangeInfo) String() string {
 func (*ExchangeInfo) ProtoMessage() {}
 
 func (x *ExchangeInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[17]
+	mi := &file_api_proto_enclave_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2037,7 +2233,7 @@ func (x *ExchangeInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExchangeInfo.ProtoReflect.Descriptor instead.
 func (*ExchangeInfo) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{17}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *ExchangeInfo) GetName() string {
@@ -2091,7 +2287,7 @@ type DailyReturnData struct {
 
 func (x *DailyReturnData) Reset() {
 	*x = DailyReturnData{}
-	mi := &file_api_proto_enclave_proto_msgTypes[18]
+	mi := &file_api_proto_enclave_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2103,7 +2299,7 @@ func (x *DailyReturnData) String() string {
 func (*DailyReturnData) ProtoMessage() {}
 
 func (x *DailyReturnData) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[18]
+	mi := &file_api_proto_enclave_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2116,7 +2312,7 @@ func (x *DailyReturnData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DailyReturnData.ProtoReflect.Descriptor instead.
 func (*DailyReturnData) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{18}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *DailyReturnData) GetDate() string {
@@ -2217,7 +2413,7 @@ type MonthlyReturnData struct {
 
 func (x *MonthlyReturnData) Reset() {
 	*x = MonthlyReturnData{}
-	mi := &file_api_proto_enclave_proto_msgTypes[19]
+	mi := &file_api_proto_enclave_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2229,7 +2425,7 @@ func (x *MonthlyReturnData) String() string {
 func (*MonthlyReturnData) ProtoMessage() {}
 
 func (x *MonthlyReturnData) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[19]
+	mi := &file_api_proto_enclave_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2242,7 +2438,7 @@ func (x *MonthlyReturnData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MonthlyReturnData.ProtoReflect.Descriptor instead.
 func (*MonthlyReturnData) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{19}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *MonthlyReturnData) GetDate() string {
@@ -2294,7 +2490,7 @@ type DrawdownPeriodData struct {
 
 func (x *DrawdownPeriodData) Reset() {
 	*x = DrawdownPeriodData{}
-	mi := &file_api_proto_enclave_proto_msgTypes[20]
+	mi := &file_api_proto_enclave_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2306,7 +2502,7 @@ func (x *DrawdownPeriodData) String() string {
 func (*DrawdownPeriodData) ProtoMessage() {}
 
 func (x *DrawdownPeriodData) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[20]
+	mi := &file_api_proto_enclave_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2319,7 +2515,7 @@ func (x *DrawdownPeriodData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DrawdownPeriodData.ProtoReflect.Descriptor instead.
 func (*DrawdownPeriodData) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{20}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *DrawdownPeriodData) GetStartDate() string {
@@ -2369,7 +2565,7 @@ type VerifySignatureRequest struct {
 
 func (x *VerifySignatureRequest) Reset() {
 	*x = VerifySignatureRequest{}
-	mi := &file_api_proto_enclave_proto_msgTypes[21]
+	mi := &file_api_proto_enclave_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2381,7 +2577,7 @@ func (x *VerifySignatureRequest) String() string {
 func (*VerifySignatureRequest) ProtoMessage() {}
 
 func (x *VerifySignatureRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[21]
+	mi := &file_api_proto_enclave_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2394,7 +2590,7 @@ func (x *VerifySignatureRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifySignatureRequest.ProtoReflect.Descriptor instead.
 func (*VerifySignatureRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{21}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *VerifySignatureRequest) GetReportHash() string {
@@ -2429,7 +2625,7 @@ type VerifySignatureResponse struct {
 
 func (x *VerifySignatureResponse) Reset() {
 	*x = VerifySignatureResponse{}
-	mi := &file_api_proto_enclave_proto_msgTypes[22]
+	mi := &file_api_proto_enclave_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2441,7 +2637,7 @@ func (x *VerifySignatureResponse) String() string {
 func (*VerifySignatureResponse) ProtoMessage() {}
 
 func (x *VerifySignatureResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[22]
+	mi := &file_api_proto_enclave_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2454,7 +2650,7 @@ func (x *VerifySignatureResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifySignatureResponse.ProtoReflect.Descriptor instead.
 func (*VerifySignatureResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{22}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *VerifySignatureResponse) GetValid() bool {
@@ -2480,7 +2676,7 @@ type ConnectionOwnershipRequest struct {
 
 func (x *ConnectionOwnershipRequest) Reset() {
 	*x = ConnectionOwnershipRequest{}
-	mi := &file_api_proto_enclave_proto_msgTypes[23]
+	mi := &file_api_proto_enclave_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2492,7 +2688,7 @@ func (x *ConnectionOwnershipRequest) String() string {
 func (*ConnectionOwnershipRequest) ProtoMessage() {}
 
 func (x *ConnectionOwnershipRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[23]
+	mi := &file_api_proto_enclave_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2505,7 +2701,7 @@ func (x *ConnectionOwnershipRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConnectionOwnershipRequest.ProtoReflect.Descriptor instead.
 func (*ConnectionOwnershipRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{23}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *ConnectionOwnershipRequest) GetUserUid() string {
@@ -2529,7 +2725,7 @@ type ConnectionOwnership struct {
 
 func (x *ConnectionOwnership) Reset() {
 	*x = ConnectionOwnership{}
-	mi := &file_api_proto_enclave_proto_msgTypes[24]
+	mi := &file_api_proto_enclave_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2541,7 +2737,7 @@ func (x *ConnectionOwnership) String() string {
 func (*ConnectionOwnership) ProtoMessage() {}
 
 func (x *ConnectionOwnership) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[24]
+	mi := &file_api_proto_enclave_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2554,7 +2750,7 @@ func (x *ConnectionOwnership) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConnectionOwnership.ProtoReflect.Descriptor instead.
 func (*ConnectionOwnership) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{24}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ConnectionOwnership) GetExchange() string {
@@ -2611,7 +2807,7 @@ type ConnectionOwnershipResponse struct {
 
 func (x *ConnectionOwnershipResponse) Reset() {
 	*x = ConnectionOwnershipResponse{}
-	mi := &file_api_proto_enclave_proto_msgTypes[25]
+	mi := &file_api_proto_enclave_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2623,7 +2819,7 @@ func (x *ConnectionOwnershipResponse) String() string {
 func (*ConnectionOwnershipResponse) ProtoMessage() {}
 
 func (x *ConnectionOwnershipResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[25]
+	mi := &file_api_proto_enclave_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2636,7 +2832,7 @@ func (x *ConnectionOwnershipResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConnectionOwnershipResponse.ProtoReflect.Descriptor instead.
 func (*ConnectionOwnershipResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{25}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *ConnectionOwnershipResponse) GetSuccess() bool {
@@ -2679,7 +2875,7 @@ type OwnershipChallengeRequest struct {
 
 func (x *OwnershipChallengeRequest) Reset() {
 	*x = OwnershipChallengeRequest{}
-	mi := &file_api_proto_enclave_proto_msgTypes[26]
+	mi := &file_api_proto_enclave_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2691,7 +2887,7 @@ func (x *OwnershipChallengeRequest) String() string {
 func (*OwnershipChallengeRequest) ProtoMessage() {}
 
 func (x *OwnershipChallengeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[26]
+	mi := &file_api_proto_enclave_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2704,7 +2900,7 @@ func (x *OwnershipChallengeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OwnershipChallengeRequest.ProtoReflect.Descriptor instead.
 func (*OwnershipChallengeRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{26}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *OwnershipChallengeRequest) GetUserUid() string {
@@ -2748,7 +2944,7 @@ type OwnershipChallengeResponse struct {
 
 func (x *OwnershipChallengeResponse) Reset() {
 	*x = OwnershipChallengeResponse{}
-	mi := &file_api_proto_enclave_proto_msgTypes[27]
+	mi := &file_api_proto_enclave_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2760,7 +2956,7 @@ func (x *OwnershipChallengeResponse) String() string {
 func (*OwnershipChallengeResponse) ProtoMessage() {}
 
 func (x *OwnershipChallengeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[27]
+	mi := &file_api_proto_enclave_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2773,7 +2969,7 @@ func (x *OwnershipChallengeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OwnershipChallengeResponse.ProtoReflect.Descriptor instead.
 func (*OwnershipChallengeResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{27}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *OwnershipChallengeResponse) GetSuccess() bool {
@@ -2824,7 +3020,7 @@ type OwnershipProofRequest struct {
 
 func (x *OwnershipProofRequest) Reset() {
 	*x = OwnershipProofRequest{}
-	mi := &file_api_proto_enclave_proto_msgTypes[28]
+	mi := &file_api_proto_enclave_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2836,7 +3032,7 @@ func (x *OwnershipProofRequest) String() string {
 func (*OwnershipProofRequest) ProtoMessage() {}
 
 func (x *OwnershipProofRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[28]
+	mi := &file_api_proto_enclave_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2849,7 +3045,7 @@ func (x *OwnershipProofRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OwnershipProofRequest.ProtoReflect.Descriptor instead.
 func (*OwnershipProofRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{28}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *OwnershipProofRequest) GetUserUid() string {
@@ -2899,7 +3095,7 @@ type OwnershipProofResponse struct {
 
 func (x *OwnershipProofResponse) Reset() {
 	*x = OwnershipProofResponse{}
-	mi := &file_api_proto_enclave_proto_msgTypes[29]
+	mi := &file_api_proto_enclave_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2911,7 +3107,7 @@ func (x *OwnershipProofResponse) String() string {
 func (*OwnershipProofResponse) ProtoMessage() {}
 
 func (x *OwnershipProofResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[29]
+	mi := &file_api_proto_enclave_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2924,7 +3120,7 @@ func (x *OwnershipProofResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OwnershipProofResponse.ProtoReflect.Descriptor instead.
 func (*OwnershipProofResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_enclave_proto_rawDescGZIP(), []int{29}
+	return file_api_proto_enclave_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *OwnershipProofResponse) GetSuccess() bool {
@@ -2966,7 +3162,7 @@ type SyncJobResponse_Snapshot struct {
 
 func (x *SyncJobResponse_Snapshot) Reset() {
 	*x = SyncJobResponse_Snapshot{}
-	mi := &file_api_proto_enclave_proto_msgTypes[30]
+	mi := &file_api_proto_enclave_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2978,7 +3174,7 @@ func (x *SyncJobResponse_Snapshot) String() string {
 func (*SyncJobResponse_Snapshot) ProtoMessage() {}
 
 func (x *SyncJobResponse_Snapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_enclave_proto_msgTypes[30]
+	mi := &file_api_proto_enclave_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3094,7 +3290,7 @@ const file_api_proto_enclave_proto_rawDesc = "" +
 	"\vlong_volume\x18\t \x01(\x01R\n" +
 	"longVolume\x12!\n" +
 	"\fshort_volume\x18\n" +
-	" \x01(\x01R\vshortVolume\"\xbe\x02\n" +
+	" \x01(\x01R\vshortVolume\"\xe1\x02\n" +
 	"\x1bCreateUserConnectionRequest\x12\x19\n" +
 	"\buser_uid\x18\x01 \x01(\tR\auserUid\x12\x1a\n" +
 	"\bexchange\x18\x02 \x01(\tR\bexchange\x12\x14\n" +
@@ -3107,13 +3303,27 @@ const file_api_proto_enclave_proto_rawDesc = "" +
 	"passphrase\x12.\n" +
 	"\x13exclude_from_report\x18\a \x01(\bR\x11excludeFromReport\x12'\n" +
 	"\x0frebuild_history\x18\b \x01(\bR\x0erebuildHistory\x12!\n" +
-	"\frebuild_from\x18\t \x01(\tR\vrebuildFrom\"\xc8\x01\n" +
+	"\frebuild_from\x18\t \x01(\tR\vrebuildFrom\x12!\n" +
+	"\fall_accounts\x18\n" +
+	" \x01(\bR\vallAccounts\"e\n" +
+	"\x11CreatedConnection\x12\x14\n" +
+	"\x05label\x18\x01 \x01(\tR\x05label\x12:\n" +
+	"\x19rebuild_history_requested\x18\x02 \x01(\bR\x17rebuildHistoryRequested\"\x86\x02\n" +
 	"\x1cCreateUserConnectionResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x19\n" +
 	"\buser_uid\x18\x02 \x01(\tR\auserUid\x12\x14\n" +
 	"\x05error\x18\x03 \x01(\tR\x05error\x12?\n" +
-	"\x19rebuild_history_requested\x18\x04 \x01(\bH\x00R\x17rebuildHistoryRequested\x88\x01\x01B\x1c\n" +
-	"\x1a_rebuild_history_requested\"\x14\n" +
+	"\x19rebuild_history_requested\x18\x04 \x01(\bH\x00R\x17rebuildHistoryRequested\x88\x01\x01\x12<\n" +
+	"\vconnections\x18\x05 \x03(\v2\x1a.enclave.CreatedConnectionR\vconnectionsB\x1c\n" +
+	"\x1a_rebuild_history_requested\"n\n" +
+	"\x1fConnectRemainingAccountsRequest\x12\x19\n" +
+	"\buser_uid\x18\x01 \x01(\tR\auserUid\x12\x1a\n" +
+	"\bexchange\x18\x02 \x01(\tR\bexchange\x12\x14\n" +
+	"\x05label\x18\x03 \x01(\tR\x05label\"\x90\x01\n" +
+	" ConnectRemainingAccountsResponse\x12\x18\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\x12<\n" +
+	"\vconnections\x18\x03 \x03(\v2\x1a.enclave.CreatedConnectionR\vconnections\"\x14\n" +
 	"\x12HealthCheckRequest\"\xc4\x01\n" +
 	"\x13HealthCheckResponse\x12;\n" +
 	"\x06status\x18\x01 \x01(\x0e2#.enclave.HealthCheckResponse.StatusR\x06status\x12\x18\n" +
@@ -3313,12 +3523,13 @@ const file_api_proto_enclave_proto_rawDesc = "" +
 	"\x04code\x18\x03 \x01(\tR\x04code\x12<\n" +
 	"\n" +
 	"connection\x18\x04 \x01(\v2\x1c.enclave.ConnectionOwnershipR\n" +
-	"connection2\xf7\a\n" +
+	"connection2\xe8\b\n" +
 	"\x0eEnclaveService\x12C\n" +
 	"\x0eProcessSyncJob\x12\x17.enclave.SyncJobRequest\x1a\x18.enclave.SyncJobResponse\x12]\n" +
 	"\x14GetAggregatedMetrics\x12!.enclave.AggregatedMetricsRequest\x1a\".enclave.AggregatedMetricsResponse\x12`\n" +
 	"\x15GetSnapshotTimeSeries\x12\".enclave.SnapshotTimeSeriesRequest\x1a#.enclave.SnapshotTimeSeriesResponse\x12c\n" +
-	"\x14CreateUserConnection\x12$.enclave.CreateUserConnectionRequest\x1a%.enclave.CreateUserConnectionResponse\x12`\n" +
+	"\x14CreateUserConnection\x12$.enclave.CreateUserConnectionRequest\x1a%.enclave.CreateUserConnectionResponse\x12o\n" +
+	"\x18ConnectRemainingAccounts\x12(.enclave.ConnectRemainingAccountsRequest\x1a).enclave.ConnectRemainingAccountsResponse\x12`\n" +
 	"\x15GetPerformanceMetrics\x12\".enclave.PerformanceMetricsRequest\x1a#.enclave.PerformanceMetricsResponse\x12H\n" +
 	"\vHealthCheck\x12\x1b.enclave.HealthCheckRequest\x1a\x1c.enclave.HealthCheckResponse\x12M\n" +
 	"\x14GenerateSignedReport\x12\x16.enclave.ReportRequest\x1a\x1d.enclave.SignedReportResponse\x12Z\n" +
@@ -3340,45 +3551,48 @@ func file_api_proto_enclave_proto_rawDescGZIP() []byte {
 }
 
 var file_api_proto_enclave_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_api_proto_enclave_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
+var file_api_proto_enclave_proto_msgTypes = make([]protoimpl.MessageInfo, 34)
 var file_api_proto_enclave_proto_goTypes = []any{
-	(SyncJobRequest_SyncType)(0),         // 0: enclave.SyncJobRequest.SyncType
-	(HealthCheckResponse_Status)(0),      // 1: enclave.HealthCheckResponse.Status
-	(*SyncJobRequest)(nil),               // 2: enclave.SyncJobRequest
-	(*SyncJobResponse)(nil),              // 3: enclave.SyncJobResponse
-	(*AggregatedMetricsRequest)(nil),     // 4: enclave.AggregatedMetricsRequest
-	(*AggregatedMetricsResponse)(nil),    // 5: enclave.AggregatedMetricsResponse
-	(*SnapshotTimeSeriesRequest)(nil),    // 6: enclave.SnapshotTimeSeriesRequest
-	(*SnapshotTimeSeriesResponse)(nil),   // 7: enclave.SnapshotTimeSeriesResponse
-	(*DailySnapshot)(nil),                // 8: enclave.DailySnapshot
-	(*MarketBreakdown)(nil),              // 9: enclave.MarketBreakdown
-	(*MarketMetrics)(nil),                // 10: enclave.MarketMetrics
-	(*CreateUserConnectionRequest)(nil),  // 11: enclave.CreateUserConnectionRequest
-	(*CreateUserConnectionResponse)(nil), // 12: enclave.CreateUserConnectionResponse
-	(*HealthCheckRequest)(nil),           // 13: enclave.HealthCheckRequest
-	(*HealthCheckResponse)(nil),          // 14: enclave.HealthCheckResponse
-	(*PerformanceMetricsRequest)(nil),    // 15: enclave.PerformanceMetricsRequest
-	(*PerformanceMetricsResponse)(nil),   // 16: enclave.PerformanceMetricsResponse
-	(*ReportRequest)(nil),                // 17: enclave.ReportRequest
-	(*SignedReportResponse)(nil),         // 18: enclave.SignedReportResponse
-	(*ExchangeInfo)(nil),                 // 19: enclave.ExchangeInfo
-	(*DailyReturnData)(nil),              // 20: enclave.DailyReturnData
-	(*MonthlyReturnData)(nil),            // 21: enclave.MonthlyReturnData
-	(*DrawdownPeriodData)(nil),           // 22: enclave.DrawdownPeriodData
-	(*VerifySignatureRequest)(nil),       // 23: enclave.VerifySignatureRequest
-	(*VerifySignatureResponse)(nil),      // 24: enclave.VerifySignatureResponse
-	(*ConnectionOwnershipRequest)(nil),   // 25: enclave.ConnectionOwnershipRequest
-	(*ConnectionOwnership)(nil),          // 26: enclave.ConnectionOwnership
-	(*ConnectionOwnershipResponse)(nil),  // 27: enclave.ConnectionOwnershipResponse
-	(*OwnershipChallengeRequest)(nil),    // 28: enclave.OwnershipChallengeRequest
-	(*OwnershipChallengeResponse)(nil),   // 29: enclave.OwnershipChallengeResponse
-	(*OwnershipProofRequest)(nil),        // 30: enclave.OwnershipProofRequest
-	(*OwnershipProofResponse)(nil),       // 31: enclave.OwnershipProofResponse
-	(*SyncJobResponse_Snapshot)(nil),     // 32: enclave.SyncJobResponse.Snapshot
+	(SyncJobRequest_SyncType)(0),             // 0: enclave.SyncJobRequest.SyncType
+	(HealthCheckResponse_Status)(0),          // 1: enclave.HealthCheckResponse.Status
+	(*SyncJobRequest)(nil),                   // 2: enclave.SyncJobRequest
+	(*SyncJobResponse)(nil),                  // 3: enclave.SyncJobResponse
+	(*AggregatedMetricsRequest)(nil),         // 4: enclave.AggregatedMetricsRequest
+	(*AggregatedMetricsResponse)(nil),        // 5: enclave.AggregatedMetricsResponse
+	(*SnapshotTimeSeriesRequest)(nil),        // 6: enclave.SnapshotTimeSeriesRequest
+	(*SnapshotTimeSeriesResponse)(nil),       // 7: enclave.SnapshotTimeSeriesResponse
+	(*DailySnapshot)(nil),                    // 8: enclave.DailySnapshot
+	(*MarketBreakdown)(nil),                  // 9: enclave.MarketBreakdown
+	(*MarketMetrics)(nil),                    // 10: enclave.MarketMetrics
+	(*CreateUserConnectionRequest)(nil),      // 11: enclave.CreateUserConnectionRequest
+	(*CreatedConnection)(nil),                // 12: enclave.CreatedConnection
+	(*CreateUserConnectionResponse)(nil),     // 13: enclave.CreateUserConnectionResponse
+	(*ConnectRemainingAccountsRequest)(nil),  // 14: enclave.ConnectRemainingAccountsRequest
+	(*ConnectRemainingAccountsResponse)(nil), // 15: enclave.ConnectRemainingAccountsResponse
+	(*HealthCheckRequest)(nil),               // 16: enclave.HealthCheckRequest
+	(*HealthCheckResponse)(nil),              // 17: enclave.HealthCheckResponse
+	(*PerformanceMetricsRequest)(nil),        // 18: enclave.PerformanceMetricsRequest
+	(*PerformanceMetricsResponse)(nil),       // 19: enclave.PerformanceMetricsResponse
+	(*ReportRequest)(nil),                    // 20: enclave.ReportRequest
+	(*SignedReportResponse)(nil),             // 21: enclave.SignedReportResponse
+	(*ExchangeInfo)(nil),                     // 22: enclave.ExchangeInfo
+	(*DailyReturnData)(nil),                  // 23: enclave.DailyReturnData
+	(*MonthlyReturnData)(nil),                // 24: enclave.MonthlyReturnData
+	(*DrawdownPeriodData)(nil),               // 25: enclave.DrawdownPeriodData
+	(*VerifySignatureRequest)(nil),           // 26: enclave.VerifySignatureRequest
+	(*VerifySignatureResponse)(nil),          // 27: enclave.VerifySignatureResponse
+	(*ConnectionOwnershipRequest)(nil),       // 28: enclave.ConnectionOwnershipRequest
+	(*ConnectionOwnership)(nil),              // 29: enclave.ConnectionOwnership
+	(*ConnectionOwnershipResponse)(nil),      // 30: enclave.ConnectionOwnershipResponse
+	(*OwnershipChallengeRequest)(nil),        // 31: enclave.OwnershipChallengeRequest
+	(*OwnershipChallengeResponse)(nil),       // 32: enclave.OwnershipChallengeResponse
+	(*OwnershipProofRequest)(nil),            // 33: enclave.OwnershipProofRequest
+	(*OwnershipProofResponse)(nil),           // 34: enclave.OwnershipProofResponse
+	(*SyncJobResponse_Snapshot)(nil),         // 35: enclave.SyncJobResponse.Snapshot
 }
 var file_api_proto_enclave_proto_depIdxs = []int32{
 	0,  // 0: enclave.SyncJobRequest.type:type_name -> enclave.SyncJobRequest.SyncType
-	32, // 1: enclave.SyncJobResponse.latest_snapshot:type_name -> enclave.SyncJobResponse.Snapshot
+	35, // 1: enclave.SyncJobResponse.latest_snapshot:type_name -> enclave.SyncJobResponse.Snapshot
 	8,  // 2: enclave.SnapshotTimeSeriesResponse.snapshots:type_name -> enclave.DailySnapshot
 	9,  // 3: enclave.DailySnapshot.breakdown:type_name -> enclave.MarketBreakdown
 	10, // 4: enclave.MarketBreakdown.global:type_name -> enclave.MarketMetrics
@@ -3390,40 +3604,44 @@ var file_api_proto_enclave_proto_depIdxs = []int32{
 	10, // 10: enclave.MarketBreakdown.forex:type_name -> enclave.MarketMetrics
 	10, // 11: enclave.MarketBreakdown.commodities:type_name -> enclave.MarketMetrics
 	10, // 12: enclave.MarketBreakdown.options:type_name -> enclave.MarketMetrics
-	1,  // 13: enclave.HealthCheckResponse.status:type_name -> enclave.HealthCheckResponse.Status
-	22, // 14: enclave.SignedReportResponse.drawdown_periods:type_name -> enclave.DrawdownPeriodData
-	20, // 15: enclave.SignedReportResponse.daily_returns:type_name -> enclave.DailyReturnData
-	21, // 16: enclave.SignedReportResponse.monthly_returns:type_name -> enclave.MonthlyReturnData
-	19, // 17: enclave.SignedReportResponse.exchange_details:type_name -> enclave.ExchangeInfo
-	26, // 18: enclave.ConnectionOwnershipResponse.connections:type_name -> enclave.ConnectionOwnership
-	26, // 19: enclave.OwnershipProofResponse.connection:type_name -> enclave.ConnectionOwnership
-	2,  // 20: enclave.EnclaveService.ProcessSyncJob:input_type -> enclave.SyncJobRequest
-	4,  // 21: enclave.EnclaveService.GetAggregatedMetrics:input_type -> enclave.AggregatedMetricsRequest
-	6,  // 22: enclave.EnclaveService.GetSnapshotTimeSeries:input_type -> enclave.SnapshotTimeSeriesRequest
-	11, // 23: enclave.EnclaveService.CreateUserConnection:input_type -> enclave.CreateUserConnectionRequest
-	15, // 24: enclave.EnclaveService.GetPerformanceMetrics:input_type -> enclave.PerformanceMetricsRequest
-	13, // 25: enclave.EnclaveService.HealthCheck:input_type -> enclave.HealthCheckRequest
-	17, // 26: enclave.EnclaveService.GenerateSignedReport:input_type -> enclave.ReportRequest
-	23, // 27: enclave.EnclaveService.VerifyReportSignature:input_type -> enclave.VerifySignatureRequest
-	25, // 28: enclave.EnclaveService.ListConnectionOwnership:input_type -> enclave.ConnectionOwnershipRequest
-	28, // 29: enclave.EnclaveService.RequestOwnershipChallenge:input_type -> enclave.OwnershipChallengeRequest
-	30, // 30: enclave.EnclaveService.SubmitOwnershipProof:input_type -> enclave.OwnershipProofRequest
-	3,  // 31: enclave.EnclaveService.ProcessSyncJob:output_type -> enclave.SyncJobResponse
-	5,  // 32: enclave.EnclaveService.GetAggregatedMetrics:output_type -> enclave.AggregatedMetricsResponse
-	7,  // 33: enclave.EnclaveService.GetSnapshotTimeSeries:output_type -> enclave.SnapshotTimeSeriesResponse
-	12, // 34: enclave.EnclaveService.CreateUserConnection:output_type -> enclave.CreateUserConnectionResponse
-	16, // 35: enclave.EnclaveService.GetPerformanceMetrics:output_type -> enclave.PerformanceMetricsResponse
-	14, // 36: enclave.EnclaveService.HealthCheck:output_type -> enclave.HealthCheckResponse
-	18, // 37: enclave.EnclaveService.GenerateSignedReport:output_type -> enclave.SignedReportResponse
-	24, // 38: enclave.EnclaveService.VerifyReportSignature:output_type -> enclave.VerifySignatureResponse
-	27, // 39: enclave.EnclaveService.ListConnectionOwnership:output_type -> enclave.ConnectionOwnershipResponse
-	29, // 40: enclave.EnclaveService.RequestOwnershipChallenge:output_type -> enclave.OwnershipChallengeResponse
-	31, // 41: enclave.EnclaveService.SubmitOwnershipProof:output_type -> enclave.OwnershipProofResponse
-	31, // [31:42] is the sub-list for method output_type
-	20, // [20:31] is the sub-list for method input_type
-	20, // [20:20] is the sub-list for extension type_name
-	20, // [20:20] is the sub-list for extension extendee
-	0,  // [0:20] is the sub-list for field type_name
+	12, // 13: enclave.CreateUserConnectionResponse.connections:type_name -> enclave.CreatedConnection
+	12, // 14: enclave.ConnectRemainingAccountsResponse.connections:type_name -> enclave.CreatedConnection
+	1,  // 15: enclave.HealthCheckResponse.status:type_name -> enclave.HealthCheckResponse.Status
+	25, // 16: enclave.SignedReportResponse.drawdown_periods:type_name -> enclave.DrawdownPeriodData
+	23, // 17: enclave.SignedReportResponse.daily_returns:type_name -> enclave.DailyReturnData
+	24, // 18: enclave.SignedReportResponse.monthly_returns:type_name -> enclave.MonthlyReturnData
+	22, // 19: enclave.SignedReportResponse.exchange_details:type_name -> enclave.ExchangeInfo
+	29, // 20: enclave.ConnectionOwnershipResponse.connections:type_name -> enclave.ConnectionOwnership
+	29, // 21: enclave.OwnershipProofResponse.connection:type_name -> enclave.ConnectionOwnership
+	2,  // 22: enclave.EnclaveService.ProcessSyncJob:input_type -> enclave.SyncJobRequest
+	4,  // 23: enclave.EnclaveService.GetAggregatedMetrics:input_type -> enclave.AggregatedMetricsRequest
+	6,  // 24: enclave.EnclaveService.GetSnapshotTimeSeries:input_type -> enclave.SnapshotTimeSeriesRequest
+	11, // 25: enclave.EnclaveService.CreateUserConnection:input_type -> enclave.CreateUserConnectionRequest
+	14, // 26: enclave.EnclaveService.ConnectRemainingAccounts:input_type -> enclave.ConnectRemainingAccountsRequest
+	18, // 27: enclave.EnclaveService.GetPerformanceMetrics:input_type -> enclave.PerformanceMetricsRequest
+	16, // 28: enclave.EnclaveService.HealthCheck:input_type -> enclave.HealthCheckRequest
+	20, // 29: enclave.EnclaveService.GenerateSignedReport:input_type -> enclave.ReportRequest
+	26, // 30: enclave.EnclaveService.VerifyReportSignature:input_type -> enclave.VerifySignatureRequest
+	28, // 31: enclave.EnclaveService.ListConnectionOwnership:input_type -> enclave.ConnectionOwnershipRequest
+	31, // 32: enclave.EnclaveService.RequestOwnershipChallenge:input_type -> enclave.OwnershipChallengeRequest
+	33, // 33: enclave.EnclaveService.SubmitOwnershipProof:input_type -> enclave.OwnershipProofRequest
+	3,  // 34: enclave.EnclaveService.ProcessSyncJob:output_type -> enclave.SyncJobResponse
+	5,  // 35: enclave.EnclaveService.GetAggregatedMetrics:output_type -> enclave.AggregatedMetricsResponse
+	7,  // 36: enclave.EnclaveService.GetSnapshotTimeSeries:output_type -> enclave.SnapshotTimeSeriesResponse
+	13, // 37: enclave.EnclaveService.CreateUserConnection:output_type -> enclave.CreateUserConnectionResponse
+	15, // 38: enclave.EnclaveService.ConnectRemainingAccounts:output_type -> enclave.ConnectRemainingAccountsResponse
+	19, // 39: enclave.EnclaveService.GetPerformanceMetrics:output_type -> enclave.PerformanceMetricsResponse
+	17, // 40: enclave.EnclaveService.HealthCheck:output_type -> enclave.HealthCheckResponse
+	21, // 41: enclave.EnclaveService.GenerateSignedReport:output_type -> enclave.SignedReportResponse
+	27, // 42: enclave.EnclaveService.VerifyReportSignature:output_type -> enclave.VerifySignatureResponse
+	30, // 43: enclave.EnclaveService.ListConnectionOwnership:output_type -> enclave.ConnectionOwnershipResponse
+	32, // 44: enclave.EnclaveService.RequestOwnershipChallenge:output_type -> enclave.OwnershipChallengeResponse
+	34, // 45: enclave.EnclaveService.SubmitOwnershipProof:output_type -> enclave.OwnershipProofResponse
+	34, // [34:46] is the sub-list for method output_type
+	22, // [22:34] is the sub-list for method input_type
+	22, // [22:22] is the sub-list for extension type_name
+	22, // [22:22] is the sub-list for extension extendee
+	0,  // [0:22] is the sub-list for field type_name
 }
 
 func init() { file_api_proto_enclave_proto_init() }
@@ -3431,15 +3649,15 @@ func file_api_proto_enclave_proto_init() {
 	if File_api_proto_enclave_proto != nil {
 		return
 	}
-	file_api_proto_enclave_proto_msgTypes[10].OneofWrappers = []any{}
-	file_api_proto_enclave_proto_msgTypes[18].OneofWrappers = []any{}
+	file_api_proto_enclave_proto_msgTypes[11].OneofWrappers = []any{}
+	file_api_proto_enclave_proto_msgTypes[21].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_proto_enclave_proto_rawDesc), len(file_api_proto_enclave_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   31,
+			NumMessages:   34,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

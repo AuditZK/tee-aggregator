@@ -318,6 +318,10 @@ type IBKR struct {
 	// accountChooser names, among the accounts a statement carries, the one
 	// the connection is held to.
 	accountChooser func(granted []string) (string, error)
+	// measuredElsewhere tells whether another connection of the user measures
+	// an account; statementAccounts are all those of the last daily statement.
+	measuredElsewhere func(account string) (bool, error)
+	statementAccounts []StatementAccount
 
 	// Cached from last GetBalance call (avoids extra Flex requests)
 	cachedBreakdown []*MarketBalance
@@ -1045,16 +1049,36 @@ func (i *IBKR) fetchPeriodStatement(ctx context.Context, from, to time.Time) ([]
 	if _, _, ok := statementPeriod(from, to); !ok {
 		return nil, ErrStatementUnavailable
 	}
-	if err := claimFlexTokenWaiting(ctx, i.token); err != nil {
+	key := "period:" + i.token + ":" + i.queryID + ":" + from.Format("20060102") + ":" + to.Format("20060102")
+	if report, ok := flexPeriods.get(key, time.Now()); ok {
+		return report, nil
+	}
+	v, err, _ := flexSingleflight.Do(key, func() (any, error) {
+		if report, ok := flexPeriods.get(key, time.Now()); ok {
+			return report, nil
+		}
+		if err := claimFlexTokenWaiting(ctx, i.token); err != nil {
+			return nil, err
+		}
+		report, err := i.requestStatement(ctx, from, to)
+		noteFlexOutcome(i.token, time.Now(), err)
+		if err != nil {
+			return nil, err
+		}
+		if carriesSeveralAccounts(report) {
+			flexPeriods.put(key, report, time.Now())
+		}
+		return report, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	report, err := i.requestStatement(ctx, from, to)
-	noteFlexOutcome(i.token, time.Now(), err)
-	return report, err
+	report, _ := v.([]byte)
+	return report, nil
 }
 
 // GetHistoricalSnapshotsForPeriod is GetHistoricalSnapshots over [from, to],
-// any year back, uncached.
+// any year back.
 func (i *IBKR) GetHistoricalSnapshotsForPeriod(ctx context.Context, from, to time.Time) ([]*HistoricalSnapshot, error) {
 	report, err := i.fetchPeriodStatement(ctx, from, to)
 	if err != nil {

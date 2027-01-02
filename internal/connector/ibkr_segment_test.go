@@ -37,7 +37,7 @@ func segmentReport() []byte {
 }
 
 func TestNarrowFlexStatement_SegmentIsConsolidated(t *testing.T) {
-	n, err := narrowFlexStatement(segmentReport(), nil)
+	n, err := narrowFlexStatement(segmentReport(), nil, nil)
 	if err != nil {
 		t.Fatalf("narrow: %v", err)
 	}
@@ -102,7 +102,7 @@ func TestNarrowFlexStatement_SegmentSkippingADayKeepsItsBalance(t *testing.T) {
 		dailyBlock("U0000001", "20260602", "20260601", "1000", "1010", cashReport("0")),
 		dailyBlock("U0000001F", "20260601", "20260529", "300", "300", cashReport("0")),
 	)
-	n, err := narrowFlexStatement(report, nil)
+	n, err := narrowFlexStatement(report, nil, nil)
 	if err != nil {
 		t.Fatalf("narrow: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestNarrowFlexStatement_PairWeighsAsOneAgainstAnotherAccount(t *testing.T) 
 		dailyBlock("U0000001F", "20260601", "20260529", "600", "600", cashReport("0")),
 		dailyBlock("U0000002", "20260601", "20260529", "1000", "1000", cashReport("0")),
 	)
-	n, err := narrowFlexStatement(report, nil)
+	n, err := narrowFlexStatement(report, nil, nil)
 	if err != nil {
 		t.Fatalf("narrow: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestNarrowFlexStatement_PairWeighsAsOneAgainstAnotherAccount(t *testing.T) 
 }
 
 func TestNarrowFlexStatement_MasterAndSubAccountAreNotSegments(t *testing.T) {
-	n, err := narrowFlexStatement([]byte(multiAccountReport), nil)
+	n, err := narrowFlexStatement([]byte(multiAccountReport), nil, nil)
 	if err != nil {
 		t.Fatalf("narrow: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestNarrowFlexStatement_SegmentsInTwoCurrenciesAreRefused(t *testing.T) {
 		dailyBlock("U0000001", "20260601", "20260529", "1000", "1000", cashReport("0")),
 		eur,
 	)
-	if _, err := narrowFlexStatement(report, nil); err == nil {
+	if _, err := narrowFlexStatement(report, nil, nil); err == nil {
 		t.Fatalf("segments in two base currencies must not be added")
 	}
 }
@@ -178,7 +178,7 @@ func TestAccountGuard_RefusalStopsEveryRead(t *testing.T) {
 
 func TestNarrowFlexStatement_StatementWithoutAccountIdPinsNothing(t *testing.T) {
 	report := strings.ReplaceAll(string(dailyReport(dailyBlock("U0000001", "20260601", "20260529", "1000", "1000", cashReport("0")))), `accountId="U0000001" `, "")
-	n, err := narrowFlexStatement([]byte(report), nil)
+	n, err := narrowFlexStatement([]byte(report), nil, nil)
 	if err != nil {
 		t.Fatalf("narrow: %v", err)
 	}

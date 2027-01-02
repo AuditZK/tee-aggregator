@@ -19,6 +19,9 @@ service EnclaveService {
   // Create a user with exchange connection (auto-generates UID)
   rpc CreateUserConnection(CreateUserConnectionRequest) returns (CreateUserConnectionResponse);
 
+  // Connect the other accounts an existing connection's credentials read
+  rpc ConnectRemainingAccounts(ConnectRemainingAccountsRequest) returns (ConnectRemainingAccountsResponse);
+
   // Get performance metrics (Sharpe, volatility, drawdown, etc.)
   rpc GetPerformanceMetrics(PerformanceMetricsRequest) returns (PerformanceMetricsResponse);
 
@@ -166,6 +169,16 @@ message CreateUserConnectionRequest {
   // YYYY-MM month the rebuild starts from, read only with rebuild_history.
   // Empty keeps the rebuilder's default window.
   string rebuild_from = 9;
+  // One connection per account the credentials read, largest first, as far as
+  // the plan's places go. Only for brokers whose credentials serve several
+  // connections (IBKR); false connects one account.
+  bool all_accounts = 10;
+}
+
+// A connection a request created
+message CreatedConnection {
+  string label = 1;
+  bool rebuild_history_requested = 2;
 }
 
 // Response from creating a user with exchange connection
@@ -176,6 +189,23 @@ message CreateUserConnectionResponse {
   // Whether a history import follows. False when it was not asked for, or when
   // the label already holds the history of an account not proven the same.
   optional bool rebuild_history_requested = 4;
+  // Set when all_accounts was: every connection created, under its final label.
+  repeated CreatedConnection connections = 5;
+}
+
+// Connect the accounts an existing connection's credentials read and that no
+// connection measures yet
+message ConnectRemainingAccountsRequest {
+  string user_uid = 1;
+  string exchange = 2;
+  string label = 3;
+}
+
+message ConnectRemainingAccountsResponse {
+  bool success = 1;
+  string error = 2;
+  // Empty on success when every funded account is already connected.
+  repeated CreatedConnection connections = 3;
 }
 
 // Health check request

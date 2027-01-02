@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"html"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -46,6 +48,20 @@ func (b *flexStatementBlock) latest() (string, float64) {
 	return date, total
 }
 
+var flexAliasAttr = regexp.MustCompile(`\sacctAlias="([^"]*)"`)
+
+// accountAlias is the first alias stated on an account's rows.
+func accountAlias(blocks []*flexStatementBlock) string {
+	for _, b := range blocks {
+		for _, m := range flexAliasAttr.FindAllSubmatch(b.Inner, -1) {
+			if alias := strings.TrimSpace(html.UnescapeString(string(m[1]))); alias != "" {
+				return alias
+			}
+		}
+	}
+	return ""
+}
+
 // accountEquity is the total on the latest report date across an account's
 // statements, so an account split by day is weighed on its last day.
 func accountEquity(blocks []*flexStatementBlock) float64 {
@@ -60,17 +76,18 @@ func accountEquity(blocks []*flexStatementBlock) float64 {
 
 // narrowedStatement is a Flex report cut down to what one connection
 // measures: accounts names the accounts it covers, carried how many the
-// report held.
+// report held, all every account a connection could measure in it.
 type narrowedStatement struct {
 	report   []byte
 	accounts []string
 	carried  int
+	all      []StatementAccount
 }
 
 // singleFlexStatement narrows a Flex report to one account and returns how
 // many accounts it carried.
 func singleFlexStatement(report []byte) ([]byte, int, error) {
-	n, err := narrowFlexStatement(report, nil)
+	n, err := narrowFlexStatement(report, nil, nil)
 	return n.report, n.carried, err
 }
 
@@ -98,7 +115,7 @@ func singleFlexStatement(report []byte) ([]byte, int, error) {
 // an account's daily statements are merged back into one (mergeDailyStatements).
 // A report that cannot be read is returned as it came, for the parser to
 // reject with its own error.
-func narrowFlexStatement(report []byte, choose func(carried []string) (string, error)) (narrowedStatement, error) {
+func narrowFlexStatement(report []byte, choose func(carried []string) (string, error), elsewhere func(account string) (bool, error)) (narrowedStatement, error) {
 	var flex struct {
 		XMLName        xml.Name `xml:"FlexQueryResponse"`
 		FlexStatements struct {
@@ -113,7 +130,12 @@ func narrowFlexStatement(report []byte, choose func(carried []string) (string, e
 		return narrowedStatement{report: report}, nil
 	}
 	if len(blocks) == 1 {
-		return narrowedStatement{report: report, accounts: namedAccounts([]string{blocks[0].attr("accountId")}), carried: 1}, nil
+		only := []*flexStatementBlock{&blocks[0]}
+		n := narrowedStatement{report: report, accounts: namedAccounts([]string{blocks[0].attr("accountId")}), carried: 1}
+		if len(n.accounts) > 0 {
+			n.all = []StatementAccount{{IDs: n.accounts, Alias: accountAlias(only), Equity: accountEquity(only)}}
+		}
+		return n, nil
 	}
 
 	var order []string
@@ -137,6 +159,12 @@ func narrowFlexStatement(report []byte, choose func(carried []string) (string, e
 	if err != nil {
 		return narrowedStatement{carried: len(order)}, err
 	}
+	all := make([]StatementAccount, 0, len(groups))
+	for _, g := range groups {
+		if ids := namedAccounts(g); len(ids) > 0 {
+			all = append(all, StatementAccount{IDs: ids, Alias: accountAlias(byAccount[g[0]]), Equity: groupEquity(g)})
+		}
+	}
 	largest := groups[0]
 	for _, g := range groups[1:] {
 		if groupEquity(g) > groupEquity(largest) {
@@ -144,9 +172,20 @@ func narrowFlexStatement(report []byte, choose func(carried []string) (string, e
 		}
 	}
 	// Emptied beside a funded one, it reads as a holder moved to a new account:
-	// left to the largest, which the account guard refuses.
-	if keep == nil || (groupEquity(keep) <= 0 && groupEquity(largest) > 0) {
+	// left to the largest, which the account guard refuses. Not when that one
+	// has its own connection: the emptied account is then just empty.
+	if keep == nil {
 		keep = largest
+	} else if groupEquity(keep) <= 0 && groupEquity(largest) > 0 {
+		sibling := false
+		if elsewhere != nil {
+			if sibling, err = elsewhere(largest[0]); err != nil {
+				return narrowedStatement{carried: len(order)}, err
+			}
+		}
+		if !sibling {
+			keep = largest
+		}
 	}
 
 	stmts := make([][]byte, 0, len(keep))
@@ -164,7 +203,7 @@ func narrowFlexStatement(report []byte, choose func(carried []string) (string, e
 			return narrowedStatement{carried: len(order)}, err
 		}
 	}
-	return narrowedStatement{report: wrapFlexStatement(stmt), accounts: namedAccounts(keep), carried: len(order)}, nil
+	return narrowedStatement{report: wrapFlexStatement(stmt), accounts: namedAccounts(keep), carried: len(order), all: all}, nil
 }
 
 // heldGroup is the group of the account choose names, nil when it names none
@@ -743,19 +782,52 @@ func (i *IBKR) statementReport(ctx context.Context, from time.Time) ([]byte, err
 	if err != nil {
 		return nil, err
 	}
+	unmeasured, err := i.hasUnmeasuredAccount(n)
+	if err != nil {
+		return nil, err
+	}
 	i.measuredAccounts = n.accounts
+	i.statementAccounts = n.all
 	i.statementWarning = ""
-	if n.carried > len(n.accounts) {
+	if unmeasured {
 		i.statementWarning = fmt.Sprintf("ibkr_multi_account_statement(x%d)", n.carried)
 	}
 	return n.report, nil
+}
+
+// hasUnmeasuredAccount reports whether the report carries an account nothing
+// measures. When the user's other connections are known, one of theirs is not
+// worth a warning, nor is an empty account.
+func (i *IBKR) hasUnmeasuredAccount(n narrowedStatement) (bool, error) {
+	if i.measuredElsewhere == nil {
+		return n.carried > len(n.accounts), nil
+	}
+	for _, a := range n.all {
+		if a.Equity <= 0 || slices.Contains(n.accounts, a.IDs[0]) {
+			continue
+		}
+		if elsewhere, err := i.measuredElsewhere(a.IDs[0]); err != nil || !elsewhere {
+			return err == nil, err
+		}
+	}
+	return false, nil
+}
+
+// StatementAccounts implements AccountSharer.
+func (i *IBKR) StatementAccounts() []StatementAccount {
+	return slices.Clone(i.statementAccounts)
+}
+
+// SetMeasuredElsewhere implements AccountSharer.
+func (i *IBKR) SetMeasuredElsewhere(elsewhere func(account string) (bool, error)) {
+	i.measuredElsewhere = elsewhere
 }
 
 // narrow cuts a report down to the accounts this connection measures and
 // hands them to the account guard, which refuses a report that measures
 // other accounts than the stored history.
 func (i *IBKR) narrow(report []byte, past bool) (narrowedStatement, error) {
-	n, err := narrowFlexStatement(report, i.accountChooser)
+	n, err := narrowFlexStatement(report, i.accountChooser, i.measuredElsewhere)
 	if err != nil {
 		return narrowedStatement{}, err
 	}

@@ -109,6 +109,29 @@ type AccountScoped interface {
 	MeasuredAccounts() []string
 }
 
+// StatementAccount is one account a statement carries, as a connection would
+// measure it.
+type StatementAccount struct {
+	// IDs are the broker account ids it covers, its base one first. Personal
+	// data: they never reach a log nor leave the enclave.
+	IDs []string
+	// Alias is the name the holder gave the account at the broker, if stated.
+	Alias  string
+	Equity float64
+}
+
+// AccountSharer is implemented by connectors whose credentials serve one
+// connection per account they reach.
+type AccountSharer interface {
+	AccountScoped
+	AccountChooser
+	// StatementAccounts lists the accounts the last balance read carried.
+	StatementAccounts() []StatementAccount
+	// SetMeasuredElsewhere installs the answer to whether another connection
+	// of the user measures an account.
+	SetMeasuredElsewhere(elsewhere func(account string) (bool, error))
+}
+
 // AccountIdentifier is implemented by connectors whose credentials open one
 // account, for as long as they last. The service pins a connection to it, so a
 // key of another account cannot continue the history a label already holds.

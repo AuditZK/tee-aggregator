@@ -22,6 +22,10 @@ func (f *fakeConnectionService) Create(_ context.Context, req *service.CreateCon
 	return f.createErr
 }
 
+func (*fakeConnectionService) ConnectRemainingAccounts(context.Context, string, string, string, *int) ([]service.CreatedConnection, error) {
+	return nil, nil
+}
+
 func (f *fakeConnectionService) GetExcludedConnectionKeys(_ context.Context, _ string) (map[string]struct{}, error) {
 	return map[string]struct{}{}, nil
 }
