@@ -831,7 +831,14 @@ func (i *IBKR) SetMeasuredElsewhere(elsewhere func(account string) (bool, error)
 // hands them to the account guard, which refuses a report that measures
 // other accounts than the stored history.
 func (i *IBKR) narrow(report []byte, past bool) (narrowedStatement, error) {
-	n, err := narrowFlexStatement(report, i.accountChooser, i.measuredElsewhere)
+	elsewhere := i.measuredElsewhere
+	if past {
+		// An account at zero at the end of a past period is that day's balance,
+		// never a holder who moved: another one in its place would be refused,
+		// and its period taken for one before it opened.
+		elsewhere = func(string) (bool, error) { return true, nil }
+	}
+	n, err := narrowFlexStatement(report, i.accountChooser, elsewhere)
 	if err != nil {
 		return narrowedStatement{}, err
 	}

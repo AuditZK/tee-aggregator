@@ -631,3 +631,21 @@ func TestAccountLabel_NamesNoAccount(t *testing.T) {
 		}
 	}
 }
+
+// Saved while the broker was busy, a connection learns its account at its
+// first read.
+func TestDBSharedCredentials_LatePinSeesPausedAccounts(t *testing.T) {
+	s := newSharedFlex(t)
+	s.query("all", growthAndIncome...)
+	if _, err := s.connect("all", "", 5); err != nil {
+		t.Fatal(err)
+	}
+	s.pause("Growth", "Income")
+	s.seedConnection(t, "ibkr", "late", "synthetic-token", "synthetic-query")
+	if err := s.connSvc.GuardBrokerAccounts(s.ctx, dbUser, "ibkr", "late", []string{"U1000002"}, false); !errors.Is(err, ErrBrokerAccountMeasured) {
+		t.Fatalf("first read on a paused account: %v, want ErrBrokerAccountMeasured", err)
+	}
+	if err := s.connSvc.GuardBrokerAccounts(s.ctx, dbUser, "ibkr", "late", []string{"U1000009"}, false); err != nil {
+		t.Fatalf("first read on an account of its own: %v", err)
+	}
+}

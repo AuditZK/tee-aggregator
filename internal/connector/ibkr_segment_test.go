@@ -189,8 +189,9 @@ func TestNarrowFlexStatement_StatementWithoutAccountIdPinsNothing(t *testing.T) 
 
 // A connection held to an account keeps reading it from a query that ticks
 // larger ones. The choice falls back to the largest when the statement does not
-// carry the account, or shows it emptied beside a funded one, the way a holder
-// moved to a new account reads: the guard then refuses it.
+// carry the account, or when today's shows it emptied beside a funded one, the
+// way a holder moved to a new account reads: the guard then refuses it. A past
+// period keeps the account it carries, whatever its balance.
 func TestNarrow_KeepsTheAccountTheConnectionIsHeldTo(t *testing.T) {
 	day := func(account, total string) string {
 		return dailyBlock(account, "20260601", "20260529", total, total, cashReport("0"))
@@ -224,8 +225,12 @@ func TestNarrow_KeepsTheAccountTheConnectionIsHeldTo(t *testing.T) {
 				if err != nil {
 					t.Fatalf("narrow: %v", err)
 				}
-				if !reflect.DeepEqual(n.accounts, tc.want) {
-					t.Fatalf("past %v: accounts %v, want %v", past, n.accounts, tc.want)
+				want := tc.want
+				if past && tc.name == "emptied beside a funded one" {
+					want = []string{tc.held}
+				}
+				if !reflect.DeepEqual(n.accounts, want) {
+					t.Fatalf("past %v: accounts %v, want %v", past, n.accounts, want)
 				}
 			}
 		})

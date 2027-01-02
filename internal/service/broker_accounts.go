@@ -145,10 +145,11 @@ func (s *ConnectionService) checkLabelAccounts(ctx context.Context, userUID, exc
 }
 
 // checkBrokerAccountsFree refuses accounts another active connection of the
-// user on the same exchange already measures. On an OAuth exchange a paused one
-// counts too: its label is numbered, and the account would take a second number.
+// user on the same exchange already measures. A paused one counts too on an
+// OAuth exchange, where its label is numbered and the account would take a second
+// number, and where credentials read several accounts, one connection each.
 func (s *ConnectionService) checkBrokerAccountsFree(ctx context.Context, userUID, exchange, ownLabel, pinned string) error {
-	return s.checkAccountsFree(ctx, userUID, exchange, ownLabel, pinned, isOAuthExchange(exchange))
+	return s.checkAccountsFree(ctx, userUID, exchange, ownLabel, pinned, isOAuthExchange(exchange) || sharesCredentials(exchange))
 }
 
 func (s *ConnectionService) checkAccountsFree(ctx context.Context, userUID, exchange, ownLabel, pinned string, paused bool) error {
