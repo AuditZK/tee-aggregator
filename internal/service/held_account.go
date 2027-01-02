@@ -48,6 +48,13 @@ func (s *ConnectionService) holdToAccount(conn connector.Connector, userUID, exc
 	if !ok {
 		return
 	}
+	if sharer, ok := conn.(connector.AccountSharer); ok {
+		sharer.SetMeasuredElsewhere(func(account string) (bool, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), brokerAccountGuardTimeout)
+			defer cancel()
+			return s.measuredElsewhere(ctx, userUID, exchange, label, account)
+		})
+	}
 	chooser.SetAccountChooser(func(granted []string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), brokerAccountGuardTimeout)
 		defer cancel()

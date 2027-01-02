@@ -283,7 +283,9 @@ func (s *SyncService) startStatementBackfill(connMeta *repository.ExchangeConnec
 // without a statement, the one before the account's first: IBKR answers it with
 // 1003, a failure that doubles the token's back-off, and one per month the
 // account did not exist would fail the backfill of any account younger than the
-// year. A statement IBKR cut short is followed by one for the rest of its
+// year. A statement that came without a day of the account is no such start: the
+// account may have stood at zero, so older months are still read, and a day in
+// one of them fails the backfill. A statement IBKR cut short is followed by one for the rest of its
 // month: the cut keeps the oldest days and says nothing, and a month missing its
 // end is a hole the TWR walks straight through. Any failure writes nothing. A
 // full run, neither dry nor windowed, records the backfill as done. The caller
@@ -296,6 +298,7 @@ func (s *SyncService) backfillStatements(ctx context.Context, connMeta *reposito
 	from = laterOf(from, floor)
 	r := &statementReader{s: s, provider: provider, maxReads: statementBackfillMaxReads * historyYears(from, to)}
 	var read [][]*connector.HistoricalSnapshot
+	var idle *dayWindow
 	for end := to; !end.Before(from); {
 		m := dayWindow{from: end.AddDate(0, 0, -(statementBackfillPeriodDays - 1)), to: end}
 		if m.from.Before(from) {
@@ -309,7 +312,18 @@ func (s *SyncService) backfillStatements(ctx context.Context, connMeta *reposito
 			if err := s.historyStartsAfter(ctx, connMeta, m, len(read) == 0); err != nil {
 				return err
 			}
-			break
+			if !r.served {
+				break
+			}
+			if idle == nil {
+				idle = &m
+			}
+			end = m.from.AddDate(0, 0, -1)
+			continue
+		}
+		if idle != nil {
+			return fmt.Errorf("no day of the account in the statement for %s..%s, yet %s..%s has some",
+				idle.from.Format(time.DateOnly), idle.to.Format(time.DateOnly), m.from.Format(time.DateOnly), m.to.Format(time.DateOnly))
 		}
 		read = append(month, read...)
 		end = m.from.AddDate(0, 0, -1)
@@ -369,6 +383,9 @@ type statementReader struct {
 	provider connector.PeriodHistoryProvider
 	maxReads int
 	reads    int
+	// served says IBKR had a statement in the last month read, with days of
+	// the account or not.
+	served bool
 }
 
 // month reads one month, following a statement IBKR cut short with one for the
@@ -378,6 +395,7 @@ type statementReader struct {
 // the whole backfill each time. Nothing back means the month has no statement.
 func (r *statementReader) month(ctx context.Context, m dayWindow) ([][]*connector.HistoricalSnapshot, error) {
 	var out [][]*connector.HistoricalSnapshot
+	r.served = false
 	span := statementBackfillPeriodDays
 	for cursor := m.from; !cursor.After(m.to); {
 		end := cursor.AddDate(0, 0, span-1)
@@ -434,6 +452,9 @@ func (r *statementReader) read(ctx context.Context, p dayWindow) ([]*connector.H
 	days, err := r.s.readStatementPeriod(ctx, r.provider, p)
 	if err != nil && !errors.Is(err, connector.ErrStatementUnavailable) {
 		return nil, fmt.Errorf("read statement %s..%s: %w", p.from.Format(time.DateOnly), p.to.Format(time.DateOnly), err)
+	}
+	if err == nil || errors.Is(err, errPeriodOfOtherAccounts) {
+		r.served = true
 	}
 	return days, nil
 }

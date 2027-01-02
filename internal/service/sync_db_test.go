@@ -97,7 +97,7 @@ func (h *dbHarness) seedConnection(t *testing.T, exchange, label, apiKey, apiSec
 
 // plant puts c where the sync looks for a live connector, so no venue is called.
 func (h *dbHarness) plant(apiKey, apiSecret string, c connector.Connector) {
-	h.cache.Put(c.Exchange(), dbUser, cache.HashCredentials(apiKey, apiSecret, ""), c)
+	h.cache.Put(c.Exchange(), dbUser, connectorKeyFor(c.Exchange(), "main", &Credentials{APIKey: apiKey, APISecret: apiSecret}), c)
 }
 
 func (h *dbHarness) snapshotToday(t *testing.T, exchange, label string) *repository.Snapshot {

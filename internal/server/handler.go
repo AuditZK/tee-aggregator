@@ -381,6 +381,8 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		RebuildHistory bool `json:"rebuild_history"`
 		// YYYY-MM month the rebuild starts from; read only with rebuild_history.
 		RebuildFrom string `json:"rebuild_from"`
+		// One connection per account the credentials read; see the proto field.
+		AllAccounts bool `json:"all_accounts"`
 	}
 
 	if err := readJSON(w, r, &req); err != nil {
@@ -523,16 +525,21 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		RebuildHistory:    req.RebuildHistory,
 		RebuildFrom:       rebuildFrom,
 		Places:            auth.PlacesFromContext(r.Context()),
+		AllAccounts:       req.AllAccounts,
 	}
 	err = h.connSvc.Create(r.Context(), createReq)
 	if err != nil {
 		if errors.Is(err, service.ErrConnectionAlreadyExists) {
-			writeJSON(w, http.StatusOK, map[string]any{
+			resp := map[string]any{
 				"success":  true,
 				"user_uid": userUID,
 				"exchange": req.Exchange,
 				"error":    service.ExistingConnectionNoopMessage,
-			})
+			}
+			if len(createReq.Created) > 0 {
+				resp["connections"] = createdConnections(createReq.Created)
+			}
+			writeJSON(w, http.StatusOK, resp)
 			return
 		}
 		// Credential-test failures are the CALLER's problem, not the server's:
@@ -560,14 +567,26 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"success":  true,
 		"user_uid": userUID,
 		"exchange": req.Exchange,
 		"message":  "Credentials encrypted and stored in enclave",
 
 		"rebuildHistoryRequested": createReq.RebuildHistory,
-	})
+	}
+	if req.AllAccounts {
+		resp["connections"] = createdConnections(createReq.Created)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func createdConnections(created []service.CreatedConnection) []map[string]any {
+	out := make([]map[string]any, 0, len(created))
+	for _, c := range created {
+		out = append(out, map[string]any{"label": c.Label, "rebuildHistoryRequested": c.RebuildRequested})
+	}
+	return out
 }
 
 // parseRebuildFrom reads rebuild_from only when the rebuild was asked for:

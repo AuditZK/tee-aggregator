@@ -77,6 +77,7 @@ type reportPortfolios interface {
 
 type connectionService interface {
 	Create(ctx context.Context, req *service.CreateConnectionRequest) error
+	ConnectRemainingAccounts(ctx context.Context, userUID, exchange, label string, places *int) ([]service.CreatedConnection, error)
 	GetExcludedConnectionKeys(ctx context.Context, userUID string) (map[string]struct{}, error)
 	GetActiveConnections(ctx context.Context, userUID string) ([]*repository.ExchangeConnection, error)
 }
@@ -239,6 +240,8 @@ var methodsRequireJWT = map[string]bool{
 	"/enclave.EnclaveService/GetPerformanceMetrics": true,
 	"/enclave.EnclaveService/GetSnapshotTimeSeries": true,
 	"/enclave.EnclaveService/GetAggregatedMetrics":  true,
+
+	"/enclave.EnclaveService/ConnectRemainingAccounts": true,
 
 	"/enclave.EnclaveService/ListConnectionOwnership":   true,
 	"/enclave.EnclaveService/RequestOwnershipChallenge": true,
@@ -428,6 +431,7 @@ func (s *Server) CreateUserConnection(ctx context.Context, req *pb.CreateUserCon
 		RebuildHistory:    req.RebuildHistory,
 		RebuildFrom:       rebuildFrom,
 		Places:            auth.PlacesFromContext(ctx),
+		AllAccounts:       req.AllAccounts,
 	}
 	if err := s.connSvc.Create(ctx, createReq); err != nil {
 		if errors.Is(err, service.ErrConnectionAlreadyExists) {
@@ -457,7 +461,40 @@ func (s *Server) CreateUserConnection(ctx context.Context, req *pb.CreateUserCon
 		Success:                 true,
 		UserUid:                 userUID,
 		RebuildHistoryRequested: &createReq.RebuildHistory,
+		Connections:             createdConnections(createReq.Created),
 	}, nil
+}
+
+func createdConnections(created []service.CreatedConnection) []*pb.CreatedConnection {
+	out := make([]*pb.CreatedConnection, 0, len(created))
+	for _, c := range created {
+		out = append(out, &pb.CreatedConnection{Label: c.Label, RebuildHistoryRequested: c.RebuildRequested})
+	}
+	return out
+}
+
+// ConnectRemainingAccounts implements EnclaveService.
+func (s *Server) ConnectRemainingAccounts(ctx context.Context, req *pb.ConnectRemainingAccountsRequest) (*pb.ConnectRemainingAccountsResponse, error) {
+	userUID := resolveUserUID(ctx, req.UserUid)
+	if err := validation.ValidateUserUID(userUID); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := validation.ValidateConnectionRef(req.Exchange, req.Label); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if s.connSvc == nil {
+		return &pb.ConnectRemainingAccountsResponse{Error: s.sanitizeMessageForClient(msgDatabaseNotConfigured)}, nil
+	}
+	created, err := s.connSvc.ConnectRemainingAccounts(ctx, userUID, req.Exchange, req.Label, auth.PlacesFromContext(ctx))
+	if code := service.PlaceRefusalCode(err); code != "" {
+		s.logger.Warn("connect remaining accounts refused", zap.String("user_uid", userUID), zap.String("reason", code))
+		return &pb.ConnectRemainingAccountsResponse{Error: code}, nil
+	}
+	if err != nil {
+		s.logger.Error("connect remaining accounts failed", zap.String("user_uid", userUID), zap.Error(err))
+		return &pb.ConnectRemainingAccountsResponse{Error: s.sanitizeErrorForClient(err)}, nil
+	}
+	return &pb.ConnectRemainingAccountsResponse{Success: true, Connections: createdConnections(created)}, nil
 }
 
 // ProcessSyncJob implements EnclaveService.

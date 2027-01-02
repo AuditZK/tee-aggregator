@@ -18,6 +18,10 @@ import (
 // accounts than the ones the connection's stored history was built from.
 var ErrBrokerAccountsChanged = errors.New("broker_accounts_changed: the statement covers other accounts than this connection's history")
 
+// errPeriodOfOtherAccounts is a past period IBKR has a statement for, without
+// this connection's account in it.
+var errPeriodOfOtherAccounts = fmt.Errorf("%w: the period covers other accounts of the query", connector.ErrStatementUnavailable)
+
 // ErrBrokerAccountMeasured refuses a connection, or its first statement, when
 // one of its accounts is already measured by another connection of the user.
 var ErrBrokerAccountMeasured = errors.New("broker_account_already_connected: an account in this statement is already measured by another connection")
@@ -109,6 +113,10 @@ func (s *ConnectionService) GuardBrokerAccounts(ctx context.Context, userUID, ex
 		return s.checkPastAccounts(ctx, userUID, exchange, label, current)
 	case past && pinCovers(stored, current):
 		return nil
+	case past && sharesCredentials(exchange) && !pinsOverlap(stored, current):
+		// The query reads several accounts, and this one was not open yet: the
+		// period has no statement of it.
+		return errPeriodOfOtherAccounts
 	case stored == "":
 		if err := s.checkLabelAccounts(ctx, userUID, exchange, label, current); err != nil {
 			return err
@@ -141,10 +149,11 @@ func (s *ConnectionService) checkLabelAccounts(ctx context.Context, userUID, exc
 }
 
 // checkBrokerAccountsFree refuses accounts another active connection of the
-// user on the same exchange already measures. On an OAuth exchange a paused one
-// counts too: its label is numbered, and the account would take a second number.
+// user on the same exchange already measures. A paused one counts too on an
+// OAuth exchange, where its label is numbered and the account would take a second
+// number, and where credentials read several accounts, one connection each.
 func (s *ConnectionService) checkBrokerAccountsFree(ctx context.Context, userUID, exchange, ownLabel, pinned string) error {
-	return s.checkAccountsFree(ctx, userUID, exchange, ownLabel, pinned, isOAuthExchange(exchange))
+	return s.checkAccountsFree(ctx, userUID, exchange, ownLabel, pinned, isOAuthExchange(exchange) || sharesCredentials(exchange))
 }
 
 func (s *ConnectionService) checkAccountsFree(ctx context.Context, userUID, exchange, ownLabel, pinned string, paused bool) error {

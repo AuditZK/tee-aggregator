@@ -71,8 +71,11 @@ func TestDBGuardBrokerAccounts_PastPeriodMayLackAnAccount(t *testing.T) {
 	if err := guard([]string{"U0000001"}, true); err != nil {
 		t.Fatalf("a month before the segment opened: %v", err)
 	}
-	if err := guard([]string{"U0000002"}, true); !errors.Is(err, ErrBrokerAccountsChanged) {
-		t.Fatalf("past statement of another account: error %v, want ErrBrokerAccountsChanged", err)
+	if err := guard([]string{"U0000002"}, true); !errors.Is(err, connector.ErrStatementUnavailable) {
+		t.Fatalf("a month of another account alone: error %v, want ErrStatementUnavailable", err)
+	}
+	if err := guard([]string{"U0000001", "U0000002"}, true); !errors.Is(err, ErrBrokerAccountsChanged) {
+		t.Fatalf("its account mixed with another: error %v, want ErrBrokerAccountsChanged", err)
 	}
 }
 
