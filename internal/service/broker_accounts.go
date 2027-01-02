@@ -109,6 +109,10 @@ func (s *ConnectionService) GuardBrokerAccounts(ctx context.Context, userUID, ex
 		return s.checkPastAccounts(ctx, userUID, exchange, label, current)
 	case past && pinCovers(stored, current):
 		return nil
+	case past && sharesCredentials(exchange) && !pinsOverlap(stored, current):
+		// The query reads several accounts, and this one was not open yet: the
+		// period has no statement of it.
+		return fmt.Errorf("%w: the period covers other accounts of the query", connector.ErrStatementUnavailable)
 	case stored == "":
 		if err := s.checkLabelAccounts(ctx, userUID, exchange, label, current); err != nil {
 			return err

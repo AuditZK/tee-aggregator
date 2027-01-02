@@ -482,3 +482,152 @@ func TestDBSharedCredentials_RefusedTokenIsACredentialError(t *testing.T) {
 		t.Fatalf("%d connections stored", n)
 	}
 }
+
+var growthAndIncome = []flexAccount{{"U1000001", "Growth", 1000}, {"U1000002", "Income", 5000}}
+
+func (s *sharedFlex) pause(labels ...string) {
+	s.t.Helper()
+	for _, label := range labels {
+		if _, err := s.pool.Exec(s.ctx, `UPDATE exchange_connections SET "isActive" = false WHERE id = $1`, s.connection(s.t, "ibkr", label).ID); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+}
+
+func (s *sharedFlex) connectAs(label string, places int, change func(*CreateConnectionRequest)) ([]string, error) {
+	req := s.request("all", label, places)
+	change(req)
+	err := s.connSvc.Create(s.ctx, req)
+	return createdLabels(req.Created), err
+}
+
+func TestDBSharedCredentials_PausedAccountIsNotFollowedTwice(t *testing.T) {
+	s := newSharedFlex(t)
+	s.query("all", growthAndIncome...)
+	if _, err := s.connect("all", "", 5); err != nil {
+		t.Fatal(err)
+	}
+	s.pause("Growth", "Income")
+	if labels, err := s.connect("all", "", 5); !errors.Is(err, ErrConnectionPaused) || labels != nil {
+		t.Fatalf("created %q, error %v, want ErrConnectionPaused", labels, err)
+	}
+	if labels, err := s.connectAs("second", 5, func(r *CreateConnectionRequest) { r.AllAccounts = false }); !errors.Is(err, ErrBrokerAccountMeasured) {
+		t.Fatalf("without the flag: created %q, error %v, want ErrBrokerAccountMeasured", labels, err)
+	}
+	s.wantReads(map[string]float64{})
+}
+
+func TestDBSharedCredentials_AskedAgainNamesTheConnections(t *testing.T) {
+	s := newSharedFlex(t)
+	s.query("all", growthAndIncome...)
+	if _, err := s.connect("all", "", 5); err != nil {
+		t.Fatal(err)
+	}
+	if labels, err := s.connect("all", "", 5); !errors.Is(err, ErrConnectionAlreadyExists) || !slices.Equal(labels, []string{"Growth", "Income"}) {
+		t.Fatalf("named %q, error %v", labels, err)
+	}
+	if labels, err := s.connect("all", "Income", 5); err != nil || !slices.Equal(labels, []string{"Income"}) {
+		t.Fatalf("named %q, error %v", labels, err)
+	}
+	s.wantReads(map[string]float64{"Growth": 1000, "Income": 5000})
+}
+
+func TestDBSharedCredentials_EmptiedAccountStaysBesideAnUnfollowedOne(t *testing.T) {
+	s := newSharedFlex(t)
+	s.query("before", growthAndIncome...)
+	s.query("after", flexAccount{"U1000001", "Growth", 0}, flexAccount{"U1000002", "Income", 5000}, flexAccount{"U1000003", "Options", 9000})
+	if _, err := s.connect("before", "", 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.connect("after", "Growth", 2); err != nil {
+		t.Fatalf("renew the token of the emptied account: %v", err)
+	}
+	s.wantReads(map[string]float64{"Growth": 0, "Income": 5000})
+}
+
+func TestDBSharedCredentials_ExcludedReturnTakesAnotherName(t *testing.T) {
+	s := newSharedFlex(t)
+	s.query("all", growthAndIncome...)
+	if _, err := s.connect("all", "", 5); err != nil {
+		t.Fatal(err)
+	}
+	s.deleteAll("Growth", "Income")
+	exclude := func(r *CreateConnectionRequest) { r.ExcludeFromReport = true }
+	if labels, err := s.connectAs("", 3, exclude); err != nil || !slices.Equal(labels, []string{"Income 2"}) && !slices.Equal(labels, []string{"ibkr account"}) {
+		t.Fatalf("created %q, error %v", labels, err)
+	}
+	places := 5
+	source := s.activeLabels()[0]
+	if created, err := s.connSvc.ConnectRemainingAccounts(s.ctx, dbUser, "ibkr", source, &places); err != nil || !slices.Equal(createdLabels(created), []string{"Growth 2"}) {
+		t.Fatalf("added %v, error %v", created, err)
+	}
+}
+
+func (s *sharedFlex) activeLabels() []string {
+	s.t.Helper()
+	conns, err := s.conns.GetActiveByUser(s.ctx, dbUser)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	var out []string
+	for _, c := range conns {
+		out = append(out, c.Label)
+	}
+	return out
+}
+
+func TestDBSharedCredentials_DeletedBeforeAnyDayKeepsItsName(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		accounts []flexAccount
+		want     []string
+	}{
+		{"aliases", growthAndIncome, []string{"Income", "Growth"}},
+		{"no alias", []flexAccount{{"U2000001", "", 700}, {"U2000002", "", 800}}, []string{"main", "main 2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSharedFlex(t)
+			s.query("all", tc.accounts...)
+			for range 2 {
+				if labels, err := s.connect("all", "main", 5); err != nil || !slices.Equal(labels, tc.want) {
+					t.Fatalf("created %q, error %v, want %q", labels, err, tc.want)
+				}
+				for _, label := range tc.want {
+					s.dropConnection(t, label)
+				}
+			}
+		})
+	}
+}
+
+func TestDBSharedCredentials_MonthBeforeTheAccountOpened(t *testing.T) {
+	s := newSharedFlex(t)
+	s.query("all", growthAndIncome...)
+	if _, err := s.connect("all", "", 5); err != nil {
+		t.Fatal(err)
+	}
+	guard := func(past bool, accounts ...string) error {
+		return s.connSvc.GuardBrokerAccounts(s.ctx, dbUser, "ibkr", "Growth", accounts, past)
+	}
+	if err := guard(true, "U1000002"); !errors.Is(err, connector.ErrStatementUnavailable) {
+		t.Errorf("a past month of the sibling alone: %v, want ErrStatementUnavailable", err)
+	}
+	if err := guard(true, "U1000001"); err != nil {
+		t.Errorf("its own past month: %v", err)
+	}
+	if err := guard(false, "U1000002"); !errors.Is(err, ErrBrokerAccountsChanged) {
+		t.Errorf("today's statement without it: %v, want ErrBrokerAccountsChanged", err)
+	}
+}
+
+func TestAccountLabel_NamesNoAccount(t *testing.T) {
+	accounts := []connector.StatementAccount{{IDs: []string{"U1234567", "U1234567F"}}, {IDs: []string{"U7654321"}}}
+	for alias, want := range map[string]string{
+		"U1234567": "", "acct_U1234567": "", "U1234567_main": "", "U 1234567": "", "ACCTU1234567": "", "1234-567": "", "beside U7654321": "",
+		"Growth 2026": "Growth 2026", "401k": "401k", "Fund 12": "Fund 12",
+	} {
+		if got := accountLabel(alias, accounts); got != want {
+			t.Errorf("accountLabel(%q) = %q, want %q", alias, got, want)
+		}
+	}
+}

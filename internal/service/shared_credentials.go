@@ -41,7 +41,11 @@ func sharesCredentials(exchange string) bool {
 func (s *ConnectionService) connectEveryAccount(ctx context.Context, req *CreateConnectionRequest) error {
 	exchange, label := normalizeExchange(req.Exchange), ConnectionLabel(req.Exchange, req.Label)
 	single := func(tested *triedConnector) error {
-		if err := s.createOne(ctx, req, tested); err != nil {
+		err := s.createOne(ctx, req, tested)
+		if errors.Is(err, ErrConnectionAlreadyExists) {
+			s.nameExisting(ctx, req, exchange, []string{label})
+		}
+		if err != nil {
 			return err
 		}
 		req.Created = []CreatedConnection{{Label: label, RebuildRequested: req.RebuildHistory}}
@@ -96,14 +100,34 @@ func (s *ConnectionService) connectEveryAccount(ctx context.Context, req *Create
 	if !known {
 		return single(tested)
 	}
-	plan, _, err := s.planAccounts(ctx, req, exchange, label, sharer.StatementAccounts(), false)
+	plan, left, err := s.planAccounts(ctx, req, exchange, label, sharer.StatementAccounts(), false)
 	if err != nil {
 		return err
 	}
 	if len(plan) == 0 {
+		if left {
+			return ErrPlanPlacesExceeded
+		}
 		return single(tested)
 	}
 	return s.createPlanned(ctx, req, exchange, plan)
+}
+
+// nameExisting lists the connections an already-exists answer stands on, for a
+// caller whose first request was made and whose answer was lost.
+func (s *ConnectionService) nameExisting(ctx context.Context, req *CreateConnectionRequest, exchange string, labels []string) {
+	slices.Sort(labels)
+	for _, label := range labels {
+		row, err := s.repo.GetByUserExchangeLabel(ctx, req.UserUID, exchange, label)
+		if err != nil {
+			continue
+		}
+		rebuild, err := s.repo.RebuildRequested(ctx, row.ID)
+		if err != nil {
+			continue
+		}
+		req.Created = append(req.Created, CreatedConnection{Label: label, RebuildRequested: rebuild})
+	}
 }
 
 // holdsDeletedPlace reports whether a deleted connection of the exchange still
@@ -245,7 +269,7 @@ func (s *ConnectionService) planAccounts(ctx context.Context, req *CreateConnect
 		return nil, false, err
 	}
 	taken, connected, live := map[placeKey]bool{}, map[placeKey]bool{}, map[placeKey]bool{}
-	var measured []string
+	var measured []repository.PlaceRow
 	for _, row := range rows {
 		key := placeKeyOf(row)
 		taken[key] = true
@@ -254,7 +278,7 @@ func (s *ConnectionService) planAccounts(ctx context.Context, req *CreateConnect
 		}
 		if key.exchange == exchange && (row.Active || row.Paused) {
 			connected[key] = true
-			measured = append(measured, row.Accounts)
+			measured = append(measured, row)
 		}
 	}
 	formerLabel := func(pin string) string {
@@ -264,7 +288,7 @@ func (s *ConnectionService) planAccounts(ctx context.Context, req *CreateConnect
 		found := ""
 		for label, known := range remembered {
 			key := placeKey{exchange, label}
-			if known == pin && taken[key] && !connected[key] && (found == "" || label < found) {
+			if known == pin && taken[key] && !connected[key] && !(req.ExcludeFromReport && hasSnapshotsUnder(rows, key)) && (found == "" || label < found) {
 				found = label
 			}
 		}
@@ -272,18 +296,34 @@ func (s *ConnectionService) planAccounts(ctx context.Context, req *CreateConnect
 	}
 
 	type candidate struct {
-		id, label, alias string
-		equity           float64
+		id, pin, label, alias string
+		equity                float64
 	}
 	var candidates []candidate
+	var active []string
+	paused := false
 	for _, a := range accounts {
 		pin := pinBrokerAccounts(req.UserUID, a.IDs)
-		if slices.ContainsFunc(measured, func(theirs string) bool { return pinsOverlap(pin, theirs) }) {
+		if n := slices.IndexFunc(measured, func(r repository.PlaceRow) bool { return pinsOverlap(pin, r.Accounts) }); n >= 0 {
+			if measured[n].Active {
+				active = append(active, strings.TrimSpace(measured[n].Label))
+			} else {
+				paused = true
+			}
 			continue
 		}
-		c := candidate{id: a.IDs[0], label: formerLabel(pin), alias: accountLabel(a.Alias), equity: a.Equity}
+		c := candidate{id: a.IDs[0], pin: pin, label: formerLabel(pin), alias: accountLabel(a.Alias, accounts), equity: a.Equity}
 		if c.equity > 0 || (c.label == typed && !adding) {
 			candidates = append(candidates, c)
+		}
+	}
+	if !adding && len(candidates) == 0 {
+		switch {
+		case len(active) > 0:
+			s.nameExisting(ctx, req, exchange, active)
+			return nil, false, fmt.Errorf("%w: every account of these credentials has its connection", ErrConnectionAlreadyExists)
+		case paused:
+			return nil, false, ErrConnectionPaused
 		}
 	}
 	isTyped := func(c candidate) bool { return !adding && c.label == typed }
@@ -322,14 +362,11 @@ func (s *ConnectionService) planAccounts(ctx context.Context, req *CreateConnect
 		kept[0].label = typed
 	}
 
-	used := make([]placeKey, 0, len(taken)+len(remembered)+len(kept))
+	used := make([]placeKey, 0, len(taken)+len(kept))
 	for key := range taken {
 		if key.exchange == exchange {
 			used = append(used, key)
 		}
-	}
-	for label := range remembered {
-		used = append(used, placeKey{exchange, label})
 	}
 	for _, c := range kept {
 		if c.label != "" {
@@ -342,7 +379,14 @@ func (s *ConnectionService) planAccounts(ctx context.Context, req *CreateConnect
 			if base == "" {
 				base = typed
 			}
-			c.label = freeLabel(exchange, base, used)
+			// A name remembered of another account would be refused.
+			others := slices.Clone(used)
+			for label, known := range remembered {
+				if known != c.pin {
+					others = append(others, placeKey{exchange, label})
+				}
+			}
+			c.label = freeLabel(exchange, base, others)
 			used = append(used, placeKey{exchange, c.label})
 		}
 		plan = append(plan, plannedAccount{account: c.id, label: c.label})
@@ -487,10 +531,18 @@ const maxSharedLabelLen = 90
 var brokerAccountID = regexp.MustCompile(`(?i)\b[a-z]{1,3}\d{5,}[a-z]?\b`)
 
 // accountLabel is a broker alias as a connection label, "" when it holds none
-// or names the account id, which must not leave the enclave.
-func accountLabel(alias string) string {
+// or names an account id, which must not leave the enclave.
+func accountLabel(alias string, accounts []connector.StatementAccount) string {
 	if brokerAccountID.MatchString(alias) {
 		return ""
+	}
+	digits := digitsOf(alias)
+	for _, a := range accounts {
+		for _, id := range a.IDs {
+			if number := digitsOf(id); len(number) >= 5 && strings.Contains(digits, number) {
+				return ""
+			}
+		}
 	}
 	label := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
 		if r == '/' || r == '\\' || !unicode.IsPrint(r) {
@@ -499,6 +551,15 @@ func accountLabel(alias string) string {
 		return r
 	}, alias)), " ")
 	return cutLabel(label)
+}
+
+func digitsOf(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < '0' || r > '9' {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func cutLabel(label string) string {

@@ -530,12 +530,16 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 	err = h.connSvc.Create(r.Context(), createReq)
 	if err != nil {
 		if errors.Is(err, service.ErrConnectionAlreadyExists) {
-			writeJSON(w, http.StatusOK, map[string]any{
+			resp := map[string]any{
 				"success":  true,
 				"user_uid": userUID,
 				"exchange": req.Exchange,
 				"error":    service.ExistingConnectionNoopMessage,
-			})
+			}
+			if len(createReq.Created) > 0 {
+				resp["connections"] = createdConnections(createReq.Created)
+			}
+			writeJSON(w, http.StatusOK, resp)
 			return
 		}
 		// Credential-test failures are the CALLER's problem, not the server's:
@@ -572,13 +576,17 @@ func (h *Handler) ConnectCredentials(w http.ResponseWriter, r *http.Request) {
 		"rebuildHistoryRequested": createReq.RebuildHistory,
 	}
 	if req.AllAccounts {
-		created := make([]map[string]any, 0, len(createReq.Created))
-		for _, c := range createReq.Created {
-			created = append(created, map[string]any{"label": c.Label, "rebuildHistoryRequested": c.RebuildRequested})
-		}
-		resp["connections"] = created
+		resp["connections"] = createdConnections(createReq.Created)
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func createdConnections(created []service.CreatedConnection) []map[string]any {
+	out := make([]map[string]any, 0, len(created))
+	for _, c := range created {
+		out = append(out, map[string]any{"label": c.Label, "rebuildHistoryRequested": c.RebuildRequested})
+	}
+	return out
 }
 
 // parseRebuildFrom reads rebuild_from only when the rebuild was asked for:

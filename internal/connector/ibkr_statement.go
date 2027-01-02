@@ -172,14 +172,18 @@ func narrowFlexStatement(report []byte, choose func(carried []string) (string, e
 		}
 	}
 	// Emptied beside a funded one, it reads as a holder moved to a new account:
-	// left to the largest, which the account guard refuses. Not when that one
-	// has its own connection: the emptied account is then just empty.
+	// left to the largest, which the account guard refuses. Not when another
+	// account of the query has its own connection: the holder follows several,
+	// and the emptied one is just empty.
 	if keep == nil {
 		keep = largest
 	} else if groupEquity(keep) <= 0 && groupEquity(largest) > 0 {
 		sibling := false
-		if elsewhere != nil {
-			if sibling, err = elsewhere(largest[0]); err != nil {
+		for _, g := range groups {
+			if elsewhere == nil || sibling || g[0] == keep[0] {
+				continue
+			}
+			if sibling, err = elsewhere(g[0]); err != nil {
 				return narrowedStatement{carried: len(order)}, err
 			}
 		}

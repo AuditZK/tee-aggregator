@@ -118,7 +118,7 @@ func (s *ConnectionService) createInPlace(ctx context.Context, conn *repository.
 	tracked := s.repo.HasLabelFloors(ctx)
 	key := placeKey{conn.Exchange, conn.Label}
 	_, keyed := s.identifiesAccount(ctx, testConn)
-	pausedCounts := keyed || isOAuthExchange(conn.Exchange)
+	pausedCounts := keyed || isOAuthExchange(conn.Exchange) || sharesCredentials(conn.Exchange)
 	conn.BrokerAccounts = pinned
 	today := calendarDay(time.Now().UTC())
 
