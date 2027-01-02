@@ -18,6 +18,10 @@ import (
 // accounts than the ones the connection's stored history was built from.
 var ErrBrokerAccountsChanged = errors.New("broker_accounts_changed: the statement covers other accounts than this connection's history")
 
+// errPeriodOfOtherAccounts is a past period IBKR has a statement for, without
+// this connection's account in it.
+var errPeriodOfOtherAccounts = fmt.Errorf("%w: the period covers other accounts of the query", connector.ErrStatementUnavailable)
+
 // ErrBrokerAccountMeasured refuses a connection, or its first statement, when
 // one of its accounts is already measured by another connection of the user.
 var ErrBrokerAccountMeasured = errors.New("broker_account_already_connected: an account in this statement is already measured by another connection")
@@ -112,7 +116,7 @@ func (s *ConnectionService) GuardBrokerAccounts(ctx context.Context, userUID, ex
 	case past && sharesCredentials(exchange) && !pinsOverlap(stored, current):
 		// The query reads several accounts, and this one was not open yet: the
 		// period has no statement of it.
-		return fmt.Errorf("%w: the period covers other accounts of the query", connector.ErrStatementUnavailable)
+		return errPeriodOfOtherAccounts
 	case stored == "":
 		if err := s.checkLabelAccounts(ctx, userUID, exchange, label, current); err != nil {
 			return err

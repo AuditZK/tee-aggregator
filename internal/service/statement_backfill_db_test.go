@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -198,6 +199,75 @@ func TestDBStatementBackfillFailsOnAHoleInTheHistory(t *testing.T) {
 	if done, derr := h.connSvc.HistoryBackfilled(h.ctx, connMeta.ID); derr != nil || done {
 		t.Fatalf("failed backfill recorded as done (%v, %v)", done, derr)
 	}
+}
+
+// A statement without a day of the account is not its start: it stood at zero, or
+// IBKR left it out. Older months are read, and days in one fail the backfill
+// instead of being dropped from a history recorded as complete.
+func TestDBStatementBackfillReadsPastAMonthWithoutTheAccount(t *testing.T) {
+	withoutBackfillSpacing(t)
+	for _, c := range []struct {
+		name   string
+		answer error
+		older  bool
+	}{
+		{"at zero, funded before", nil, true},
+		{"left out, funded before", errPeriodOfOtherAccounts, true},
+		{"at zero, never funded before", nil, false},
+		{"opened after the others", errPeriodOfOtherAccounts, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newDBHarness(t)
+			h.seedConnection(t, "ibkr", "main", dbKey, dbSecret)
+			h.sync.SetFXSource(stubFX{})
+			connMeta := h.connection(t, "ibkr", "main")
+
+			from, to := statementBackfillRange(time.Now())
+			acct := newPeriodicAccount(from, to)
+			// The second and third periods read, whole.
+			idleFrom, idleTo := to.AddDate(0, 0, -3*statementBackfillPeriodDays+1), to.AddDate(0, 0, -statementBackfillPeriodDays)
+			for day := range acct.closes {
+				if !day.After(idleTo) && (!c.older || !day.Before(idleFrom)) {
+					delete(acct.closes, day)
+				}
+			}
+			provider := &emptyPeriodConnector{periodicStatementConnector: acct, answer: c.answer}
+
+			err := h.sync.backfillStatements(h.ctx, connMeta, provider, from, to, reconstructOpts{})
+			done, derr := h.connSvc.HistoryBackfilled(h.ctx, connMeta.ID)
+			if derr != nil {
+				t.Fatalf("read the backfill mark: %v", derr)
+			}
+			rows, rerr := h.snaps.GetByUserAndDateRange(h.ctx, dbUser, from, to.Add(time.Hour))
+			if rerr != nil {
+				t.Fatalf("read back: %v", rerr)
+			}
+			if c.older {
+				if err == nil || !strings.Contains(err.Error(), "no day of the account") || done || len(rows) != 0 {
+					t.Fatalf("older days dropped: err %v, done %v, %d days", err, done, len(rows))
+				}
+				return
+			}
+			if err != nil || !done || len(rows) != len(acct.closes) {
+				t.Fatalf("account opened inside the year: err %v, done %v, %d days of %d", err, done, len(rows), len(acct.closes))
+			}
+		})
+	}
+}
+
+// emptyPeriodConnector answers a period without a day of the account as IBKR
+// does when it has a statement for it.
+type emptyPeriodConnector struct {
+	*periodicStatementConnector
+	answer error
+}
+
+func (c *emptyPeriodConnector) GetHistoricalSnapshotsForPeriod(ctx context.Context, from, to time.Time) ([]*connector.HistoricalSnapshot, error) {
+	days, err := c.periodicStatementConnector.GetHistoricalSnapshotsForPeriod(ctx, from, to)
+	if errors.Is(err, connector.ErrStatementUnavailable) {
+		return nil, c.answer
+	}
+	return days, err
 }
 
 // No statement in the newest month is an account with none yet, or one IBKR
