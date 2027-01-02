@@ -1485,15 +1485,17 @@ func (s *SyncService) buildConnectionSnapshot(ctx context.Context, connMeta *rep
 	native.fx = fx
 
 	deposits, withdrawals, ok := s.reconcileCapitalFlow(ctx, connMeta, startOfDay, act.trades, balance.Equity, balance.UnrealizedPnL, act.reconciliationCharges(), act.deposits, act.withdrawals, native, !act.unread)
-	if !ok {
-		s.deferUnreadLedger(connMeta, result)
-		return result
-	}
 	// A ledger that was read states the flows exactly. The published PnL is
 	// only the fallback: its newest mark dips by unpaid winnings and leaves
 	// out maker rebates, and either reads as a flow.
-	if pp, ok := conn.(connector.CumulativePnLProvider); ok && !act.flowsStated {
-		deposits, withdrawals = s.flowsFromPublishedPnL(ctx, pp, connMeta, startOfDay, balance.Equity)
+	if pp, published := conn.(connector.CumulativePnLProvider); published && !act.flowsStated {
+		deposits, withdrawals, ok = s.flowsFromPublishedPnL(ctx, pp, connMeta, startOfDay, balance.Equity)
+	} else if act.flowsUnread && !s.isFirstSync(ctx, connMeta) {
+		ok = false
+	}
+	if !ok {
+		s.deferUnreadLedger(connMeta, result)
+		return result
 	}
 	if r, ok := conn.(connector.SettledBalanceRestater); ok && r.HidesCapitalFlows() {
 		deposits, withdrawals = s.flowsFromRestatedBalance(ctx, r, connMeta, startOfDay, balance.Equity, deposits, withdrawals)
@@ -1669,6 +1671,9 @@ type liveActivity struct {
 	// flowsStated is true once the venue's cashflow ledger was read, even
 	// empty. A venue without one may still derive its flows another way.
 	flowsStated bool
+	// flowsUnread is true when the venue has a cashflow ledger and its read
+	// failed in a way a later one can cure: the flows are unknown, not zero.
+	flowsUnread bool
 	// unread is true when the read of the trades, the funding or the flows
 	// failed: what is missing would pass for a capital flow in the balance
 	// reconciliation.
@@ -1776,6 +1781,7 @@ func (s *SyncService) readCashflows(ctx context.Context, conn connector.Connecto
 		if !errors.Is(err, connector.ErrNoCashflowLedger) {
 			s.warnCashflowFetchFailed(connMeta, err)
 			act.unread = true
+			act.flowsUnread = !errors.Is(err, connector.ErrCashflowsRefused)
 		}
 		return
 	}
@@ -1790,14 +1796,15 @@ func (s *SyncService) readCashflows(ctx context.Context, conn connector.Connecto
 	act.flowsStated = true
 }
 
-// deferUnreadLedger writes no row for a balance-reconciled connection whose
-// trades, funding or flows could not be read, and arms the retry. A row built
-// on a partial ledger is marked complete with the missing P&L or charges
-// booked as a deposit or a withdrawal, and the next row starts after it.
+// deferUnreadLedger writes no row for a day whose flows could not be
+// established, and arms the retry. Written without them, the row is marked
+// complete with a deposit counted as a gain, or on a balance-reconciled venue
+// with the missing P&L counted as a flow, and the next row starts after it.
+// Skipped, the next read goes back to the last row written.
 func (s *SyncService) deferUnreadLedger(connMeta *repository.ExchangeConnection, result *SyncResult) {
 	result.Skipped = true
 	result.SkipReason = "ledger not read"
-	s.logger.Warn("skipping live snapshot: the ledger was not read and the balance reconciliation needs it whole",
+	s.logger.Warn("skipping live snapshot: the day's deposits and withdrawals could not be established",
 		zap.String("user_uid", connMeta.UserUID),
 		zap.String("exchange", connMeta.Exchange),
 		zap.String("label", connMeta.Label),
@@ -1827,10 +1834,10 @@ func (s *SyncService) completeBreakdown(ctx context.Context, conn connector.Conn
 	}
 }
 
-// A missed deposit reads as performance for the day, so the failure is an
-// operator's concern even though the snapshot is still written.
+// Only a first row, or one whose key may not read the ledger, is still written
+// after this: a missed deposit reads as performance for the day.
 func (s *SyncService) warnCashflowFetchFailed(connMeta *repository.ExchangeConnection, err error) {
-	s.logger.Warn("cashflow fetch failed; deposits and withdrawals read as zero for this window",
+	s.logger.Warn("cashflow fetch failed; the window's deposits and withdrawals are unknown",
 		zap.String("user_uid", connMeta.UserUID),
 		zap.String("exchange", connMeta.Exchange),
 		zap.String("label", connMeta.Label),
@@ -2164,11 +2171,12 @@ const publishedPnLNoise = 0.0025
 //
 // A first sync has no previous read and leaves the inception rule to book the
 // starting equity. A PnL the venue cannot state at that instant books nothing
-// and says so, rather than turning the whole move into a flow.
-func (s *SyncService) flowsFromPublishedPnL(ctx context.Context, pp connector.CumulativePnLProvider, connMeta *repository.ExchangeConnection, startOfDay time.Time, equity float64) (deposits, withdrawals float64) {
+// and says so, rather than turning the whole move into a flow. ok is false when
+// the PnL could not be read at all: the flows are unknown until it is.
+func (s *SyncService) flowsFromPublishedPnL(ctx context.Context, pp connector.CumulativePnLProvider, connMeta *repository.ExchangeConnection, startOfDay time.Time, equity float64) (deposits, withdrawals float64, ok bool) {
 	prev, err := s.snapshotRepo.GetLatestByUserExchangeLabelBefore(ctx, connMeta.UserUID, connMeta.Exchange, connMeta.Label, startOfDay)
 	if err != nil || prev == nil {
-		return 0, 0
+		return 0, 0, true
 	}
 	measured := s.readInstant(ctx, connMeta, prev, startOfDay)
 	before, err := pp.CumulativePnL(ctx, measured)
@@ -2183,13 +2191,13 @@ func (s *SyncService) flowsFromPublishedPnL(ctx context.Context, pp connector.Cu
 		}
 	}
 	if err != nil {
-		s.logger.Warn("capital flow not derived; the window books no deposit or withdrawal",
+		s.logger.Warn("capital flow not derived from the published pnl",
 			zap.String("user_uid", connMeta.UserUID),
 			zap.String("exchange", connMeta.Exchange),
 			zap.String("label", connMeta.Label),
 			zap.Error(err),
 		)
-		return 0, 0
+		return 0, 0, errors.Is(err, connector.ErrPnLNotCovered)
 	}
 	if deposits != 0 || withdrawals != 0 {
 		s.logger.Info("capital flow derived from the published pnl",
@@ -2200,7 +2208,7 @@ func (s *SyncService) flowsFromPublishedPnL(ctx context.Context, pp connector.Cu
 			zap.Float64("withdrawals", withdrawals),
 		)
 	}
-	return deposits, withdrawals
+	return deposits, withdrawals, true
 }
 
 // readInstant is when the account was read for prev, the latest row before

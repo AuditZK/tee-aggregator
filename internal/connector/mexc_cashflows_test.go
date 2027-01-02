@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -186,8 +187,8 @@ func TestMEXC_Cashflows_StaysWithinTheKeptHistory(t *testing.T) {
 func TestMEXC_Cashflows_UnreadLedgerIsAnError(t *testing.T) {
 	t.Run("key without the right", func(t *testing.T) {
 		m := (&mexcLedger{refuse: true}).serve(t)
-		if flows, err := m.GetCashflows(context.Background(), time.Now().Add(-24*time.Hour)); err == nil {
-			t.Fatalf("flows = %v with no error, want the refusal", flows)
+		if flows, err := m.GetCashflows(context.Background(), time.Now().Add(-24*time.Hour)); !errors.Is(err, ErrCashflowsRefused) {
+			t.Fatalf("flows = %v, err = %v, want the refusal", flows, err)
 		}
 		if w := m.CapabilityWarnings(); !slices.Equal(w, []string{"cashflow_permission_missing"}) {
 			t.Errorf("warnings = %v, want the missing right", w)

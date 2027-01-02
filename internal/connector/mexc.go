@@ -690,6 +690,7 @@ func (m *MEXC) fetchTransfers(ctx context.Context, path string, from, now time.T
 		if err != nil {
 			if mexcPermissionRefused(err) {
 				m.cashflowNotes.add(mexcMarkerCashflowPermission)
+				return nil, fmt.Errorf("%w: %w", ErrCashflowsRefused, err)
 			}
 			return nil, err
 		}
