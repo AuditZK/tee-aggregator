@@ -414,38 +414,6 @@ func TestDBDayAfterConnectDoesNotRebookTheFundingTransfer(t *testing.T) {
 	}
 }
 
-func TestDBCashflowFailureStillWritesSnapshot(t *testing.T) {
-	for _, p := range syncPaths {
-		t.Run(p.name, func(t *testing.T) {
-			h := newDBHarness(t)
-			h.seedConnection(t, "binance", "main", dbKey, dbSecret)
-			yesterday := startOfTodayUTC().Add(-24 * time.Hour)
-			if err := h.snaps.Upsert(h.ctx, &repository.Snapshot{
-				UserUID: dbUser, Exchange: "binance", Label: "main", Timestamp: yesterday,
-				TotalEquity: 900, RealizedBalance: 900,
-			}); err != nil {
-				t.Fatalf("seed yesterday: %v", err)
-			}
-			h.plant(dbKey, dbSecret, &scriptedConnector{
-				exchange:    "binance",
-				balances:    []connector.Balance{{Equity: 1000, Available: 1000}},
-				cashflowErr: errors.New("ledger unavailable"),
-			})
-
-			if res := p.run(h, "binance", "main"); !res.Success {
-				t.Fatalf("sync failed: %+v", res)
-			}
-			snap := h.snapshotToday(t, "binance", "main")
-			if snap.TotalEquity != 1000 || snap.Deposits != 0 || snap.Withdrawals != 0 {
-				t.Errorf("snapshot = equity %v +%v/-%v, want 1000 with no flows", snap.TotalEquity, snap.Deposits, snap.Withdrawals)
-			}
-			if st := h.status(t, "binance", "main"); st.Status != "completed" || st.ErrorMessage != "" {
-				t.Errorf("status = %q %q, want completed without message", st.Status, st.ErrorMessage)
-			}
-		})
-	}
-}
-
 func TestDBUndecryptableCredentialsFailTheSync(t *testing.T) {
 	for _, p := range syncPaths {
 		t.Run(p.name, func(t *testing.T) {

@@ -62,6 +62,10 @@ type Cashflow struct {
 // another way, and nobody needs telling.
 var ErrNoCashflowLedger = errors.New("no cashflow ledger to read")
 
+// ErrCashflowsRefused wraps a refusal that lasts until the holder changes the
+// key, which a later read cannot cure. The connector names it in its warnings.
+var ErrCashflowsRefused = errors.New("the key may not read deposits and withdrawals")
+
 // CashflowFetcher optionally provides deposit/withdrawal history.
 // Connectors that support capital flow tracking implement this interface.
 type CashflowFetcher interface {

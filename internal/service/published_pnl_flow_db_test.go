@@ -90,6 +90,35 @@ func TestDBFlowsFromPublishedPnL(t *testing.T) {
 	}
 }
 
+// A PnL the venue never states for that moment stays unstated tomorrow; one
+// that could not be read today may hide a deposit, so the day waits for it.
+func TestDBFlowsFromPublishedPnL_UnreadPnLDefersTheDay(t *testing.T) {
+	h := newDBHarness(t)
+	h.seedConnection(t, "predictfun", "main", dbKey, dbSecret)
+	retries := captureRetries(h)
+	h.storeEquity(t, "predictfun", startOfTodayUTC().AddDate(0, 0, -1), 1000)
+	readErr := errors.New("synthetic: no answer")
+	c := &pnlConnector{
+		scriptedConnector: scriptedConnector{exchange: "predictfun", balances: []connector.Balance{{Equity: 1900, Available: 1900}}},
+		pnlNow:            280,
+		pnlAt:             func(time.Time) (float64, error) { return 300, readErr },
+	}
+	h.plant(dbKey, dbSecret, c)
+
+	if res := h.sync.SyncConnectionScheduledByLabel(h.ctx, dbUser, "predictfun", "main"); !res.Skipped {
+		t.Fatalf("sync = %+v, want the day skipped", res)
+	}
+	if h.hasDay("predictfun", "main", startOfTodayUTC()) || retries.armed() != 1 {
+		t.Fatalf("row written = %v, retries = %d, want no row and one retry", h.hasDay("predictfun", "main", startOfTodayUTC()), retries.armed())
+	}
+
+	readErr = nil
+	retries.run(t, 0)
+	if snap := h.snapshotToday(t, "predictfun", "main"); math.Abs(snap.Deposits-920) > 1e-6 {
+		t.Errorf("deposits = %v, want 920", snap.Deposits)
+	}
+}
+
 func TestDBFlowsFromPublishedPnL_ConnectRowIsReadAtItsSyncInstant(t *testing.T) {
 	h := newDBHarness(t)
 	h.seedConnection(t, "predictfun", "main", dbKey, dbSecret)
