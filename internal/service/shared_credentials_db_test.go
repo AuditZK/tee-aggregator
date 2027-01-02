@@ -288,6 +288,95 @@ func TestDBSharedCredentials_DeletedAccountComesBackUnderItsLabel(t *testing.T) 
 	s.wantReads(map[string]float64{"Income": 5000, "Growth": 1000})
 }
 
+// deleteAll removes the connections and keeps their days, as the site does.
+func (s *sharedFlex) deleteAll(labels ...string) {
+	s.t.Helper()
+	for _, label := range labels {
+		s.snapshotUnder("ibkr", label)
+		s.dropConnection(s.t, label)
+	}
+}
+
+func (s *sharedFlex) snapshotUnder(exchange, label string) {
+	s.t.Helper()
+	if _, err := s.pool.Exec(s.ctx, `INSERT INTO snapshot_data (id, "userUid", exchange, label, timestamp, "totalEquity", "realizedBalance", "unrealizedPnL", deposits, withdrawals, "createdAt", "updatedAt")
+		VALUES ($1 || $3, $2, $1, $3, now(), 1, 1, 0, 0, 0, now(), now())`, exchange, dbUser, label); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+func TestDBSharedCredentials_DeletedAccountsComeBackOnAFullPlan(t *testing.T) {
+	three := []flexAccount{{"U1000001", "Growth", 1000}, {"U1000002", "Income", 5000}, {"U1000003", "Options", 3000}}
+	all := []string{"Income", "Options", "Growth"}
+	for _, tc := range []struct {
+		name   string
+		places int
+		other  bool
+		now    []flexAccount
+		labels []string
+		err    error
+	}{
+		{"every account", 3, false, three, all, nil},
+		{"renamed at the broker", 3, false, []flexAccount{{"U1000001", "A", 1000}, {"U1000002", "B", 5000}, {"U1000003", "C", 3000}}, all, nil},
+		{"a place held elsewhere", 4, true, three, all, nil},
+		{"one account of the three", 3, false, three[:1], []string{"Growth"}, nil},
+		{"a larger new account takes no place", 3, false, append([]flexAccount{{"U1000009", "New", 9000}}, three...), all, nil},
+		{"only a new account", 3, false, []flexAccount{{"U1000009", "New", 9000}}, nil, ErrPlanPlacesExceeded},
+		{"below the places taken", 2, false, three, []string{"Income", "Options"}, nil},
+		{"one place left of three", 1, false, three, []string{"Income"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSharedFlex(t)
+			s.query("all", three...)
+			if labels, err := s.connect("all", "", 5); err != nil || !slices.Equal(labels, all) {
+				t.Fatalf("created %q, error %v", labels, err)
+			}
+			s.deleteAll(all...)
+			if tc.other {
+				s.seedConnection(t, "okx", "main", "synthetic-key", "synthetic-secret")
+			}
+			s.query("again", tc.now...)
+			labels, err := s.connect("again", "", tc.places)
+			if !errors.Is(err, tc.err) || !slices.Equal(labels, tc.labels) {
+				t.Fatalf("created %q, error %v, want %q, %v", labels, err, tc.labels, tc.err)
+			}
+		})
+	}
+}
+
+func TestDBSharedCredentials_SingleAccountComesBackOnAFullPlan(t *testing.T) {
+	s := newSharedFlex(t)
+	s.query("all", flexAccount{"U1000001", "Growth", 1000})
+	if _, err := s.connect("all", "Retirement", 1); err != nil {
+		t.Fatal(err)
+	}
+	s.deleteAll("Retirement")
+	if labels, err := s.connect("all", "", 1); err != nil || !slices.Equal(labels, []string{"Retirement"}) {
+		t.Fatalf("created %q, error %v", labels, err)
+	}
+	s.wantReads(map[string]float64{"Retirement": 1000})
+}
+
+func TestDBSharedCredentials_FullPlanRefusals(t *testing.T) {
+	s := newSharedFlex(t)
+	s.query("all", flexAccount{"U1000001", "Growth", 1000}, flexAccount{"U1000002", "Income", 5000})
+	s.query("new", flexAccount{"U1000009", "New", 9000})
+	if _, err := s.connect("all", "", 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.connect("new", "", 2); !errors.Is(err, ErrPlanPlacesExceeded) {
+		t.Fatalf("nothing deleted: %v, want ErrPlanPlacesExceeded", err)
+	}
+	if n := s.flex.reads[s.token("new")]; n != 0 {
+		t.Errorf("the broker was asked %d times for an account with no place", n)
+	}
+	s.deleteAll("Growth")
+	if _, err := s.connect("refused", "", 2); err == nil || errors.Is(err, ErrPlanPlacesExceeded) || !strings.Contains(err.Error(), "invalid credentials") {
+		t.Fatalf("refused token: %v, want a credential error", err)
+	}
+	s.wantReads(map[string]float64{"Income": 5000})
+}
+
 func TestDBSharedCredentials_RenewedTokenReachesEverySibling(t *testing.T) {
 	s := newSharedFlex(t)
 	all := []flexAccount{{"U1000001", "Growth", 1000}, {"U1000002", "Income", 5000}, {"U1000003", "Options", 3000}}

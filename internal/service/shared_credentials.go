@@ -47,7 +47,7 @@ func (s *ConnectionService) connectEveryAccount(ctx context.Context, req *Create
 		req.Created = []CreatedConnection{{Label: label, RebuildRequested: req.RebuildHistory}}
 		return nil
 	}
-	if !sharesCredentials(exchange) || req.Places == nil || *req.Places < 2 || !s.repo.HasBrokerAccountsCol(ctx) {
+	if !sharesCredentials(exchange) || req.Places == nil || !s.repo.HasBrokerAccountsCol(ctx) {
 		return single(nil)
 	}
 	if _, err := s.repo.GetByUserExchangeLabel(ctx, req.UserUID, exchange, label); err == nil {
@@ -55,8 +55,20 @@ func (s *ConnectionService) connectEveryAccount(ctx context.Context, req *Create
 	} else if !errors.Is(err, repository.ErrNotFound) {
 		return fmt.Errorf("check existing connection: %w", err)
 	}
-	if err := s.precheckPlace(ctx, req, exchange, label); err != nil {
-		return err
+	refusal := s.precheckPlace(ctx, req, exchange, label)
+	returning := errors.Is(refusal, ErrPlanPlacesExceeded)
+	if returning {
+		held, err := s.holdsDeletedPlace(ctx, req.UserUID, exchange)
+		if err != nil {
+			return err
+		}
+		if !held {
+			return refusal
+		}
+	} else if refusal != nil {
+		return refusal
+	} else if *req.Places < 2 {
+		return single(nil)
 	}
 	conn, err := s.connectorOf(req, exchange)
 	if err != nil {
@@ -69,6 +81,12 @@ func (s *ConnectionService) connectEveryAccount(ctx context.Context, req *Create
 	s.holdToAccount(conn, req.UserUID, exchange, label)
 	tested := &triedConnector{conn: conn, err: conn.TestConnection(ctx)}
 	if tested.err != nil {
+		if returning {
+			if fatal := reauthValidationOutcome(tested.err); fatal != nil {
+				return fatal
+			}
+			return fmt.Errorf("%w: %w", ErrAccountsUnverified, tested.err)
+		}
 		return single(tested)
 	}
 	known, err := s.holdersAreKnown(ctx, req, exchange)
@@ -86,6 +104,26 @@ func (s *ConnectionService) connectEveryAccount(ctx context.Context, req *Create
 		return single(tested)
 	}
 	return s.createPlanned(ctx, req, exchange, plan)
+}
+
+// holdsDeletedPlace reports whether a deleted connection of the exchange still
+// has its place: its account may come back under it on a full plan.
+func (s *ConnectionService) holdsDeletedPlace(ctx context.Context, userUID, exchange string) (bool, error) {
+	rows, err := s.repo.PlaceRows(ctx, userUID)
+	if err != nil {
+		return false, err
+	}
+	connected := map[placeKey]bool{}
+	for _, row := range rows {
+		key := placeKeyOf(row)
+		connected[key] = connected[key] || row.Active || row.Paused
+	}
+	for key, present := range connected {
+		if key.exchange == exchange && !present {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ConnectRemainingAccounts creates a connection for each account the
@@ -206,11 +244,14 @@ func (s *ConnectionService) planAccounts(ctx context.Context, req *CreateConnect
 	if err != nil {
 		return nil, false, err
 	}
-	taken, connected := map[placeKey]bool{}, map[placeKey]bool{}
+	taken, connected, live := map[placeKey]bool{}, map[placeKey]bool{}, map[placeKey]bool{}
 	var measured []string
 	for _, row := range rows {
 		key := placeKeyOf(row)
 		taken[key] = true
+		if row.Active {
+			live[key] = true
+		}
 		if key.exchange == exchange && (row.Active || row.Paused) {
 			connected[key] = true
 			measured = append(measured, row.Accounts)
@@ -259,9 +300,14 @@ func (s *ConnectionService) planAccounts(ctx context.Context, req *CreateConnect
 		candidates[0].label = typed
 	}
 
-	free := *req.Places - len(taken)
+	// A plan below the places already taken runs no more accounts than it holds.
+	free, idle := *req.Places-len(taken), *req.Places-len(live)
 	kept := candidates[:0]
 	for _, c := range candidates {
+		if idle <= 0 {
+			left = true
+			break
+		}
 		if c.label == "" || !taken[placeKey{exchange, c.label}] {
 			if free <= 0 {
 				left = true
@@ -269,6 +315,7 @@ func (s *ConnectionService) planAccounts(ctx context.Context, req *CreateConnect
 			}
 			free--
 		}
+		idle--
 		kept = append(kept, c)
 	}
 	if len(kept) == 1 && kept[0].label == "" && !adding {
